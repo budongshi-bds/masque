@@ -1,0 +1,203 @@
+name: Scheduled verification
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-verification
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  dependency-security:
+    name: Dependency vulnerabilities and policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust tools
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Install pinned security tools
+        run: |
+          if ! cargo audit --version 2>/dev/null | grep -Fq '0.22.2'; then
+            cargo install cargo-audit --version 0.22.2 --locked
+          fi
+          if ! cargo deny --version 2>/dev/null | grep -Fq '0.20.2'; then
+            cargo install cargo-deny --version 0.20.2 --locked
+          fi
+
+      - name: Audit RustSec advisories
+        run: cargo audit
+
+      - name: Enforce licenses and dependency sources
+        run: cargo deny --workspace --locked check licenses sources bans
+
+  linux-asan:
+    name: Linux GNU ASan and resource bounds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+      RUSTFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
+      RUSTDOCFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
+      MASQUE_RESOURCE_RSS_DELTA_MIB: "512"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install nightly Rust with instrumented standard library support
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Exercise unsafe QUIC and target UDP packet paths
+        run: >-
+          cargo +nightly test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked --lib net::
+
+      - name: Verify session tickets reject HTTP/3 Early Data
+        run: >-
+          cargo +nightly test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked
+          --test client_cert_connect_ip
+          session_tickets_never_enable_zero_rtt_connect_requests
+
+      - name: Check validated migration preserves source admission
+        run: >-
+          cargo +nightly test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked
+          --test client_cert_connect_ip
+          migration_to_a_full_source_is_closed
+
+      - name: Pressure authentication, streams, datagrams, and half-open peers
+        run: >-
+          cargo +nightly test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked
+          --test resource_exhaustion -- --ignored --nocapture
+
+  linux-network:
+    name: Linux E2E and transport smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Run Docker CONNECT-IP E2E
+        env:
+          COMPOSE_PROJECT_NAME: masque-e2e-${{ github.run_id }}
+          COMPOSE_PARALLEL_LIMIT: "1"
+        run: scripts/e2e-test.sh
+
+      - name: Exercise isolated TUN with and without offload
+        shell: bash
+        run: |
+          cargo build --release --locked -p masque-server -p masque-probe
+          docker run --rm --privileged --device /dev/net/tun \
+            -v "$PWD:$PWD:ro" \
+            -w "$PWD" -e MASQUE_TEST_BIN_DIR="$PWD/target/release" \
+            ubuntu:24.04 bash -c '
+              set -eu
+              apt-get update -qq && apt-get install -y -qq iproute2 openssl python3 util-linux
+              for offload in 0 1; do
+                MASQUE_IP_TEST_TUN_OFFLOAD="$offload" tests/connect-ip-policy.sh
+              done
+            '
+          test_bins=$(mktemp -d)
+          trap 'rm -rf -- "$test_bins"' EXIT
+          cargo test --locked --release --test http2_connect --test client_cert_connect_ip \
+            --no-run --message-format=json >"$test_bins/artifacts.jsonl"
+          python3 - "$test_bins" <<'PYTHON'
+          import json
+          from pathlib import Path
+          import sys
+
+          directory = Path(sys.argv[1])
+          expected = {"http2_connect", "client_cert_connect_ip"}
+          for line in (directory / "artifacts.jsonl").read_text().splitlines():
+              artifact = json.loads(line)
+              if artifact.get("reason") == "compiler-artifact" and artifact.get("executable"):
+                  name = artifact["target"]["name"]
+                  if name in expected:
+                      (directory / name).symlink_to(Path(artifact["executable"]).resolve())
+                      expected.remove(name)
+          if expected:
+              raise SystemExit("Missing expected CONNECT-IP test executables")
+          PYTHON
+          docker run --rm --privileged --device /dev/net/tun \
+            -v "$PWD:$PWD:ro" -v "$test_bins:$test_bins:ro" \
+            -w "$PWD" -e MASQUE_TEST_BIN_DIR="$test_bins" \
+            ubuntu:24.04 bash -c '
+              set -eu
+              apt-get update -qq && apt-get install -y -qq iproute2 openssl python3 util-linux
+              tests/connect-ip-fragments.sh
+              tests/connect-ip-fin.sh
+            '
+
+      - name: Exercise HTTP/2, HTTP/3, and QUIC Retry
+        env:
+          MASQUE_BENCH_MODE: smoke
+          MASQUE_BENCH_TRANSPORT: both
+          MASQUE_BENCH_QUIC_RETRY: always
+        run: scripts/network-bench.sh
+
+  parser-fuzz:
+    name: Protocol parser fuzz smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install nightly Rust
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-fuzz
+        run: |
+          if ! cargo +nightly fuzz --version 2>/dev/null | grep -Fq '0.13.2'; then
+            cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+          fi
+
+      - name: Fuzz public protocol parsers
+        run: cargo +nightly fuzz run protocol_parsers -- -max_total_time=180
+
+      - name: Fuzz initial HTTP/3 request fields
+        run: cargo +nightly fuzz run http3_request_headers -- -max_total_time=60
+
+      - name: Fuzz TOML configuration and ECH bundles
+        run: cargo +nightly fuzz run configuration_parsers -- -max_total_time=60

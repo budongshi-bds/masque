@@ -1,0 +1,122 @@
+groups:
+  - name: masque-server
+    rules:
+      - alert: MasqueServerNotReady
+        expr: masque_server_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: MASQUE server is not ready
+          description: >-
+            The process is alive but has reported not-ready for more than two
+            minutes. Check systemd state and the service journal.
+
+      - alert: MasqueConnectionLimitReached
+        expr: increase(masque_connections_rejected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE listener rejected connections at its configured limit
+          description: >-
+            Listener {{ $labels.listener }} ({{ $labels.transport }}) rejected
+            at least one new connection during the last five minutes.
+
+      - alert: MasqueAuthenticationOverloaded
+        expr: increase(masque_auth_attempts_total{result="overloaded"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE authentication queue is shedding work
+          description: >-
+            Listener {{ $labels.listener }} ({{ $labels.transport }}) exhausted
+            its bounded password verification queue. Check for abusive login
+            traffic or CPU pressure.
+
+      - alert: MasqueHighAuthenticationFailureRatio
+        expr: |
+          sum by (instance, listener, transport) (rate(masque_auth_attempts_total{result="failure"}[5m]))
+          /
+          clamp_min(sum by (instance, listener, transport) (rate(masque_auth_attempts_total[5m])), 1)
+          > 0.20
+          and
+          sum by (instance, listener, transport) (rate(masque_auth_attempts_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE listener has a high authentication failure ratio
+          description: >-
+            More than 20% of authentication attempts on listener
+            {{ $labels.listener }} ({{ $labels.transport }}) failed while the
+            attempt rate exceeded one per second for ten minutes.
+
+      - alert: MasqueInternalPacketDrops
+        expr: sum by (instance, listener, transport, reason) (rate(masque_packets_dropped_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE internal queues are dropping packets
+          description: >-
+            Listener {{ $labels.listener }} ({{ $labels.transport }}) is
+            dropping more than ten packets per second in the
+            {{ $labels.reason }} path.
+
+      - alert: MasqueForcedShutdown
+        expr: increase(masque_forced_shutdowns_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE shutdown exceeded its connection drain deadline
+          description: >-
+            At least one shard still had live connections after the bounded
+            five-second drain. Inspect clients and shutdown logs.
+
+      - alert: MasqueShardHeartbeatStale
+        expr: max by (instance, listener, transport) (masque_shard_heartbeat_age_seconds) > 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: MASQUE shard heartbeat is stale
+          description: >-
+            At least one shard on {{ $labels.listener }} ({{ $labels.transport }})
+            has not updated its heartbeat for over three seconds.
+
+      - alert: MasqueHighEventLoopLag
+        expr: max by (instance, listener, transport) (masque_event_loop_lag_seconds) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE shard event loop lag is elevated
+          description: >-
+            Event loop scheduling lag on {{ $labels.listener }} ({{ $labels.transport }})
+            exceeded 50 ms for more than two minutes.
+
+      - alert: MasqueConnectIpUnavailable
+        expr: masque_connect_ip_enabled == 1 and masque_connect_ip_ready == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: CONNECT-IP is enabled in configuration but not ready
+          description: >-
+            The server is configured for CONNECT-IP but lacks a ready TUN path
+            or healthy server readiness state.
+
+      - alert: MasqueReloadFailed
+        expr: |
+          increase(masque_tls_reloads_total{result="failure"}[5m]) > 0
+          or
+          increase(masque_roster_reloads_total{result="failure"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: MASQUE configuration reload failed
+          description: >-
+            A TLS identity or client-certificate roster reload failed during the
+            last five minutes. Check logs; previous state remains active.

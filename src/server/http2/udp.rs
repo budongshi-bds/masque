@@ -1,0 +1,391 @@
+//! CONNECT-UDP relay over DATAGRAM capsules on one HTTP/2 stream.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(not(target_os = "linux"))]
+use bytes::BufMut;
+use bytes::{Bytes, BytesMut};
+use h2::Reason;
+use h2::server::SendResponse;
+use http::{Response, StatusCode};
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(not(target_os = "linux"))]
+use tracing::debug;
+use tracing::{info, warn};
+
+use super::ConnectionContext;
+use super::request::CAPSULE_PROTOCOL;
+use super::support::{
+    Activity, TunnelMetricsGuard, send_data, send_error, until_reset, wait_until_idle,
+};
+use crate::capsule::datagram::DatagramCapsules;
+use crate::capsule::decoder::DecodeError;
+use crate::capsule::encoder;
+use crate::metrics::TunnelProtocol;
+use crate::net::target_udp;
+use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target};
+use crate::uri::UdpTarget;
+use crate::varint;
+
+const MAX_UDP_PAYLOAD: usize = 65_527;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const BASE_RECV_BATCH_BYTES: usize = 64 * 1024;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_ENCODED_BATCH_BYTES: usize = 64 * 1024;
+#[cfg(not(target_os = "linux"))]
+const RESPONSE_BATCH_PACKETS: usize = 16;
+#[cfg(not(target_os = "linux"))]
+const RESPONSE_BATCH_BYTES: usize = 4 * 1024;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_recv_batch(
+    max_payload: usize,
+    budget: &Arc<tokio::sync::Semaphore>,
+) -> (usize, Option<OwnedSemaphorePermit>) {
+    let slot_stride = target_udp::TargetRecvBatch::slot_stride_for(max_payload);
+    let base_slots = (BASE_RECV_BATCH_BYTES / slot_stride).clamp(1, target_udp::TARGET_BATCH_SIZE);
+    if base_slots < target_udp::TARGET_BATCH_SIZE {
+        let extra_bytes = (target_udp::TARGET_BATCH_SIZE - base_slots) * slot_stride;
+        if let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(extra_bytes as u32) {
+            return (target_udp::TARGET_BATCH_SIZE, Some(permit));
+        }
+    }
+    (base_slots, None)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn encoded_datagram_capsule_len(payload_len: usize) -> usize {
+    // CAPSULE_DATAGRAM type (0x00, 1 B) + value length varint + Context ID (0x00, 1 B) + payload.
+    let value_len = 1 + payload_len;
+    1 + varint::encoded_len(value_len as u64).expect("UDP payload fits varint") + value_len
+}
+
+pub(super) async fn serve(
+    stream_id: u32,
+    target: UdpTarget,
+    mut body: h2::RecvStream,
+    mut respond: SendResponse<Bytes>,
+    context: ConnectionContext,
+    _tunnel_slot: OwnedSemaphorePermit,
+) -> anyhow::Result<()> {
+    let max_payload = context.config.http2.max_datagram_size.min(MAX_UDP_PAYLOAD);
+    let setup = connect_udp_target(
+        target,
+        &context.udp_policy,
+        Duration::from_secs(context.config.udp_proxy.connect_timeout_secs),
+        context.config.udp_proxy.enable_udp_gso,
+        max_payload,
+        &context.resolver,
+    );
+    let Some(result) = until_reset(&mut respond, setup).await else {
+        return Ok(());
+    };
+    let prepared = match result {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            warn!(
+                stream_id,
+                status = failure.status,
+                reason = %failure.reason,
+                "HTTP/2 UDP target setup failed"
+            );
+            let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            send_error(&mut respond, status)?;
+            return Ok(());
+        }
+    };
+    let Http2UdpTarget {
+        send_socket,
+        socket,
+        target_addr,
+        udp_gso,
+    } = prepared.into_http2();
+    #[cfg(target_os = "linux")]
+    let mut udp_gso = udp_gso;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&send_socket, udp_gso);
+
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CAPSULE_PROTOCOL, "?1")
+        .body(())?;
+    let mut send = respond.send_response(response, false)?;
+    info!(stream_id, %target_addr, transport = "http2", "UDP tunnel established");
+    let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), TunnelProtocol::Udp);
+    let activity = Arc::new(Activity::new());
+    // QUIC varints may encode Context ID zero in 1, 2, 4, or 8 bytes. Keep
+    // framing headroom separate from the decoded UDP payload limit below.
+    // As on HTTP/3, unknown capsule values are discarded incrementally, with
+    // no allocation or datagram-size restriction (RFC 9297 Section 3.2).
+    let mut decoder = DatagramCapsules::new(max_payload + 8);
+
+    let client_to_target = async {
+        let mut stage = Vec::with_capacity(target_udp::TARGET_BATCH_SIZE);
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            let chunk_len = chunk.len();
+            let mut oversized = false;
+            let mut missing_context = false;
+            let decode_result = decoder.decode_cow_with(&chunk, |_, payload| {
+                let Ok((context_id, context_len)) = varint::decode(payload.as_ref()) else {
+                    missing_context = true;
+                    return Err(DecodeError::TooLarge { length: 0, max: 0 });
+                };
+                if context_id != 0 {
+                    return Ok(());
+                }
+                let udp_len = payload.len() - context_len;
+                if udp_len > max_payload {
+                    oversized = true;
+                    return Err(DecodeError::TooLarge {
+                        length: udp_len as u64,
+                        max: max_payload,
+                    });
+                }
+                let udp_bytes = match payload {
+                    Cow::Borrowed(slice) => chunk.slice_ref(&slice[context_len..]),
+                    Cow::Owned(owned) => {
+                        let mut bytes = Bytes::from(owned);
+                        bytes::Buf::advance(&mut bytes, context_len);
+                        bytes
+                    }
+                };
+                stage.push(udp_bytes);
+                Ok(())
+            });
+            if missing_context {
+                anyhow::bail!("DATAGRAM capsule has no Context ID");
+            }
+            if oversized {
+                anyhow::bail!("UDP payload exceeds configured HTTP/2 datagram limit");
+            }
+            decode_result?;
+            let mut idx = 0;
+            while idx < stage.len() {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::AsRawFd;
+                    let batch_end = (idx + target_udp::TARGET_BATCH_SIZE).min(stage.len());
+                    let batch = &stage[idx..batch_end];
+                    match target_udp::send_mmsg(send_socket.as_raw_fd(), batch, udp_gso) {
+                        Ok(sent) => {
+                            idx += sent;
+                            if sent < batch.len() {
+                                let written = socket.send(&stage[idx]).await?;
+                                if written != stage[idx].len() {
+                                    anyhow::bail!("target UDP socket accepted a partial datagram");
+                                }
+                                idx += 1;
+                            }
+                            continue;
+                        }
+                        Err(error) if udp_gso && target_udp::is_udp_gso_error(&error) => {
+                            udp_gso = false;
+                            warn!(
+                                stream_id,
+                                %error,
+                                "HTTP/2 target UDP GSO unavailable, falling back to sendmmsg"
+                            );
+                            continue;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            let written = socket.send(&stage[idx]).await?;
+                            if written != stage[idx].len() {
+                                anyhow::bail!("target UDP socket accepted a partial datagram");
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let written = socket.send(&stage[idx]).await?;
+                    if written != stage[idx].len() {
+                        anyhow::bail!("target UDP socket accepted a partial datagram");
+                    }
+                    idx += 1;
+                }
+            }
+            if !stage.is_empty() {
+                activity.touch();
+                stage.clear();
+            }
+            body.flow_control().release_capacity(chunk_len)?;
+        }
+        if decoder.is_partial() {
+            anyhow::bail!("request ended with a truncated capsule");
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let target_to_client = async {
+        #[cfg(target_os = "linux")]
+        {
+            let (recv_slots, _batch_permit) =
+                plan_recv_batch(max_payload, &context.shared.http2_udp_batch_budget);
+            let mut batch = target_udp::TargetRecvBatch::with_slots(max_payload, recv_slots);
+            let mut capsules = BytesMut::new();
+            loop {
+                // Observe error-only readiness too: a connected UDP socket
+                // receiving ICMP without queued payload signals ERROR alone.
+                let received = socket
+                    .async_io(
+                        tokio::io::Interest::READABLE | tokio::io::Interest::ERROR,
+                        || {
+                            use std::os::fd::AsRawFd;
+                            target_udp::recv_mmsg(socket.as_raw_fd(), &mut batch)
+                        },
+                    )
+                    .await?;
+                let mut slots = [b"".as_slice(); target_udp::TARGET_BATCH_SIZE];
+                let mut slot_count = 0usize;
+                for payload in batch.datagrams(received) {
+                    slots[slot_count] = payload;
+                    slot_count += 1;
+                }
+                let mut start = 0usize;
+                while start < slot_count {
+                    let mut chunk_bytes = encoded_datagram_capsule_len(slots[start].len());
+                    let mut end = start + 1;
+                    while end < slot_count {
+                        let next_bytes = encoded_datagram_capsule_len(slots[end].len());
+                        if chunk_bytes + next_bytes > MAX_ENCODED_BATCH_BYTES {
+                            break;
+                        }
+                        chunk_bytes += next_bytes;
+                        end += 1;
+                    }
+                    capsules.reserve(chunk_bytes);
+                    for payload in &slots[start..end] {
+                        encoder::encode_datagram_context_zero(payload, &mut capsules);
+                    }
+                    activity.touch();
+                    send_data(&mut send, std::mem::take(&mut capsules).freeze(), false).await?;
+                    start = end;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // One extra byte detects a datagram larger than the configured limit;
+            // never forward a silently truncated prefix.
+            let recv_limit = max_payload + 1;
+            let mut recv = BytesMut::with_capacity(recv_limit);
+            let mut capsules = BytesMut::new();
+            loop {
+                recv.clear();
+                socket.recv_buf(&mut (&mut recv).limit(recv_limit)).await?;
+                // Drain only packets that are already ready. The final capsule can
+                // cross the soft byte limit by at most one datagram. Flow control
+                // is applied before reading another batch.
+                for index in 0..RESPONSE_BATCH_PACKETS {
+                    let read = recv.len();
+                    if read <= max_payload {
+                        if capsules.is_empty() {
+                            capsules.reserve(read + 8);
+                        }
+                        encoder::encode_datagram_context_zero(&recv, &mut capsules);
+                    } else {
+                        debug!(
+                            stream_id,
+                            read, max_payload, "dropping oversized HTTP/2 target datagram"
+                        );
+                    }
+                    if capsules.len() >= RESPONSE_BATCH_BYTES || index + 1 == RESPONSE_BATCH_PACKETS
+                    {
+                        break;
+                    }
+                    recv.clear();
+                    match socket.try_recv_buf(&mut (&mut recv).limit(recv_limit)) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if !capsules.is_empty() {
+                    activity.touch();
+                    send_data(&mut send, std::mem::take(&mut capsules).freeze(), false).await?;
+                }
+            }
+        }
+    };
+
+    // RFC 9298 recommends not expiring UDP mappings in less than two minutes.
+    let idle_timeout =
+        Duration::from_secs(context.config.server.idle_timeout_secs).max(Duration::from_secs(120));
+    enum Completion {
+        Client(anyhow::Result<()>),
+        Target(anyhow::Result<()>),
+        Idle,
+    }
+    let completion = tokio::select! {
+        result = client_to_target => Completion::Client(result),
+        result = target_to_client => Completion::Target(result),
+        _ = wait_until_idle(Arc::clone(&activity), idle_timeout) => Completion::Idle,
+    };
+    match completion {
+        Completion::Client(Ok(())) => {
+            send_data(&mut send, Bytes::new(), true).await?;
+        }
+        Completion::Client(Err(error)) | Completion::Target(Err(error)) => {
+            send.send_reset(Reason::PROTOCOL_ERROR);
+            return Err(error);
+        }
+        Completion::Target(Ok(())) => unreachable!("target receive loop never completes cleanly"),
+        Completion::Idle => send.send_reset(Reason::CANCEL),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Semaphore;
+
+    use super::*;
+
+    #[test]
+    fn recv_batch_budget_falls_back_to_64kib_baseline_when_exhausted() {
+        let stride = target_udp::TargetRecvBatch::slot_stride_for(MAX_UDP_PAYLOAD);
+        let budget = Arc::new(Semaphore::new((target_udp::TARGET_BATCH_SIZE - 1) * stride));
+
+        let (slots, permit) = plan_recv_batch(MAX_UDP_PAYLOAD, &budget);
+        assert_eq!(slots, target_udp::TARGET_BATCH_SIZE);
+        assert!(permit.is_some());
+
+        // While the shared pool is occupied, another max-payload tunnel drops
+        // back to 1 slot (64 KiB) instead of 1 MiB.
+        let (fallback_slots, fallback_permit) = plan_recv_batch(MAX_UDP_PAYLOAD, &budget);
+        assert_eq!(fallback_slots, 1);
+        assert!(fallback_permit.is_none());
+
+        // Typical 1,350 B MTU tunnels fit all 16 slots inside 64 KiB without
+        // touching the shared budget.
+        let (mtu_slots, mtu_permit) = plan_recv_batch(1_350, &budget);
+        assert_eq!(mtu_slots, target_udp::TARGET_BATCH_SIZE);
+        assert!(mtu_permit.is_none());
+
+        drop(permit);
+        let (restored_slots, restored_permit) = plan_recv_batch(MAX_UDP_PAYLOAD, &budget);
+        assert_eq!(restored_slots, target_udp::TARGET_BATCH_SIZE);
+        assert!(restored_permit.is_some());
+    }
+
+    #[test]
+    fn encoded_datagram_capsule_len_matches_encoder_across_varint_boundaries() {
+        for len in [0, 61, 62, 63, 16_382, 16_383, MAX_UDP_PAYLOAD] {
+            let payload = vec![0_u8; len];
+            let mut encoded = BytesMut::new();
+            encoder::encode_datagram_context_zero(&payload, &mut encoded);
+            assert_eq!(
+                encoded_datagram_capsule_len(len),
+                encoded.len(),
+                "len={len}"
+            );
+        }
+    }
+}

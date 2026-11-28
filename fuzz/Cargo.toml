@@ -1,0 +1,43 @@
+[package]
+name = "masque-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22.1"
+boring = "4.3"
+boring-sys = "4.3"
+foreign-types = "0.5"
+libfuzzer-sys = "0.4.13"
+masque-server = { path = ".." }
+masque-wire = { path = "../crates/masque-wire" }
+zeroize = "1"
+
+[[bin]]
+name = "protocol_parsers"
+path = "fuzz_targets/protocol_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "http3_request_headers"
+path = "fuzz_targets/http3_request_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "configuration_parsers"
+path = "fuzz_targets/configuration_parsers.rs"
+test = false
+doc = false
+bench = false

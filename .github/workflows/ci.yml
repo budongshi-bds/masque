@@ -1,0 +1,246 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Format, Clippy, and scripts
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal \
+            --component clippy,rustfmt
+
+      - name: Install hosted-runner native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang cmake shellcheck
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            fuzz/target
+          key: cargo-${{ runner.os }}-1.97.1-native-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-1.97.1-native-
+
+      - name: Run shared quality checks
+        run: scripts/check.sh quality
+
+      - name: Compile fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
+
+  msrv:
+    name: Check MSRV (1.88.0)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Install hosted-runner native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang cmake
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-1.88.0-native-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-1.88.0-native-
+
+      - name: Check workspace
+        run: scripts/check.sh msrv
+
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+          - name: macOS
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add native and Rust tools to PATH
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Verify pinned Rust
+        run: rustc --version | grep '^rustc 1\.97\.1 '
+
+      - name: Install hosted-runner native tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang cmake openssl
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-1.97.1-native-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-1.97.1-native-
+
+      - name: Run workspace tests
+        run: scripts/check.sh test
+
+      - name: Test systemd shutdown signals
+        if: runner.os == 'Linux'
+        run: MASQUE_TEST_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/masque-server" tests/systemd-shutdown.sh
+
+  installer-test:
+    name: Test privileged installer upgrade
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Install hosted-runner native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang cmake
+
+      - name: Build test binaries
+        run: cargo build --workspace --locked
+
+      - name: Test installer upgrade safety on hosted runner
+        run: |
+          sudo env \
+            CI=true \
+            MASQUE_INSTALLER_TEST=1 \
+            MASQUE_TEST_PACKAGE_BIN="$PWD/target/debug/masque-server" \
+            MASQUE_TEST_PACKAGE_PROBE="$PWD/target/debug/masque-probe" \
+            "$PWD/tests/install-upgrade.sh"
+
+  release-build:
+    name: Linux ${{ matrix.arch }} release build
+    # Packaging is deliberately omitted from ordinary PR commits. It runs once
+    # after merge and can still be exercised together with every other job via
+    # workflow_dispatch.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare build tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust target
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup target add "${{ matrix.target }}" --toolchain 1.97.1
+
+      - name: Install Zig cross-linker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/masque-zigbuild"
+          "$RUNNER_TEMP/masque-zigbuild/bin/pip" install cargo-zigbuild==0.23.0
+          echo "$RUNNER_TEMP/masque-zigbuild/bin" >> "$GITHUB_PATH"
+
+      - name: Build archive
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          USE_ZIGBUILD: "1"
+          VERSION: ci-${{ github.sha }}
+        run: |
+          scripts/package-linux.sh
+          SKIP_BUILD=1 scripts/package-probe.sh
+
+      - name: Inspect archive
+        run: |
+          tar tzf "dist/masque-vci-${GITHUB_SHA}-linux-${{ matrix.arch }}.tar.gz"
+          tar tzf "dist/masque-probe-vci-${GITHUB_SHA}-linux-${{ matrix.arch }}.tar.gz"
+          cd dist
+          sha256sum --check \
+            "masque-vci-${GITHUB_SHA}-linux-${{ matrix.arch }}.tar.gz.sha256"
+          sha256sum --check \
+            "masque-probe-vci-${GITHUB_SHA}-linux-${{ matrix.arch }}.tar.gz.sha256"
