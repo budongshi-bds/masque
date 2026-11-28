@@ -12,6 +12,7 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "2"
+  RUSTUP_TOOLCHAIN: "1.97.1"
 
 concurrency:
   group: release-${{ github.ref }}
