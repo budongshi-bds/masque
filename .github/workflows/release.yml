@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to rebuild (leave blank for a build without publishing)
+        type: string
+        required: false
   push:
     tags:
       - "v*"
@@ -13,24 +18,34 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "2"
   RUSTUP_TOOLCHAIN: "1.97.1"
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
   verify:
     name: Validate and test
     runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      release_tag: ${{ steps.source.outputs.release_tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
 
-      - name: Validate release metadata
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: scripts/validate-release.sh "$GITHUB_REF_NAME"
+      - name: Verify source and release metadata
+        id: source
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            scripts/validate-release.sh "$RELEASE_TAG"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Prepare build tools
         run: |
@@ -60,6 +75,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.verify.outputs.sha }}
 
       - name: Prepare build tools
         run: |
@@ -86,10 +102,10 @@ jobs:
           ARCH: ${{ matrix.arch }}
           USE_ZIGBUILD: "1"
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            export VERSION="${RELEASE_TAG#v}"
           else
-            export VERSION="${GITHUB_SHA::12}"
+            export VERSION="$(git rev-parse --short=12 HEAD)"
           fi
           scripts/package-linux.sh
           SKIP_BUILD=1 scripts/package-probe.sh
@@ -121,6 +137,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.verify.outputs.sha }}
 
       - name: Prepare build tools
         run: |
@@ -140,17 +157,17 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            export VERSION="${RELEASE_TAG#v}"
           else
-            export VERSION="${GITHUB_SHA::12}"
+            export VERSION="$(git rev-parse --short=12 HEAD)"
           fi
           scripts/package-probe.sh
           if [[ "$ARCH" == aarch64 ]]; then
-            lipo -verify_arch arm64 "target/$TARGET/release/masque-probe"
+            lipo "target/$TARGET/release/masque-probe" -verify_arch arm64
             "target/$TARGET/release/masque-probe" --help >/dev/null
           else
-            lipo -verify_arch x86_64 "target/$TARGET/release/masque-probe"
+            lipo "target/$TARGET/release/masque-probe" -verify_arch x86_64
           fi
 
       - name: Upload workflow artifact
@@ -169,6 +186,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.verify.outputs.sha }}
 
       - name: Build platform-independent operations archive
         run: scripts/package-ops.sh
@@ -182,8 +200,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, build-probe-macos, build-ops]
+    if: needs.verify.outputs.release_tag != ''
+    needs: [verify, build, build-probe-macos, build-ops]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -192,6 +210,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: refs/tags/${{ needs.verify.outputs.release_tag }}
+
+      - name: Verify release tag still points to the built source
+        env:
+          BUILT_SHA: ${{ needs.verify.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$BUILT_SHA"
 
       - name: Download release archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -211,5 +235,5 @@ jobs:
         run: |
           # Keep /releases/latest on the previous stable version until an
           # operator verifies the exact candidate on a canary and promotes it.
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$RELEASE_TAG" dist/* \
             --verify-tag --generate-notes --prerelease --latest=false
