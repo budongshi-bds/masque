@@ -7,6 +7,20 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.0 - 2026-11-28
+
+### Added
+
+- Publish the first release from the current public repository. The release
+  includes MASQUE over HTTP/2 and HTTP/3, the standalone probe, and the
+  operations Skill bundle.
+
+### Changed
+
+- Build and validate public releases on GitHub-hosted runners.
+- Use the public repository as the default release source for installers and
+  the operations Skill.
+
 ## 0.16.0 - 2026-11-27
 
 ### Changed
