@@ -451,12 +451,19 @@ impl Shard {
                     "UDP tunnel setup failed"
                 );
                 if let Some(h3) = client.h3.as_mut() {
-                    Self::send_error_response(
+                    let proxy_status = if self.config.udp_proxy.include_proxy_status
+                        && (self.auth.is_some() || client.identity.is_some())
+                    {
+                        failure.proxy_status
+                    } else {
+                        None
+                    };
+                    client.pending_error_responses.send_with_proxy_status(
                         h3,
                         &mut client.quic,
-                        &mut client.pending_error_responses,
                         stream_id,
                         failure.status,
+                        proxy_status,
                     );
                 }
                 return;
@@ -489,6 +496,7 @@ impl Shard {
         let (send_socket, socket, target_addr, target_udp_gso) = prepared.into_http3();
         let recv_socket = Arc::clone(&socket);
         let response_tx = self.udp_response_tx.clone();
+        let metrics = Arc::clone(&self.metrics);
         let capsule_transport = !client.native_datagrams();
         let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
         let recv_task = tokio::spawn(async move {
@@ -500,6 +508,9 @@ impl Shard {
                 loop {
                     let len = match recv_socket.recv(&mut buffer).await {
                         Ok(len) => len,
+                        Err(error) if crate::net::target_udp::is_message_too_large(&error) => {
+                            continue;
+                        }
                         Err(error) => {
                             report_udp_receive_error(
                                 &response_tx,
@@ -512,6 +523,7 @@ impl Shard {
                         }
                     };
                     if len > capsules::MAX_UDP_PAYLOAD {
+                        metrics.record_udp_target_oversize(1);
                         continue;
                     }
                     if response_tx
@@ -538,6 +550,7 @@ impl Shard {
             loop {
                 let received = match recv_target_batch(&recv_socket, &mut batch).await {
                     Ok(received) => received,
+                    Err(error) if crate::net::target_udp::is_message_too_large(&error) => continue,
                     Err(error) => {
                         report_udp_receive_error(&response_tx, connection_index, stream_id, error)
                             .await;
@@ -545,9 +558,12 @@ impl Shard {
                     }
                 };
 
-                let Some(datagrams) =
-                    UdpDatagrams::from_batch_into(&batch, received, &header, &mut encode_scratch)
-                else {
+                let datagrams =
+                    UdpDatagrams::from_batch_into(&batch, received, &header, &mut encode_scratch);
+                metrics.record_udp_target_oversize(
+                    received - datagrams.as_ref().map_or(0, UdpDatagrams::len),
+                );
+                let Some(datagrams) = datagrams else {
                     continue;
                 };
                 if response_tx

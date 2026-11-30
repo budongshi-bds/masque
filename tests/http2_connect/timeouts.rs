@@ -722,6 +722,101 @@ fn reset_during_target_setup_releases_the_tunnel_slot() {
 }
 
 #[tokio::test]
+async fn tcp_target_reset_sends_connect_error_and_preserves_other_streams() {
+    let files = TestFiles::new();
+    let server = ObservedServer::bind(http2_config(&files)).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let (mut client, driver) = connect_h2(server.addr).await;
+    let _driver = AbortOnDrop(driver);
+
+    for (fin, reset) in [(false, true), (true, true), (true, false)] {
+        let (response, mut upload) = client
+            .send_request(connect_request(target_addr), false)
+            .unwrap();
+        let response = tokio::time::timeout(IO_TIMEOUT, response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut download = response.into_body();
+        let (mut upstream, _) = tokio::time::timeout(IO_TIMEOUT, target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Observe a real payload before closing the established target.
+        upstream.write_all(b"x").await.unwrap();
+        let payload = tokio::time::timeout(IO_TIMEOUT, download.data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"x".as_slice());
+        download
+            .flow_control()
+            .release_capacity(payload.len())
+            .unwrap();
+
+        if fin {
+            upstream.shutdown().await.unwrap();
+            tokio::time::timeout(IO_TIMEOUT, async {
+                while let Some(data) = download.data().await {
+                    assert!(data.unwrap().is_empty());
+                }
+            })
+            .await
+            .expect("target FIN did not reach the client");
+        }
+
+        if reset {
+            socket2::SockRef::from(&upstream)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(upstream);
+            let reason = if fin {
+                // The response has already ended. Sending another upload
+                // chunk exercises the target write error on the open half.
+                tokio::time::timeout(IO_TIMEOUT, async {
+                    loop {
+                        let _ = upload.send_data(Bytes::from_static(b"x"), false);
+                        if let Ok(result) = tokio::time::timeout(
+                            Duration::from_millis(20),
+                            std::future::poll_fn(|cx| upload.poll_reset(cx)),
+                        )
+                        .await
+                        {
+                            break result.unwrap();
+                        }
+                    }
+                })
+                .await
+                .expect("target write error did not reset the stream")
+            } else {
+                let error = tokio::time::timeout(IO_TIMEOUT, download.data())
+                    .await
+                    .unwrap()
+                    .expect("expected a reset frame for the target TCP error")
+                    .unwrap_err();
+                assert!(error.is_reset() && error.is_remote());
+                error.reason().unwrap()
+            };
+            assert_eq!(reason, h2::Reason::CONNECT_ERROR);
+        } else {
+            // A later stream on the same connection completes both halves.
+            upload.send_data(Bytes::new(), true).unwrap();
+            assert_eq!(
+                tokio::time::timeout(IO_TIMEOUT, upstream.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn tcp_reset_after_request_fin_releases_the_tunnel_slot() {
     let files = TestFiles::new();
     let mut config = http2_config(&files);

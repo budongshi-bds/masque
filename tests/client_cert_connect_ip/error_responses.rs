@@ -423,7 +423,7 @@ fn blocked_error_timeout_is_not_renewed_by_retries() {
 }
 
 #[test]
-fn idle_tunnels_close_while_connection_credit_is_exhausted() {
+fn idle_tcp_and_ip_close_but_udp_stays_open_with_connection_credit_exhausted() {
     let mut config = unauthenticated_config();
     config.server.idle_timeout_secs = 1;
     let (_dir, mut client) = error_client(config, 32768, 16384);
@@ -466,7 +466,7 @@ fn idle_tunnels_close_while_connection_credit_is_exhausted() {
     assert_eq!(client.capsules(ip, 2, Duration::from_secs(5)).len(), 2);
 
     let bulk = block_connection(&mut client, None);
-    let mut pending = [tcp, udp, ip]
+    let mut pending = [tcp, ip]
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
     let mut reset_count = 0;
@@ -485,6 +485,15 @@ fn idle_tunnels_close_while_connection_credit_is_exhausted() {
         }
         client.drive().unwrap();
         while let Ok((id, event)) = client.h3.as_mut().unwrap().poll(&mut client.quic) {
+            if id == udp {
+                assert!(
+                    !matches!(
+                        event,
+                        quiche::h3::Event::Finished | quiche::h3::Event::Reset(_)
+                    ),
+                    "UDP tunnel expired before its two-minute minimum"
+                );
+            }
             if pending.contains(&id) {
                 match event {
                     quiche::h3::Event::Reset(code) => {
@@ -612,28 +621,11 @@ fn idle_tunnels_release_the_bidirectional_stream_slot() {
     config.quic.initial_max_streams_bidi = 1;
     let (_dir, mut client) = error_client(config, 262_144, 1_048_576);
     let target = std::net::TcpListener::bind(ephemeral_addr()).unwrap();
-    let udp_target = UdpSocket::bind(ephemeral_addr()).unwrap();
-    let udp_path = format!(
-        "/.well-known/masque/udp/127.0.0.1/{}/",
-        udp_target.local_addr().unwrap().port()
-    );
-
-    for protocol in ["tcp", "udp", "ip"] {
+    for protocol in ["tcp", "ip"] {
         let stream = match protocol {
             "tcp" => tcp(
                 &mut client,
                 &target.local_addr().unwrap().to_string(),
-                false,
-            ),
-            "udp" => send(
-                &mut client,
-                &[
-                    quiche::h3::Header::new(b":method", b"CONNECT"),
-                    quiche::h3::Header::new(b":protocol", b"connect-udp"),
-                    quiche::h3::Header::new(b":scheme", b"https"),
-                    quiche::h3::Header::new(b":authority", b"localhost"),
-                    quiche::h3::Header::new(b":path", udp_path.as_bytes()),
-                ],
                 false,
             ),
             _ => client.send_connect_ip("connect-ip").unwrap(),
@@ -789,4 +781,60 @@ fn malformed_initial_headers_never_open_a_target() {
         200
     );
     target.accept().unwrap();
+}
+
+#[test]
+fn udp_proxy_status_is_opt_in_and_requires_authentication() {
+    let password_hash = masque::auth::hash_password(BASIC_PASSWORD.as_bytes()).unwrap();
+    let credentials = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{BASIC_USERNAME}:{BASIC_PASSWORD}"))
+    );
+    for (protected, enabled) in [(true, false), (false, true), (true, true)] {
+        let mut config = ServerConfig::default();
+        config.udp_proxy.include_proxy_status = enabled;
+        config.listeners[0].auth.enabled = protected;
+        config.listeners[0].auth.username = BASIC_USERNAME.into();
+        config.listeners[0].auth.password_hash = password_hash.clone();
+        let (_dir, mut client) = error_client(config, 262_144, 8192);
+        for send_credentials in [false, true] {
+            let mut headers = vec![
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":protocol", b"connect-udp"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"localhost"),
+                quiche::h3::Header::new(b":path", b"/.well-known/masque/udp/0.0.0.0/53/"),
+                quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+            ];
+            if send_credentials {
+                headers.push(quiche::h3::Header::new(
+                    b"proxy-authorization",
+                    credentials.as_bytes(),
+                ));
+            }
+            let stream = send(&mut client, &headers, true);
+            let headers = client
+                .response_headers(stream, Duration::from_secs(5))
+                .unwrap();
+            let header = |name: &[u8]| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key.as_slice() == name)
+                    .map(|(_, value)| value.as_slice())
+            };
+            assert_eq!(
+                header(b":status"),
+                Some(if protected && !send_credentials {
+                    b"404".as_slice()
+                } else {
+                    b"403".as_slice()
+                })
+            );
+            assert_eq!(
+                header(b"proxy-status"),
+                (protected && enabled && send_credentials)
+                    .then_some(b"masque; error=destination_ip_prohibited".as_slice())
+            );
+        }
+    }
 }

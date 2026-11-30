@@ -25,7 +25,7 @@ use crate::capsule::decoder::DecodeError;
 use crate::capsule::encoder;
 use crate::metrics::TunnelProtocol;
 use crate::net::target_udp;
-use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target};
+use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target, udp_idle_timeout};
 use crate::uri::UdpTarget;
 use crate::varint;
 
@@ -63,6 +63,21 @@ fn encoded_datagram_capsule_len(payload_len: usize) -> usize {
     1 + varint::encoded_len(value_len as u64).expect("UDP payload fits varint") + value_len
 }
 
+async fn send_target_datagram(
+    socket: &tokio::net::UdpSocket,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    match socket.send(payload).await {
+        Ok(written) if written == payload.len() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "target UDP socket accepted a partial datagram",
+        )),
+        Err(error) if target_udp::is_message_too_large(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) async fn serve(
     stream_id: u32,
     target: UdpTarget,
@@ -93,7 +108,18 @@ pub(super) async fn serve(
                 "HTTP/2 UDP target setup failed"
             );
             let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            send_error(&mut respond, status)?;
+            if context.config.udp_proxy.include_proxy_status
+                && (context.auth.is_some() || context.client_certs.is_some())
+                && let Some(value) = failure.proxy_status
+            {
+                let response = Response::builder()
+                    .status(status)
+                    .header("proxy-status", value)
+                    .body(())?;
+                respond.send_response(response, true)?;
+            } else {
+                send_error(&mut respond, status)?;
+            }
             return Ok(());
         }
     };
@@ -174,10 +200,7 @@ pub(super) async fn serve(
                         Ok(sent) => {
                             idx += sent;
                             if sent < batch.len() {
-                                let written = socket.send(&stage[idx]).await?;
-                                if written != stage[idx].len() {
-                                    anyhow::bail!("target UDP socket accepted a partial datagram");
-                                }
+                                send_target_datagram(&socket, &stage[idx]).await?;
                                 idx += 1;
                             }
                             continue;
@@ -191,11 +214,12 @@ pub(super) async fn serve(
                             );
                             continue;
                         }
+                        Err(error) if target_udp::is_message_too_large(&error) => {
+                            idx += 1;
+                            continue;
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            let written = socket.send(&stage[idx]).await?;
-                            if written != stage[idx].len() {
-                                anyhow::bail!("target UDP socket accepted a partial datagram");
-                            }
+                            send_target_datagram(&socket, &stage[idx]).await?;
                             idx += 1;
                             continue;
                         }
@@ -204,10 +228,7 @@ pub(super) async fn serve(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let written = socket.send(&stage[idx]).await?;
-                    if written != stage[idx].len() {
-                        anyhow::bail!("target UDP socket accepted a partial datagram");
-                    }
+                    send_target_datagram(&socket, &stage[idx]).await?;
                     idx += 1;
                 }
             }
@@ -233,7 +254,7 @@ pub(super) async fn serve(
             loop {
                 // Observe error-only readiness too: a connected UDP socket
                 // receiving ICMP without queued payload signals ERROR alone.
-                let received = socket
+                let received = match socket
                     .async_io(
                         tokio::io::Interest::READABLE | tokio::io::Interest::ERROR,
                         || {
@@ -241,13 +262,21 @@ pub(super) async fn serve(
                             target_udp::recv_mmsg(socket.as_raw_fd(), &mut batch)
                         },
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(received) => received,
+                    Err(error) if target_udp::is_message_too_large(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 let mut slots = [b"".as_slice(); target_udp::TARGET_BATCH_SIZE];
                 let mut slot_count = 0usize;
                 for payload in batch.datagrams(received) {
                     slots[slot_count] = payload;
                     slot_count += 1;
                 }
+                context
+                    .metrics
+                    .record_udp_target_oversize(received - slot_count);
                 let mut start = 0usize;
                 while start < slot_count {
                     let mut chunk_bytes = encoded_datagram_capsule_len(slots[start].len());
@@ -279,10 +308,15 @@ pub(super) async fn serve(
             let mut capsules = BytesMut::new();
             loop {
                 recv.clear();
-                socket.recv_buf(&mut (&mut recv).limit(recv_limit)).await?;
+                match socket.recv_buf(&mut (&mut recv).limit(recv_limit)).await {
+                    Ok(_) => {}
+                    Err(error) if target_udp::is_message_too_large(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                }
                 // Drain only packets that are already ready. The final capsule can
                 // cross the soft byte limit by at most one datagram. Flow control
                 // is applied before reading another batch.
+                let mut oversize = 0;
                 for index in 0..RESPONSE_BATCH_PACKETS {
                     let read = recv.len();
                     if read <= max_payload {
@@ -291,6 +325,7 @@ pub(super) async fn serve(
                         }
                         encoder::encode_datagram_context_zero(&recv, &mut capsules);
                     } else {
+                        oversize += 1;
                         debug!(
                             stream_id,
                             read, max_payload, "dropping oversized HTTP/2 target datagram"
@@ -303,10 +338,16 @@ pub(super) async fn serve(
                     recv.clear();
                     match socket.try_recv_buf(&mut (&mut recv).limit(recv_limit)) {
                         Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                || target_udp::is_message_too_large(&error) =>
+                        {
+                            break;
+                        }
                         Err(error) => return Err(error.into()),
                     }
                 }
+                context.metrics.record_udp_target_oversize(oversize);
                 if !capsules.is_empty() {
                     activity.touch();
                     send_data(&mut send, std::mem::take(&mut capsules).freeze(), false).await?;
@@ -315,9 +356,8 @@ pub(super) async fn serve(
         }
     };
 
-    // RFC 9298 recommends not expiring UDP mappings in less than two minutes.
     let idle_timeout =
-        Duration::from_secs(context.config.server.idle_timeout_secs).max(Duration::from_secs(120));
+        udp_idle_timeout(Duration::from_secs(context.config.server.idle_timeout_secs));
     enum Completion {
         Client(anyhow::Result<()>),
         Target(anyhow::Result<()>),

@@ -407,6 +407,8 @@ pub struct UdpProxySection {
     pub enabled: bool,
     /// Total deadline for DNS resolution and target socket setup.
     pub connect_timeout_secs: u64,
+    /// Include RFC 9209 error categories on authenticated setup failures.
+    pub include_proxy_status: bool,
     pub uri_template: String,
     pub allow_targets: Vec<String>,
     pub deny_targets: Vec<String>,
@@ -591,6 +593,7 @@ impl Default for UdpProxySection {
         Self {
             enabled: true,
             connect_timeout_secs: 10,
+            include_proxy_status: false,
             uri_template: "/.well-known/masque/udp/{target_host}/{target_port}/".into(),
             allow_targets: vec!["0.0.0.0/0".into()],
             deny_targets: default_deny_targets(),

@@ -7,6 +7,62 @@
 //!
 //! The sockets are connected, so no address is carried per message.
 
+use std::io;
+use std::net::UdpSocket;
+
+/// RFC 9298 requires the proxy to avoid introducing IP fragmentation when
+/// sending to a UDP target. On Linux, require path MTU discovery for both
+/// address families. macOS uses the per-family don't-fragment options.
+pub(crate) fn prevent_fragmentation(socket: &UdpSocket, ipv4: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        #[cfg(target_os = "linux")]
+        let (level, option, value) = if ipv4 {
+            (
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_DO,
+            )
+        } else {
+            (
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IP_PMTUDISC_DO,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let (level, option, value): (_, _, libc::c_int) = if ipv4 {
+            (libc::IPPROTO_IP, libc::IP_DONTFRAG, 1)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)
+        };
+
+        // SAFETY: The borrowed socket keeps the descriptor alive, and the
+        // option accepts a pointer to a live c_int for this call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (socket, ipv4);
+    Ok(())
+}
+
+pub(crate) fn is_message_too_large(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
 /// Datagrams moved per syscall in either direction.
 pub const TARGET_BATCH_SIZE: usize = 16;
 
@@ -146,11 +202,7 @@ pub fn detect_udp_gso(fd: std::os::fd::RawFd, segment_size: usize) -> bool {
 pub fn is_udp_gso_error(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL)
-            | Some(libc::EIO)
-            | Some(libc::EMSGSIZE)
-            | Some(libc::ENOPROTOOPT)
-            | Some(libc::EOPNOTSUPP)
+        Some(libc::EINVAL) | Some(libc::EIO) | Some(libc::ENOPROTOOPT) | Some(libc::EOPNOTSUPP)
     )
 }
 
@@ -451,7 +503,12 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
     }
 
     // SAFETY: Every header points at live iovec, payload, and control storage.
-    let sent_messages = unsafe { raw_send_mmsg(fd, &mut headers, group_count) }?;
+    let sent_messages = match unsafe { raw_send_mmsg(fd, &mut headers, group_count) } {
+        // A failed aggregate may contain smaller datagrams that still fit.
+        // Retry without segmentation before classifying a packet by its size.
+        Err(error) if is_message_too_large(&error) => return send_mmsg_plain(fd, payloads),
+        result => result?,
+    };
     Ok(groups[..sent_messages]
         .iter()
         .map(|group| group.segments)

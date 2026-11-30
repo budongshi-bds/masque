@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use crate::fxhash::FxHashMap;
 
 /// Rejected requests must not grow an unauthenticated connection without bound.
-/// Each entry stores only a status and its original deadline basis, never headers,
-/// credentials, target sockets, or request-body bytes.
+/// Each entry stores a status, an optional static Proxy-Status category, and
+/// its original deadline. It never retains request data or target details.
 const MAX_PENDING_ERROR_RESPONSES: usize = 64;
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub(crate) struct PendingErrorResponses {
 
 struct PendingErrorResponse {
     status: u16,
+    proxy_status: Option<&'static str>,
     started: Instant,
 }
 
@@ -45,11 +46,22 @@ impl PendingErrorResponses {
         stream_id: u64,
         status: u16,
     ) {
+        self.send_with_proxy_status(h3, quic, stream_id, status, None);
+    }
+
+    pub(crate) fn send_with_proxy_status(
+        &mut self,
+        h3: &mut quiche::h3::Connection,
+        quic: &mut crate::connection::ServerQuic,
+        stream_id: u64,
+        status: u16,
+        proxy_status: Option<&'static str>,
+    ) {
         // Preserve the first decision and timeout if additional HEADERS arrive.
         if self.responses.contains_key(&stream_id) {
             return;
         }
-        if !Self::try_send(h3, quic, stream_id, status) {
+        if !Self::try_send(h3, quic, stream_id, status, proxy_status) {
             return;
         }
         if self.responses.len() >= MAX_PENDING_ERROR_RESPONSES {
@@ -66,6 +78,7 @@ impl PendingErrorResponses {
             stream_id,
             PendingErrorResponse {
                 status,
+                proxy_status,
                 started: Instant::now(),
             },
         );
@@ -78,8 +91,9 @@ impl PendingErrorResponses {
         h3: &mut quiche::h3::Connection,
         quic: &mut crate::connection::ServerQuic,
     ) {
-        self.responses
-            .retain(|id, pending| Self::try_send(h3, quic, *id, pending.status));
+        self.responses.retain(|id, pending| {
+            Self::try_send(h3, quic, *id, pending.status, pending.proxy_status)
+        });
     }
 
     /// The regular idle sweep provides the same bounded lifetime as pending
@@ -106,6 +120,7 @@ impl PendingErrorResponses {
         quic: &mut crate::connection::ServerQuic,
         stream_id: u64,
         status: u16,
+        proxy_status: Option<&'static str>,
     ) -> bool {
         let status_buf = [
             b'0' + (status / 100 % 10) as u8,
@@ -116,7 +131,18 @@ impl PendingErrorResponses {
             quiche::h3::Header::new(b":status", &status_buf),
             quiche::h3::Header::new(b"content-length", b"0"),
         ];
-        match h3.send_response(quic, stream_id, &headers, true) {
+        let result = if let Some(value) = proxy_status {
+            let [status, length] = headers;
+            let headers = [
+                status,
+                length,
+                quiche::h3::Header::new(b"proxy-status", value.as_bytes()),
+            ];
+            h3.send_response(quic, stream_id, &headers, true)
+        } else {
+            h3.send_response(quic, stream_id, &headers, true)
+        };
+        match result {
             Ok(()) => {
                 // No error path consumes a request body. Release unread input
                 // after queuing the complete response without resetting output.

@@ -138,10 +138,16 @@ All metric names start with `masque_`.
 | `masque_auth_pending_max` | gauge | `listener`, `transport`, `auth` | Largest pending Basic-check count since process start |
 | `masque_auth_running` | gauge | `listener`, `transport`, `auth` | Argon2 jobs currently executing |
 | `masque_auth_running_max` | gauge | `listener`, `transport`, `auth` | Largest concurrent Argon2 count since process start |
-| `masque_packets_dropped_total` | counter | `listener`, `transport`, `auth`, `reason` | Drops at bounded shard, datagram, or TUN queues |
+| `masque_packets_dropped_total` | counter | `listener`, `transport`, `auth`, `reason` | Queue drops and oversized CONNECT-UDP responses |
 | `masque_tls_reloads_total` | counter | `result` | Successful and rejected SIGHUP TLS identity reloads |
 | `masque_roster_reloads_total` | counter | `result` | Successful and rejected active client-roster reloads |
 | `masque_forced_shutdowns_total` | counter | — | Process shutdowns that reached the drain deadline |
+
+For CONNECT-UDP, `udp_target_receive_oversize` counts target datagrams
+discarded at the receive limit, including truncated packets.
+`udp_quic_datagram_oversize` counts target responses whose HTTP Datagram
+encapsulation exceeds the current native QUIC DATAGRAM payload limit.
+`datagram_queue` tracks queue pressure separately.
 
 Labels deliberately describe only configured listeners, authentication modes,
 transports, protocols, and fixed result classes. Usernames, client identities, target
