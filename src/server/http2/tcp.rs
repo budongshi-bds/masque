@@ -22,6 +22,17 @@ use crate::uri::TcpTarget;
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
+enum RelayError {
+    Target(std::io::Error),
+    Http2(h2::Error),
+}
+
+impl From<h2::Error> for RelayError {
+    fn from(error: h2::Error) -> Self {
+        Self::Http2(error)
+    }
+}
+
 fn take_response_chunk(buf: &mut BytesMut) -> Bytes {
     // h2 charges the queued payload length. Hand off the slab directly when
     // the payload accounts for at least half of it so Bytes stays unshared
@@ -72,12 +83,14 @@ pub(super) async fn serve(
     let client_to_target = async {
         while let Some(chunk) = body.data().await {
             let chunk = chunk?;
-            target_write.write_all(&chunk).await?;
+            target_write
+                .write_all(&chunk)
+                .await
+                .map_err(RelayError::Target)?;
             body.flow_control().release_capacity(chunk.len())?;
             activity.touch();
         }
-        target_write.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
+        target_write.shutdown().await.map_err(RelayError::Target)
     };
     let relay = async {
         tokio::pin!(client_to_target);
@@ -95,11 +108,11 @@ pub(super) async fn serve(
                         reset = poll_fn(|cx| send.poll_reset(cx)) => {
                             return Err(h2::Error::from(reset?).into());
                         }
-                        read = target_read.read_buf(&mut chunk) => read?,
+                        read = target_read.read_buf(&mut chunk) => read.map_err(RelayError::Target)?,
                     };
                     if read == 0 {
                         send_data(&mut send, Bytes::new(), true).await?;
-                        return Ok::<_, anyhow::Error>(());
+                        return Ok(());
                     }
                     activity.touch();
                     send_data(&mut send, take_response_chunk(&mut buf), false).await?;
@@ -124,13 +137,23 @@ pub(super) async fn serve(
         }
     };
 
-    tokio::select! {
-        result = relay => result?,
+    let result = tokio::select! {
+        result = relay => result,
         _ = wait_until_idle(Arc::clone(&activity), Duration::from_secs(context.config.server.idle_timeout_secs)) => {
             send.send_reset(Reason::CANCEL);
+            return Ok(());
         }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(RelayError::Target(error)) => {
+            // RFC 9113 §8.5 requires CONNECT_ERROR for errors on the target
+            // TCP connection after the tunnel has been established.
+            send.send_reset(Reason::CONNECT_ERROR);
+            Err(error.into())
+        }
+        Err(RelayError::Http2(error)) => Err(error.into()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
