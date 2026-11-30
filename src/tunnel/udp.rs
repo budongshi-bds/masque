@@ -16,9 +16,7 @@ use tracing::debug;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 
-#[cfg(target_os = "linux")]
-use crate::net::target_udp;
-use crate::net::target_udp::TARGET_BATCH_SIZE;
+use crate::net::target_udp::{self, TARGET_BATCH_SIZE};
 use crate::policy::TargetPolicy;
 use crate::uri::UdpTarget;
 
@@ -282,12 +280,22 @@ fn open_connected_udp(
     enable_udp_gso: bool,
     max_datagram_size: usize,
 ) -> std::io::Result<ConnectedUdpTarget> {
+    // Mapped addresses use IPv4 PMTU policy even when DNS returned an
+    // IPv6 SocketAddr. Keep native IPv6 scope IDs intact.
+    let target_addr = match target_addr {
+        SocketAddr::V6(addr) => addr
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(target_addr, |ip| SocketAddr::from((ip, addr.port()))),
+        SocketAddr::V4(_) => target_addr,
+    };
     let bind_addr: SocketAddr = if target_addr.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
     };
     let send_socket = std::net::UdpSocket::bind(bind_addr)?;
+    target_udp::prevent_fragmentation(&send_socket, target_addr.is_ipv4())?;
     send_socket.connect(target_addr)?;
     send_socket.set_nonblocking(true)?;
 
@@ -382,19 +390,12 @@ impl UdpTunnel {
     /// Create a new UDP tunnel by binding a local socket and connecting it to
     /// the target.
     pub async fn new(stream_id: u64, target_addr: SocketAddr) -> std::io::Result<Self> {
-        // Bind to an ephemeral port. Use 0.0.0.0 for IPv4 targets, [::] for IPv6.
-        let bind_addr: SocketAddr = if target_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-
-        let send_socket = std::net::UdpSocket::bind(bind_addr)?;
-        send_socket.connect(target_addr)?;
-        send_socket.set_nonblocking(true)?;
-        let recv_socket = send_socket.try_clone()?;
-        recv_socket.set_nonblocking(true)?;
-        let socket = UdpSocket::from_std(recv_socket)?;
+        let ConnectedUdpTarget {
+            target_addr,
+            send_socket,
+            recv_socket: socket,
+            ..
+        } = open_connected_udp(target_addr, false, 0)?;
 
         debug!(
             stream_id,
@@ -486,72 +487,54 @@ impl UdpTunnel {
         }
         self.last_activity = Instant::now();
 
-        #[cfg(target_os = "linux")]
-        let result = {
-            use std::os::fd::AsRawFd;
-            let staged = self.send_stage.len();
-            match target_udp::send_mmsg(
-                self.send_socket.as_raw_fd(),
-                &self.send_stage,
-                self.udp_gso,
-            ) {
-                Ok(sent) => {
-                    if sent < staged {
-                        debug!(
-                            stream_id = self.stream_id,
-                            dropped = staged - sent,
-                            "target socket accepted only part of the batch"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(error) if self.udp_gso && target_udp::is_udp_gso_error(&error) => {
-                    self.udp_gso = false;
-                    warn!(
-                        stream_id = self.stream_id,
-                        %error,
-                        "target UDP GSO unavailable, falling back to sendmmsg"
-                    );
-                    match target_udp::send_mmsg(
-                        self.send_socket.as_raw_fd(),
-                        &self.send_stage,
-                        false,
-                    ) {
-                        Ok(sent) => {
-                            if sent < staged {
-                                debug!(
-                                    stream_id = self.stream_id,
-                                    dropped = staged - sent,
-                                    "target socket accepted only part of the batch"
-                                );
-                            }
-                            Ok(())
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            }
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let result = {
-            let mut result = Ok(());
-            for payload in &self.send_stage {
-                match self.send_socket.send(payload.as_ref()) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
-            }
-            result
-        };
-
+        let result = self.send_staged_datagrams();
         self.send_stage.clear();
         result
+    }
+
+    fn send_staged_datagrams(&mut self) -> std::io::Result<()> {
+        let mut pending = self.send_stage.as_slice();
+        while !pending.is_empty() {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd as _;
+
+                match target_udp::send_mmsg(self.send_socket.as_raw_fd(), pending, self.udp_gso) {
+                    Ok(sent) => {
+                        pending = &pending[sent..];
+                        if pending.is_empty() {
+                            break;
+                        }
+                        // sendmmsg reports the prefix but hides the first error.
+                        // Inspect that packet individually before the next batch.
+                    }
+                    Err(error) if self.udp_gso && target_udp::is_udp_gso_error(&error) => {
+                        self.udp_gso = false;
+                        warn!(
+                            stream_id = self.stream_id,
+                            %error,
+                            "target UDP GSO unavailable, falling back to sendmmsg"
+                        );
+                        continue;
+                    }
+                    Err(error) if target_udp::is_message_too_large(&error) => {
+                        pending = &pending[1..];
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error),
+                }
+            }
+
+            match self.send_socket.send(&pending[0]) {
+                Ok(_) => {}
+                Err(error) if target_udp::is_message_too_large(&error) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+            pending = &pending[1..];
+        }
+        Ok(())
     }
 
     /// Wait for a packet from the target.
@@ -585,6 +568,41 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn mapped_ipv4_uses_an_ipv4_target_socket() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let mapped = SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            target_addr.port(),
+        ));
+        let prepared = open_connected_udp(mapped, false, 0).unwrap();
+        assert_eq!(prepared.target_addr, target_addr);
+        assert!(prepared.send_socket.local_addr().unwrap().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn oversized_target_send_preserves_other_datagrams_in_the_batch() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut tunnel = UdpTunnel::new(0, target.local_addr().unwrap())
+            .await
+            .unwrap();
+        // IPv4 allows at most 65,507 UDP payload bytes even on a jumbo route.
+        tunnel.stage_to_target(Bytes::from_static(b"before"));
+        tunnel.stage_to_target(Bytes::from(vec![0; 65_508]));
+        tunnel.stage_to_target(Bytes::from_static(b"after"));
+        tunnel.flush_to_target().unwrap();
+
+        let mut recv = [0; 64];
+        for expected in [b"before".as_slice(), b"after".as_slice()] {
+            let length = tokio::time::timeout(Duration::from_secs(2), target.recv(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&recv[..length], expected);
+        }
+    }
 
     fn loopback_policy() -> TargetPolicy {
         TargetPolicy::new(&["127.0.0.0/8".into()], &[]).unwrap()

@@ -500,6 +500,9 @@ impl Shard {
                 loop {
                     let len = match recv_socket.recv(&mut buffer).await {
                         Ok(len) => len,
+                        Err(error) if crate::net::target_udp::is_message_too_large(&error) => {
+                            continue;
+                        }
                         Err(error) => {
                             report_udp_receive_error(
                                 &response_tx,
@@ -538,6 +541,7 @@ impl Shard {
             loop {
                 let received = match recv_target_batch(&recv_socket, &mut batch).await {
                     Ok(received) => received,
+                    Err(error) if crate::net::target_udp::is_message_too_large(&error) => continue,
                     Err(error) => {
                         report_udp_receive_error(&response_tx, connection_index, stream_id, error)
                             .await;

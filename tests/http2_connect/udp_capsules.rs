@@ -118,6 +118,33 @@ async fn every_context_zero_width_accepts_the_configured_udp_payload_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_ipv4_target_send_keeps_the_stream_open() {
+    let files = TestFiles::new();
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = http2_config(&files);
+    config.http2.max_datagram_size = 65_527;
+    let (server_addr, server_task) = spawn_http2_config(config).await;
+    let (mut client, driver) = connect_h2(server_addr).await;
+    let (response, mut request_body) = client
+        .send_request(udp_request(target.local_addr().unwrap()), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut response_body = response.into_body();
+
+    // The capsule fits the configured limit, but the UDP socket rejects
+    // its payload because it exceeds the maximum for a single IPv4 packet.
+    let mut wire = datagram_capsule(&[0], &vec![0x5a; 65_508]);
+    wire.extend_from_slice(&datagram_capsule(&[0], b"still open"));
+    request_body.send_data(Bytes::from(wire), false).unwrap();
+    assert_echo(&target, &mut response_body, b"still open").await;
+
+    request_body.send_data(Bytes::new(), true).unwrap();
+    server_task.abort();
+    driver.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_headroom_never_relaxes_the_udp_payload_limit() {
     const LIMIT: usize = 1200;
     let files = TestFiles::new();
