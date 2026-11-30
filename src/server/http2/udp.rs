@@ -108,7 +108,18 @@ pub(super) async fn serve(
                 "HTTP/2 UDP target setup failed"
             );
             let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            send_error(&mut respond, status)?;
+            if context.config.udp_proxy.include_proxy_status
+                && (context.auth.is_some() || context.client_certs.is_some())
+                && let Some(value) = failure.proxy_status
+            {
+                let response = Response::builder()
+                    .status(status)
+                    .header("proxy-status", value)
+                    .body(())?;
+                respond.send_response(response, true)?;
+            } else {
+                send_error(&mut respond, status)?;
+            }
             return Ok(());
         }
     };

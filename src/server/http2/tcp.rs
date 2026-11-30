@@ -54,7 +54,7 @@ pub(super) async fn serve(
     };
     let (stream, target_addr) = match result {
         Ok(connected) => connected,
-        Err(TcpSetupFailure { status, reason }) => {
+        Err(TcpSetupFailure { status, reason, .. }) => {
             warn!(stream_id, %reason, "HTTP/2 TCP target setup failed");
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             send_error(&mut respond, status)?;

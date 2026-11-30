@@ -19,6 +19,7 @@ use crate::policy::TargetPolicy;
 pub struct TargetSetupFailure {
     pub status: u16,
     pub reason: String,
+    pub(crate) proxy_status: Option<&'static str>,
 }
 
 impl TargetSetupFailure {
@@ -26,6 +27,7 @@ impl TargetSetupFailure {
         Self {
             status: 504,
             reason: format!("target {operation} timed out"),
+            proxy_status: None,
         }
     }
 
@@ -33,6 +35,13 @@ impl TargetSetupFailure {
         Self {
             status: 502,
             reason: format!("target {protocol} connect failed: {error}"),
+            proxy_status: Some(match error.kind() {
+                std::io::ErrorKind::ConnectionRefused => "masque; error=connection_refused",
+                std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable => {
+                    "masque; error=destination_ip_unroutable"
+                }
+                _ => "masque; error=proxy_internal_error",
+            }),
         }
     }
 }
@@ -84,6 +93,7 @@ where
         return Err(TargetSetupFailure {
             status: 403,
             reason: "target port denied by policy".into(),
+            proxy_status: None,
         });
     }
     let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -95,9 +105,15 @@ where
                 return Err(TargetSetupFailure {
                     status: 502,
                     reason: format!("target DNS resolution failed: {error}"),
+                    proxy_status: Some("masque; error=dns_error"),
                 });
             }
-            Err(_) => return Err(TargetSetupFailure::timeout("DNS resolution")),
+            Err(_) => {
+                return Err(TargetSetupFailure {
+                    proxy_status: Some("masque; error=dns_timeout"),
+                    ..TargetSetupFailure::timeout("DNS resolution")
+                });
+            }
         }
     };
 
@@ -113,6 +129,7 @@ where
         return Err(TargetSetupFailure {
             status: 502,
             reason: "target DNS resolution returned no addresses".into(),
+            proxy_status: Some("masque; error=dns_error"),
         });
     }
 
@@ -126,6 +143,7 @@ where
         return Err(TargetSetupFailure {
             status: 403,
             reason: "target denied by policy".into(),
+            proxy_status: Some("masque; error=destination_ip_prohibited"),
         });
     }
 

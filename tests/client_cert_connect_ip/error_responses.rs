@@ -782,3 +782,59 @@ fn malformed_initial_headers_never_open_a_target() {
     );
     target.accept().unwrap();
 }
+
+#[test]
+fn udp_proxy_status_is_opt_in_and_requires_authentication() {
+    let password_hash = masque::auth::hash_password(BASIC_PASSWORD.as_bytes()).unwrap();
+    let credentials = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{BASIC_USERNAME}:{BASIC_PASSWORD}"))
+    );
+    for (protected, enabled) in [(true, false), (false, true), (true, true)] {
+        let mut config = ServerConfig::default();
+        config.udp_proxy.include_proxy_status = enabled;
+        config.listeners[0].auth.enabled = protected;
+        config.listeners[0].auth.username = BASIC_USERNAME.into();
+        config.listeners[0].auth.password_hash = password_hash.clone();
+        let (_dir, mut client) = error_client(config, 262_144, 8192);
+        for send_credentials in [false, true] {
+            let mut headers = vec![
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":protocol", b"connect-udp"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"localhost"),
+                quiche::h3::Header::new(b":path", b"/.well-known/masque/udp/0.0.0.0/53/"),
+                quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+            ];
+            if send_credentials {
+                headers.push(quiche::h3::Header::new(
+                    b"proxy-authorization",
+                    credentials.as_bytes(),
+                ));
+            }
+            let stream = send(&mut client, &headers, true);
+            let headers = client
+                .response_headers(stream, Duration::from_secs(5))
+                .unwrap();
+            let header = |name: &[u8]| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key.as_slice() == name)
+                    .map(|(_, value)| value.as_slice())
+            };
+            assert_eq!(
+                header(b":status"),
+                Some(if protected && !send_credentials {
+                    b"404".as_slice()
+                } else {
+                    b"403".as_slice()
+                })
+            );
+            assert_eq!(
+                header(b"proxy-status"),
+                (protected && enabled && send_credentials)
+                    .then_some(b"masque; error=destination_ip_prohibited".as_slice())
+            );
+        }
+    }
+}

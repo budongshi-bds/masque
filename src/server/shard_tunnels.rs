@@ -451,12 +451,19 @@ impl Shard {
                     "UDP tunnel setup failed"
                 );
                 if let Some(h3) = client.h3.as_mut() {
-                    Self::send_error_response(
+                    let proxy_status = if self.config.udp_proxy.include_proxy_status
+                        && (self.auth.is_some() || client.identity.is_some())
+                    {
+                        failure.proxy_status
+                    } else {
+                        None
+                    };
+                    client.pending_error_responses.send_with_proxy_status(
                         h3,
                         &mut client.quic,
-                        &mut client.pending_error_responses,
                         stream_id,
                         failure.status,
+                        proxy_status,
                     );
                 }
                 return;

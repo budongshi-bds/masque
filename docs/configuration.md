@@ -967,6 +967,7 @@ IPv6/IPv4 connection attempts. The server starts the other address family after
 [udp_proxy]
 enabled = true
 connect_timeout_secs = 10
+include_proxy_status = false
 uri_template = "/.well-known/masque/udp/{target_host}/{target_port}/"
 enable_udp_gso = false
 allow_targets = ["0.0.0.0/0", "::/0"]
@@ -980,6 +981,11 @@ Omitting `[udp_proxy]` or `deny_targets` uses the same private, link-local and
 loopback denies as TCP. Explicit lists, including `deny_targets = []`, retain
 their meaning. The UDP allow default remains IPv4-only; the dual-stack example
 above explicitly enables IPv6.
+
+Set `include_proxy_status = true` to send a standard RFC 9209 error
+category on authenticated CONNECT-UDP target setup failures over HTTP/2
+and HTTP/3. The field is off by default. HTTP status codes stay the same
+and the field contains no target address or system error text.
 
 The template must retain `{target_host}` and `{target_port}`.
 `connect_timeout_secs` (`1..300`) bounds the complete DNS and socket setup; a
