@@ -7,6 +7,25 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.1 - 2026-11-30
+
+### Fixed
+
+- Enforce a two-minute minimum for idle HTTP/3 CONNECT-UDP mappings.
+- Prevent IPv4 and IPv6 fragmentation on CONNECT-UDP target sockets, and
+  discard oversized datagrams individually while retaining the tunnel.
+- Send CONNECT_ERROR when the target TCP connection fails on an established
+  HTTP/2 CONNECT stream.
+- Retry local status socket accept failures with a bounded delay and log them.
+
+### Added
+
+- Distinguish oversized target UDP responses from send-queue drops in metrics.
+- Support opt-in Proxy-Status categories on authenticated CONNECT-UDP setup
+  failures over HTTP/2 and HTTP/3.
+- Clarify the supported security release series and private reporting process.
+
+
 ## 0.1.0 - 2026-11-28
 
 ### Added
