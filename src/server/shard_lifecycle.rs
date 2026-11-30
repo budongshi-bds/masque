@@ -63,6 +63,7 @@ impl Shard {
     pub(super) fn cleanup_idle_tunnels(&mut self, timeout: Duration) {
         // Collect idle IP tunnel info so we can clean up after the loop.
         let mut idle_ip_tunnels = Vec::new();
+        let udp_timeout = crate::tunnel::udp::udp_idle_timeout(timeout);
         let dirty = &mut self.dirty;
 
         for (conn_id, client) in &mut self.connections {
@@ -163,7 +164,7 @@ impl Shard {
                 let drain_expired = capsule_streams
                     .get(stream_id)
                     .and_then(|stream| stream.drain_expired(timeout));
-                if !drain_expired.unwrap_or_else(|| tunnel.is_idle(timeout)) {
+                if !drain_expired.unwrap_or_else(|| tunnel.is_idle(udp_timeout)) {
                     return true;
                 }
                 info!(stream_id, "closing idle UDP tunnel");

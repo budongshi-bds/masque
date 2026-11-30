@@ -37,6 +37,12 @@ const MAX_EARLY_DATAGRAMS_PER_TUNNEL: usize = 8;
 const MAX_EARLY_DATAGRAM_BYTES_PER_TUNNEL: usize = 64 * 1024;
 const MAX_EARLY_DATAGRAM_BYTES_PER_CONNECTION: usize = 64 * 1024;
 
+/// RFC 9298 recommends at least two minutes before expiring an idle UDP
+/// mapping. Setup, connection, and post-FIN drain deadlines are independent.
+pub(crate) fn udp_idle_timeout(timeout: Duration) -> Duration {
+    timeout.max(Duration::from_secs(120))
+}
+
 /// Shared allocation budget for every early-DATAGRAM queue on one QUIC
 /// connection. Keeping the counter beside the retained bytes makes stream
 /// reset, authentication failure, and connection teardown release capacity

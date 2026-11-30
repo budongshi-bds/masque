@@ -25,7 +25,7 @@ use crate::capsule::decoder::DecodeError;
 use crate::capsule::encoder;
 use crate::metrics::TunnelProtocol;
 use crate::net::target_udp;
-use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target};
+use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target, udp_idle_timeout};
 use crate::uri::UdpTarget;
 use crate::varint;
 
@@ -315,9 +315,8 @@ pub(super) async fn serve(
         }
     };
 
-    // RFC 9298 recommends not expiring UDP mappings in less than two minutes.
     let idle_timeout =
-        Duration::from_secs(context.config.server.idle_timeout_secs).max(Duration::from_secs(120));
+        udp_idle_timeout(Duration::from_secs(context.config.server.idle_timeout_secs));
     enum Completion {
         Client(anyhow::Result<()>),
         Target(anyhow::Result<()>),
