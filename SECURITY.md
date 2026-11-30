@@ -2,15 +2,16 @@
 
 ## Supported versions
 
-Until the first stable release, only the latest published pre-release is
-supported with security fixes.
+The latest stable release is supported with security fixes.
 
 ## Reporting a vulnerability
 
 Do not open a public issue for a suspected vulnerability. Use GitHub's
 [private vulnerability reporting](https://github.com/zenith-dev-v/masque-server/security/advisories/new)
 for authentication bypasses, denial-of-service vectors, unsafe-code defects,
-policy bypasses, request smuggling, or traffic disclosure.
+policy bypasses, request smuggling, or traffic disclosure. If the private form
+is unavailable, open an issue asking for a private reporting channel. Keep all
+vulnerability details out of that issue.
 
 Include the affected version or commit, deployment platform, reproduction
 steps, and impact. Remove real credentials, certificates, IP addresses, and
