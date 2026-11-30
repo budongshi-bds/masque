@@ -638,6 +638,12 @@ impl ListenerMetrics {
                     as fn(&ShardMetrics) -> &AtomicU64,
             ),
             ("datagram_queue", |shard| &shard.dropped_datagram_queue),
+            ("udp_quic_datagram_oversize", |shard| {
+                &shard.dropped_udp_quic_oversize
+            }),
+            ("udp_target_receive_oversize", |shard| {
+                &*shard.dropped_udp_target_oversize
+            }),
             ("tun_queue", |shard| &*shard.dropped_tun_queue),
         ] {
             writeln!(
@@ -720,6 +726,7 @@ define_shard_metrics! {
         tcp_relay_events,
         tcp_relay_bytes,
         dropped_datagram_queue,
+        dropped_udp_quic_oversize,
     ],
     padded: [
         quic_cross_shard_forwarded_packets,
@@ -736,6 +743,7 @@ define_shard_metrics! {
         auth_running_max,
         dropped_shard_queue,
         dropped_tun_queue,
+        dropped_udp_target_oversize,
     ],
 }
 
@@ -971,6 +979,20 @@ impl ShardMetrics {
         }
         self.dropped_datagram_queue
             .fetch_add(packets as u64, RELAXED);
+    }
+
+    pub(crate) fn record_udp_target_oversize(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.dropped_udp_target_oversize
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_udp_quic_oversize(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.dropped_udp_quic_oversize
+                .fetch_add(packets as u64, RELAXED);
+        }
     }
 
     pub(crate) fn record_tun_queue_drop(&self, packets: usize) {
@@ -1235,7 +1257,7 @@ const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
     ),
     (
         "masque_packets_dropped_total",
-        "Packets dropped by bounded internal queues.",
+        "Packets dropped due to queue capacity or datagram size limits.",
         "counter"
     ),
 ];
@@ -1297,6 +1319,8 @@ mod tests {
         listener.record_quic_migration_source_limit();
         listener.record_cross_shard_forward(3, 3600);
         listener.record_shard_queue_drop(2);
+        listener.record_udp_target_oversize(3);
+        listener.record_udp_quic_oversize(5);
         listener.record_tcp_relay_batch(4, 256 * 1024);
         listener.update_tunnels([0, 0, 0], [1, 2, 1]);
         listener.record_auth_success();
@@ -1361,6 +1385,12 @@ mod tests {
         ));
         assert!(rendered.contains(
             "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"shard_queue\"} 2"
+        ));
+        assert!(rendered.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_target_receive_oversize\"} 3"
+        ));
+        assert!(rendered.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_quic_datagram_oversize\"} 5"
         ));
         assert!(rendered.contains(
             "masque_tunnels_active{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",protocol=\"udp\"} 2"

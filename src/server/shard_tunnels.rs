@@ -489,6 +489,7 @@ impl Shard {
         let (send_socket, socket, target_addr, target_udp_gso) = prepared.into_http3();
         let recv_socket = Arc::clone(&socket);
         let response_tx = self.udp_response_tx.clone();
+        let metrics = Arc::clone(&self.metrics);
         let capsule_transport = !client.native_datagrams();
         let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
         let recv_task = tokio::spawn(async move {
@@ -515,6 +516,7 @@ impl Shard {
                         }
                     };
                     if len > capsules::MAX_UDP_PAYLOAD {
+                        metrics.record_udp_target_oversize(1);
                         continue;
                     }
                     if response_tx
@@ -549,9 +551,12 @@ impl Shard {
                     }
                 };
 
-                let Some(datagrams) =
-                    UdpDatagrams::from_batch_into(&batch, received, &header, &mut encode_scratch)
-                else {
+                let datagrams =
+                    UdpDatagrams::from_batch_into(&batch, received, &header, &mut encode_scratch);
+                metrics.record_udp_target_oversize(
+                    received - datagrams.as_ref().map_or(0, UdpDatagrams::len),
+                );
+                let Some(datagrams) = datagrams else {
                     continue;
                 };
                 if response_tx

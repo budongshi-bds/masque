@@ -263,6 +263,9 @@ pub(super) async fn serve(
                     slots[slot_count] = payload;
                     slot_count += 1;
                 }
+                context
+                    .metrics
+                    .record_udp_target_oversize(received - slot_count);
                 let mut start = 0usize;
                 while start < slot_count {
                     let mut chunk_bytes = encoded_datagram_capsule_len(slots[start].len());
@@ -302,6 +305,7 @@ pub(super) async fn serve(
                 // Drain only packets that are already ready. The final capsule can
                 // cross the soft byte limit by at most one datagram. Flow control
                 // is applied before reading another batch.
+                let mut oversize = 0;
                 for index in 0..RESPONSE_BATCH_PACKETS {
                     let read = recv.len();
                     if read <= max_payload {
@@ -310,6 +314,7 @@ pub(super) async fn serve(
                         }
                         encoder::encode_datagram_context_zero(&recv, &mut capsules);
                     } else {
+                        oversize += 1;
                         debug!(
                             stream_id,
                             read, max_payload, "dropping oversized HTTP/2 target datagram"
@@ -331,6 +336,7 @@ pub(super) async fn serve(
                         Err(error) => return Err(error.into()),
                     }
                 }
+                context.metrics.record_udp_target_oversize(oversize);
                 if !capsules.is_empty() {
                     activity.touch();
                     send_data(&mut send, std::mem::take(&mut capsules).freeze(), false).await?;

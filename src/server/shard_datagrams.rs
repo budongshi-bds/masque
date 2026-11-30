@@ -244,6 +244,7 @@ impl Shard {
                 tunnel.last_activity = Instant::now();
 
                 let datagram_count = datagrams.len();
+                let mut oversize = 0;
                 for (index, datagram) in datagrams.into_packets().enumerate() {
                     if !client.native_datagrams() {
                         if let Ok(decoded) = datagram::decode_ref(&datagram)
@@ -263,8 +264,7 @@ impl Shard {
                                 .record_datagram_queue_drop(datagram_count - index);
                             break;
                         }
-                        // Oversized, or datagrams disabled. Dropping this one
-                        // says nothing about the next, so keep draining.
+                        Err(quiche::Error::BufferTooShort) => oversize += 1,
                         Err(e) => {
                             debug!(
                                 stream_id = batch.stream_id,
@@ -274,6 +274,7 @@ impl Shard {
                         }
                     }
                 }
+                self.metrics.record_udp_quic_oversize(oversize);
             }
 
             if queue_full {
