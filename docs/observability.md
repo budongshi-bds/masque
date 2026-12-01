@@ -147,6 +147,9 @@ For CONNECT-UDP, `udp_target_receive_oversize` counts target datagrams
 discarded at the receive limit, including truncated packets.
 `udp_quic_datagram_oversize` counts target responses whose HTTP Datagram
 encapsulation exceeds the current native QUIC DATAGRAM payload limit.
+`udp_target_send_oversize` counts client datagrams discarded after the
+target socket reports that the packet is too large. GSO fallback counts
+only packets confirmed to have exceeded the limit.
 `datagram_queue` tracks queue pressure separately.
 
 Labels deliberately describe only configured listeners, authentication modes,

@@ -838,3 +838,53 @@ fn udp_proxy_status_is_opt_in_and_requires_authentication() {
         }
     }
 }
+
+#[test]
+fn tcp_proxy_status_requires_opt_in_and_authentication() {
+    let auth = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{BASIC_USERNAME}:{BASIC_PASSWORD}"))
+    );
+    let hash = masque::auth::hash_password(BASIC_PASSWORD.as_bytes()).unwrap();
+    for (protected, enabled) in [(true, false), (false, true), (true, true)] {
+        let mut config = ServerConfig::default();
+        config.tcp_proxy.include_proxy_status = enabled;
+        config.listeners[0].auth.enabled = protected;
+        config.listeners[0].auth.username = BASIC_USERNAME.into();
+        config.listeners[0].auth.password_hash = hash.clone();
+        let (_env, mut client) = error_client(config, 262_144, 8192);
+        for authenticated in [false, true] {
+            let mut request = vec![
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":authority", b"0.0.0.0:443"),
+            ];
+            if authenticated {
+                request.push(quiche::h3::Header::new(
+                    b"proxy-authorization",
+                    auth.as_bytes(),
+                ));
+            }
+            let stream = send(&mut client, &request, true);
+            let headers = client
+                .response_headers(stream, Duration::from_secs(5))
+                .unwrap();
+            let get = |name: &[u8]| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key.as_slice() == name)
+                    .map(|(_, value)| value.as_slice())
+            };
+            let expected = if protected && !authenticated {
+                b"404"
+            } else {
+                b"403"
+            };
+            assert_eq!(get(b":status"), Some(expected.as_slice()));
+            assert_eq!(
+                get(b"proxy-status"),
+                (protected && enabled && authenticated)
+                    .then_some(b"masque; error=destination_ip_prohibited".as_slice())
+            );
+        }
+    }
+}

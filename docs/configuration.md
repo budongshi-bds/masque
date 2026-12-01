@@ -932,6 +932,7 @@ full-size packets before using CONNECT-IP through two hops.
 ```toml
 [tcp_proxy]
 enabled = true
+include_proxy_status = false
 connect_timeout_secs = 10
 allow_targets = ["0.0.0.0/0", "::/0"]
 deny_targets = [
@@ -960,6 +961,11 @@ explicitly allow it instead.
 `connect_timeout_secs` (`1..300`) covers both DNS resolution and the staggered
 IPv6/IPv4 connection attempts. The server starts the other address family after
 250 ms, or immediately when the preceding attempt fails.
+
+When enabled, TCP's `include_proxy_status` returns a standard RFC 9209
+error category to an authenticated CONNECT client if target setup fails.
+It defaults to `false` and applies independently of the CONNECT-UDP
+setting. The header carries no target address or system error text.
 
 ## UDP policy
 

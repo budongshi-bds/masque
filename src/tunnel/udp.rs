@@ -16,6 +16,7 @@ use tracing::debug;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 
+use crate::metrics::ShardMetrics;
 use crate::net::target_udp::{self, TARGET_BATCH_SIZE};
 use crate::policy::TargetPolicy;
 use crate::uri::UdpTarget;
@@ -482,17 +483,31 @@ impl UdpTunnel {
     /// A datagram the socket refuses is dropped rather than retried: UDP has no
     /// delivery guarantee and the client will retransmit if it cares.
     pub fn flush_to_target(&mut self) -> std::io::Result<()> {
+        self.flush_counting_oversize(&mut 0)
+    }
+
+    pub(crate) fn flush_to_target_with_metrics(
+        &mut self,
+        metrics: &ShardMetrics,
+    ) -> std::io::Result<()> {
+        let mut oversize = 0;
+        let result = self.flush_counting_oversize(&mut oversize);
+        metrics.record_udp_target_send_oversize(oversize);
+        result
+    }
+
+    fn flush_counting_oversize(&mut self, oversize: &mut usize) -> std::io::Result<()> {
         if self.send_stage.is_empty() {
             return Ok(());
         }
         self.last_activity = Instant::now();
 
-        let result = self.send_staged_datagrams();
+        let result = self.send_staged_datagrams(oversize);
         self.send_stage.clear();
         result
     }
 
-    fn send_staged_datagrams(&mut self) -> std::io::Result<()> {
+    fn send_staged_datagrams(&mut self, oversize: &mut usize) -> std::io::Result<()> {
         let mut pending = self.send_stage.as_slice();
         while !pending.is_empty() {
             #[cfg(target_os = "linux")]
@@ -518,6 +533,7 @@ impl UdpTunnel {
                         continue;
                     }
                     Err(error) if target_udp::is_message_too_large(&error) => {
+                        *oversize += 1;
                         pending = &pending[1..];
                         continue;
                     }
@@ -528,7 +544,7 @@ impl UdpTunnel {
 
             match self.send_socket.send(&pending[0]) {
                 Ok(_) => {}
-                Err(error) if target_udp::is_message_too_large(&error) => {}
+                Err(error) if target_udp::is_message_too_large(&error) => *oversize += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
             }
@@ -592,7 +608,9 @@ mod tests {
         tunnel.stage_to_target(Bytes::from_static(b"before"));
         tunnel.stage_to_target(Bytes::from(vec![0; 65_508]));
         tunnel.stage_to_target(Bytes::from_static(b"after"));
-        tunnel.flush_to_target().unwrap();
+        let mut oversize = 0;
+        tunnel.flush_counting_oversize(&mut oversize).unwrap();
+        assert_eq!(oversize, 1);
 
         let mut recv = [0; 64];
         for expected in [b"before".as_slice(), b"after".as_slice()] {

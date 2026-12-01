@@ -1525,3 +1525,56 @@ fn ech_check_config_validates_public_names_and_key_matching() {
     let err = masque::server::validate_config(&config).unwrap_err();
     assert!(format!("{err:#}").contains("no supported config matching its private key"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_proxy_status_requires_opt_in_and_authentication() {
+    let files = TestFiles::new();
+    let hash = masque::auth::hash_password(b"probe-password").unwrap();
+    let credentials = format!("Basic {}", STANDARD.encode("probe-user:probe-password"));
+    for (protected, enabled) in [(true, false), (false, true), (true, true)] {
+        let mut config = http2_config(&files);
+        config.tcp_proxy.include_proxy_status = enabled;
+        config.listeners[0].auth.enabled = protected;
+        config.listeners[0].auth.users = vec![BasicUser {
+            username: "probe-user".into(),
+            password_hash: hash.clone(),
+        }];
+        let (addr, server) = spawn_http2_config(config).await;
+        let (client, driver) = connect_h2(addr).await;
+        // An unspecified target is rejected by the policy on both transports.
+        for authenticated in [false, true] {
+            let mut request = connect_request("0.0.0.0:443".parse().unwrap());
+            if authenticated {
+                request
+                    .headers_mut()
+                    .insert("proxy-authorization", credentials.parse().unwrap());
+            }
+            let (response, _) = client
+                .clone()
+                .ready()
+                .await
+                .unwrap()
+                .send_request(request, true)
+                .unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(
+                response.status(),
+                if protected && !authenticated {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("proxy-status")
+                    .map(|value| value.to_str().unwrap()),
+                (protected && enabled && authenticated)
+                    .then_some("masque; error=destination_ip_prohibited")
+            );
+        }
+        driver.abort();
+        server.abort();
+    }
+}

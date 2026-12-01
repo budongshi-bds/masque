@@ -14,7 +14,8 @@ use tracing::{info, warn};
 
 use super::ConnectionContext;
 use super::support::{
-    Activity, TunnelMetricsGuard, send_data, send_error, until_reset, wait_until_idle,
+    Activity, TunnelMetricsGuard, send_data, send_error_with_proxy_status, until_reset,
+    wait_until_idle,
 };
 use crate::metrics::TunnelProtocol;
 use crate::tunnel::tcp::{TcpSetupFailure, resolve_and_connect};
@@ -65,10 +66,16 @@ pub(super) async fn serve(
     };
     let (stream, target_addr) = match result {
         Ok(connected) => connected,
-        Err(TcpSetupFailure { status, reason, .. }) => {
+        Err(TcpSetupFailure {
+            status,
+            reason,
+            proxy_status,
+        }) => {
             warn!(stream_id, %reason, "HTTP/2 TCP target setup failed");
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            send_error(&mut respond, status)?;
+            let include = context.config.tcp_proxy.include_proxy_status
+                && (context.auth.is_some() || context.client_certs.is_some());
+            send_error_with_proxy_status(&mut respond, status, proxy_status.filter(|_| include))?;
             return Ok(());
         }
     };

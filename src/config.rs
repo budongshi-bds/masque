@@ -422,6 +422,8 @@ pub struct UdpProxySection {
 #[serde(default, deny_unknown_fields)]
 pub struct TcpProxySection {
     pub enabled: bool,
+    /// Include RFC 9209 error categories on authenticated setup failures.
+    pub include_proxy_status: bool,
     pub connect_timeout_secs: u64,
     pub allow_targets: Vec<String>,
     pub deny_targets: Vec<String>,
@@ -606,6 +608,7 @@ impl Default for TcpProxySection {
     fn default() -> Self {
         Self {
             enabled: true,
+            include_proxy_status: false,
             connect_timeout_secs: 10,
             allow_targets: vec!["0.0.0.0/0".into(), "::/0".into()],
             deny_targets: default_deny_targets(),

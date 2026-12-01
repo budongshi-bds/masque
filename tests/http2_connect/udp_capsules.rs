@@ -123,7 +123,11 @@ async fn oversized_ipv4_target_send_keeps_the_stream_open() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut config = http2_config(&files);
     config.http2.max_datagram_size = 65_527;
-    let (server_addr, server_task) = spawn_http2_config(config).await;
+    config.observability.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    let mut server = Server::bind(config).await.unwrap();
+    let server_addr = server.listen_addrs()[0];
+    let metrics_addr = server.observability_addr().unwrap();
+    let server_task = tokio::spawn(async move { server.run().await.unwrap() });
     let (mut client, driver) = connect_h2(server_addr).await;
     let (response, mut request_body) = client
         .send_request(udp_request(target.local_addr().unwrap()), false)
@@ -138,6 +142,23 @@ async fn oversized_ipv4_target_send_keeps_the_stream_open() {
     wire.extend_from_slice(&datagram_capsule(&[0], b"still open"));
     request_body.send_data(Bytes::from(wire), false).unwrap();
     assert_echo(&target, &mut response_body, b"still open").await;
+    let mut metrics = TcpStream::connect(metrics_addr).await.unwrap();
+    metrics
+        .write_all(b"GET /metrics HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut scrape = String::new();
+    tokio::time::timeout(Duration::from_secs(2), metrics.read_to_string(&mut scrape))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        scrape.lines().any(|line| {
+            line.starts_with("masque_packets_dropped_total{")
+                && line.ends_with("reason=\"udp_target_send_oversize\"} 1")
+        }),
+        "{scrape}"
+    );
 
     request_body.send_data(Bytes::new(), true).unwrap();
     server_task.abort();
