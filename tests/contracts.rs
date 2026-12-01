@@ -306,3 +306,49 @@ fn client_config_stdout_is_explicitly_marked_as_secret() {
     assert_eq!(data["password"], "secret");
     assert!(String::from_utf8_lossy(&output.stderr).contains("plaintext password"));
 }
+
+#[test]
+fn certificate_enrollment_accepts_a_dns_endpoint() {
+    let dir = support::TempDir::new("dns-certificate-enrollment");
+    let (cert, _, _) =
+        support::write_ec_identity(dir.path(), "server", Some("proxy.example"), true);
+    let config = dir.path().join("masque.toml");
+    let output = dir.path().join("client.json");
+    std::fs::write(
+        &config,
+        "[[listeners]]\nlisten_addr = \"127.0.0.1:443\"\n[listeners.auth]\nenabled = false\n",
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_masque-server"))
+        .arg("--config")
+        .arg(config)
+        .arg("--cert")
+        .arg(cert)
+        .args([
+            "enroll-client",
+            "--name",
+            "example",
+            "--endpoint",
+            "proxy.example:443",
+            "--ipv4",
+            "192.0.2.5",
+            "--out",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(json["endpoint"], "proxy.example:443");
+    assert_eq!(json["ipv4"], "192.0.2.5");
+    assert!(
+        json["endpoint_pub_key"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN PUBLIC KEY")
+    );
+}

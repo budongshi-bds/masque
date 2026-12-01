@@ -61,6 +61,9 @@ impl Authority {
 }
 
 pub fn validate_server_name(value: &str) -> Result<(), ProbeFailure> {
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
     if value.is_empty()
         || value
             .bytes()
@@ -69,7 +72,7 @@ pub fn validate_server_name(value: &str) -> Result<(), ProbeFailure> {
     {
         return Err(ProbeFailure::new(
             "INVALID_SERVER_NAME",
-            "--server-name must be one DNS name without a port",
+            "--server-name must be a DNS name or bare IP address without a port",
         ));
     }
     Ok(())

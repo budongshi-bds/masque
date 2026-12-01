@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -99,8 +99,10 @@ impl Session {
         boring::rand::rand_bytes(&mut scid)
             .map_err(|_| ProbeFailure::new("RNG_ERROR", "system random generator failed"))?;
         let connection_id = quiche::ConnectionId::from_ref(&scid);
-        let quic = quiche::connect(Some(server_name), &connection_id, local, peer, &mut config)
-            .map_err(|error| {
+        let expected_ip = server_name.parse::<IpAddr>().ok();
+        let sni = expected_ip.is_none().then_some(server_name);
+        let quic =
+            quiche::connect(sni, &connection_id, local, peer, &mut config).map_err(|error| {
                 ProbeFailure::new("QUIC_ERROR", format!("create QUIC connection: {error}"))
             })?;
 
@@ -118,6 +120,10 @@ impl Session {
                 ProbeFailure::new("TLS_PIN_MISMATCH", "server sent no leaf certificate")
             })?;
             identity.verify_peer_certificate(peer_certificate)?;
+        } else if !insecure && let Some(ip) = expected_ip {
+            // quiche checks the chain during the handshake. An IP literal is
+            // never sent as SNI, so verify its IP SAN before sending HTTP.
+            verify_peer_ip(pending.quic.peer_cert(), ip)?;
         }
 
         let mut h3_config = quiche::h3::Config::new().map_err(|error| {
@@ -801,6 +807,28 @@ impl PendingSession {
             }
         }
     }
+}
+
+fn verify_peer_ip(peer_certificate: Option<&[u8]>, ip: IpAddr) -> Result<(), ProbeFailure> {
+    let matched = peer_certificate
+        .and_then(|cert| boring::x509::X509::from_der(cert).ok())
+        .and_then(|cert| cert.subject_alt_names())
+        .is_some_and(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.ipaddress())
+                .any(|name| match ip {
+                    IpAddr::V4(ip) => name == ip.octets(),
+                    IpAddr::V6(ip) => name == ip.octets(),
+                })
+        });
+    if !matched {
+        return Err(ProbeFailure::new(
+            "TLS_IP_MISMATCH",
+            "server certificate has no matching IP subject alternative name",
+        ));
+    }
+    Ok(())
 }
 
 fn build_config(

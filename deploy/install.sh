@@ -581,10 +581,10 @@ enroll_first_client() {
 
     client_endpoint=${MASQUE_CLIENT_ENDPOINT:-}
     if [ -z "$client_endpoint" ] && can_prompt; then
-        client_endpoint=$(prompt_value "Public server endpoint (IP:port)" "")
+        client_endpoint=$(prompt_value "Public server endpoint (host:port)" "")
     fi
     [ -n "$client_endpoint" ] || die \
-        "client_cert requires MASQUE_CLIENT_ENDPOINT in IP:port form"
+        "client_cert requires MASQUE_CLIENT_ENDPOINT in host:port form"
 
     if [ "${MASQUE_CLIENT_IPV4+x}" = x ]; then
         client_ipv4=$MASQUE_CLIENT_IPV4

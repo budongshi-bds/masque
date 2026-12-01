@@ -82,8 +82,6 @@ configured H2/H3 endpoint and authentication combination that must stay working.
 selected explicitly with `ip_setup_only` in the probe settings. The inventory
 and credential files remain outside the checkout.
 
-The transport-aware fresh installer requires a release that includes this
-feature (v0.14.4 or newer); the tool rejects older releases for HTTP/2 setup.
 The generated certificate-client enrollment file contains a private key and
 must be delivered privately. A configuration example does not prove runtime
 compatibility: verify the selected protocol paths after installation.

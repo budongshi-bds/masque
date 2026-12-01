@@ -20,7 +20,6 @@ from .common import (
     REMOTE_CONFIG,
     REMOTE_MAINTENANCE,
     REMOTE_SERVICE,
-    VERSION_RE,
     OpsError,
     bundled_installer_text,
     ensure_secret_destination,
@@ -849,10 +848,13 @@ def plan_bootstrap(
     install_dependencies = False
     if host.bootstrap is None:
         blockers.append("bootstrap settings are not configured")
-    elif host.bootstrap.transport == "http2":
-        version = VERSION_RE.fullmatch(release.tag)
-        if version is None or tuple(int(version.group(part)) for part in ("major", "minor", "patch")) < (0, 14, 4):
-            blockers.append("HTTP/2 bootstrap requires a release containing transport-aware installation (v0.14.4 or newer)")
+    elif release.tag in {"v0.1.0", "v0.1.1"} and host.bootstrap.client_endpoint:
+        # These published installers only accepted a SocketAddr for enrollment.
+        host_part = host.bootstrap.client_endpoint.rpartition(":")[0]
+        try:
+            ipaddress.ip_address(host_part.removeprefix("[").removesuffix("]"))
+        except ValueError:
+            blockers.append("certificate enrollment with this release requires an IP endpoint")
     if host.user != "root" or host.use_sudo:
         blockers.append("fresh bootstrap requires an explicit root SSH inventory entry")
     try:
