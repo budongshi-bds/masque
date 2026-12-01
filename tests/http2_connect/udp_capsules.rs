@@ -380,3 +380,45 @@ async fn proxy_status_is_opt_in_and_requires_authentication() {
         server_task.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_target_failure_sends_connect_error_and_leaves_connection_open() {
+    let files = TestFiles::new();
+    let (server_addr, server_task) = spawn_http2_config(http2_config(&files)).await;
+    let (mut client, driver) = connect_h2(server_addr).await;
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (response, mut upload) = client
+        .send_request(udp_request(target.local_addr().unwrap()), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut download = response.into_body();
+    upload
+        .send_data(Bytes::from(datagram_capsule(&[0], b"live")), false)
+        .unwrap();
+    assert_echo(&target, &mut download, b"live").await;
+
+    drop(target);
+    upload
+        .send_data(Bytes::from(datagram_capsule(&[0], b"closed")), false)
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), download.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.is_remote() && error.is_reset());
+    assert_eq!(error.reason(), Some(h2::Reason::CONNECT_ERROR));
+
+    let next = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (response, mut upload) = client
+        .send_request(udp_request(next.local_addr().unwrap()), false)
+        .unwrap();
+    let mut download = response.await.unwrap().into_body();
+    upload
+        .send_data(Bytes::from(datagram_capsule(&[0], b"next")), false)
+        .unwrap();
+    assert_echo(&next, &mut download, b"next").await;
+    driver.abort();
+    server_task.abort();
+}

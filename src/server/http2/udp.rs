@@ -63,6 +63,24 @@ fn encoded_datagram_capsule_len(payload_len: usize) -> usize {
     1 + varint::encoded_len(value_len as u64).expect("UDP payload fits varint") + value_len
 }
 
+enum RelayError {
+    Target(std::io::Error),
+    Stream(h2::Error),
+    Capsule(anyhow::Error),
+}
+
+impl From<std::io::Error> for RelayError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Target(error)
+    }
+}
+
+impl From<h2::Error> for RelayError {
+    fn from(error: h2::Error) -> Self {
+        Self::Stream(error)
+    }
+}
+
 async fn send_target_datagram(
     socket: &tokio::net::UdpSocket,
     payload: &[u8],
@@ -183,12 +201,16 @@ pub(super) async fn serve(
                 Ok(())
             });
             if missing_context {
-                anyhow::bail!("DATAGRAM capsule has no Context ID");
+                return Err(RelayError::Capsule(anyhow::anyhow!(
+                    "DATAGRAM capsule has no Context ID"
+                )));
             }
             if oversized {
-                anyhow::bail!("UDP payload exceeds configured HTTP/2 datagram limit");
+                return Err(RelayError::Capsule(anyhow::anyhow!(
+                    "UDP payload exceeds configured HTTP/2 datagram limit"
+                )));
             }
-            decode_result?;
+            decode_result.map_err(|error| RelayError::Capsule(error.into()))?;
             let mut idx = 0;
             while idx < stage.len() {
                 #[cfg(target_os = "linux")]
@@ -239,9 +261,11 @@ pub(super) async fn serve(
             body.flow_control().release_capacity(chunk_len)?;
         }
         if decoder.is_partial() {
-            anyhow::bail!("request ended with a truncated capsule");
+            return Err(RelayError::Capsule(anyhow::anyhow!(
+                "request ended with a truncated capsule"
+            )));
         }
-        Ok::<_, anyhow::Error>(())
+        Ok(())
     };
 
     let target_to_client = async {
@@ -359,8 +383,8 @@ pub(super) async fn serve(
     let idle_timeout =
         udp_idle_timeout(Duration::from_secs(context.config.server.idle_timeout_secs));
     enum Completion {
-        Client(anyhow::Result<()>),
-        Target(anyhow::Result<()>),
+        Client(Result<(), RelayError>),
+        Target(Result<(), RelayError>),
         Idle,
     }
     let completion = tokio::select! {
@@ -372,11 +396,20 @@ pub(super) async fn serve(
         Completion::Client(Ok(())) => {
             send_data(&mut send, Bytes::new(), true).await?;
         }
-        Completion::Client(Err(error)) | Completion::Target(Err(error)) => {
-            send.send_reset(Reason::PROTOCOL_ERROR);
-            return Err(error);
-        }
         Completion::Target(Ok(())) => unreachable!("target receive loop never completes cleanly"),
+        Completion::Client(Err(error)) | Completion::Target(Err(error)) => {
+            return match error {
+                RelayError::Capsule(error) => {
+                    send.send_reset(Reason::PROTOCOL_ERROR);
+                    Err(error)
+                }
+                RelayError::Target(error) => {
+                    send.send_reset(Reason::CONNECT_ERROR);
+                    Err(error.into())
+                }
+                RelayError::Stream(error) => Err(error.into()),
+            };
+        }
         Completion::Idle => send.send_reset(Reason::CANCEL),
     }
     Ok(())

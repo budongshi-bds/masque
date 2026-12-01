@@ -104,9 +104,9 @@ pub(crate) enum Command {
         #[arg(long)]
         name: String,
 
-        /// Public IP address and port included in the enrollment JSON.
-        #[arg(long)]
-        endpoint: SocketAddr,
+        /// Public hostname or IP address and port included in the enrollment JSON.
+        #[arg(long, value_parser = masque::enroll::ClientEndpoint::parse)]
+        endpoint: masque::enroll::ClientEndpoint,
 
         /// Fixed tunnel IPv4 for this client, inside `ip_proxy.ipv4_pool`.
         ///

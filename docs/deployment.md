@@ -60,7 +60,8 @@ unencrypted private key or generate a self-signed ECDSA certificate. Self-signed
 generation requires OpenSSL and a public hostname or IP for the certificate;
 peers must trust the public certificate. It expires after 365 days and must be
 renewed and redistributed manually. Certificate-client enrollment pins the
-server's public key and requires an IP endpoint. In unattended Basic installs
+server's public key. Use a DNS name or IP address as the enrollment endpoint.
+Releases `v0.1.0` and `v0.1.1` require an IP for certificate enrollment. In unattended Basic installs
 TLS may still be deferred, but the service cannot start until both files exist.
 
 The final output includes the installed version, authentication mode, service
@@ -90,7 +91,7 @@ The following environment variables make provisioning non-interactive:
 | `MASQUE_TLS_CERT` / `MASQUE_TLS_KEY` | Source PEM certificate and key copied into `/etc/masque/certs` |
 | `MASQUE_TLS_MODE` / `MASQUE_TLS_NAME` | `self_signed` and the public DNS name or IP generate a certificate; requires OpenSSL and does not overwrite existing TLS files |
 | `MASQUE_CLIENT_NAME` | First certificate-authenticated client label |
-| `MASQUE_CLIENT_ENDPOINT` | Required public server endpoint in `IP:port` form |
+| `MASQUE_CLIENT_ENDPOINT` | Required public server endpoint in `host:port` form |
 | `MASQUE_CLIENT_IPV4` / `MASQUE_CLIENT_IPV6` | Pinned addresses; use `none` to omit one family |
 | `MASQUE_CLIENT_CONFIG_OUT` | Absolute secret JSON output path; defaults to `/root/masque-client.json` |
 | `MASQUE_START_SERVICE` | `1` to start/restart, `0` to stage only; bootstrap default is `1` |

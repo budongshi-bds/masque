@@ -893,18 +893,31 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result["certificate_probe"]["status"], "passed")
         self.assertFalse(result["connect_ip_forwarding_verified"])
 
-    def test_http2_bootstrap_rejects_older_releases(self) -> None:
+    def test_http2_bootstrap_accepts_public_release_series(self) -> None:
         path = self.root / "h2-fleet.toml"
-        ops.initialize_inventory(path, ssh_host="203.0.113.10", endpoint_host="proxy.example.com",
+        ops.initialize_inventory(path, ssh_host="203.0.113.10", endpoint_host="proxy.example",
                                  self_signed=True, transport="http2")
         inventory = ops.load_inventory(path)
         operator = ops.FleetOperator(inventory, ssh=FakeEmptyBootstrapSsh())
         operator.probes = mock.Mock()
-        old = ops.plan_bootstrap(operator, inventory.hosts[0], release("v0.14.3"))
-        new = ops.plan_bootstrap(operator, inventory.hosts[0], release("v0.14.4"))
+        for tag in ("v0.1.0", "v0.1.1"):
+            with self.subTest(tag=tag):
+                self.assertTrue(ops.plan_bootstrap(operator, inventory.hosts[0], release(tag))["ready"])
+
+    def test_dns_certificate_endpoint_requires_compatible_installer(self) -> None:
+        path = self.root / "cert-fleet.toml"
+        ops.initialize_inventory(path, ssh_host="203.0.113.10", endpoint_host="proxy.example",
+                                 self_signed=True, auth_mode="client_cert")
+        inventory = ops.load_inventory(path)
+        operator = ops.FleetOperator(inventory, ssh=FakeEmptyBootstrapSsh())
+        operator.probes = mock.Mock()
+        host = inventory.hosts[0]
+        self.assertEqual(host.bootstrap.client_endpoint, "proxy.example:443")
+        old = ops.plan_bootstrap(operator, host, release("v0.1.1"))
         self.assertFalse(old["ready"])
-        self.assertTrue(any("HTTP/2 bootstrap" in x for x in old["blockers"]))
-        self.assertTrue(new["ready"])
+        self.assertIn("certificate enrollment with this release requires an IP endpoint",
+                      old["blockers"])
+        self.assertTrue(ops.plan_bootstrap(operator, host, release("v0.1.2"))["ready"])
 
     def tearDown(self) -> None:
         ops.time.sleep = self.original_sleep

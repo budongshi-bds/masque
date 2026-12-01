@@ -32,7 +32,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Transport::Auto)]
     transport: Transport,
 
-    /// TLS server name. Defaults to the endpoint host.
+    /// TLS identity. Defaults to the endpoint host. IP addresses are not sent in SNI.
     #[arg(long)]
     server_name: Option<String>,
 

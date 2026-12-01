@@ -217,9 +217,42 @@ pub fn client_config_json(
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
 ) -> serde_json::Result<String> {
+    certificate_config_json(
+        private_key_b64,
+        server_public_key_pem,
+        &endpoint.to_string(),
+        ipv4,
+        ipv6,
+    )
+}
+
+/// Export certificate enrollment for an explicitly validated DNS or IP endpoint.
+pub fn client_config_json_for_endpoint(
+    private_key_b64: &str,
+    server_public_key_pem: &str,
+    endpoint: &ClientEndpoint,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+) -> serde_json::Result<String> {
+    certificate_config_json(
+        private_key_b64,
+        server_public_key_pem,
+        &endpoint.to_string(),
+        ipv4,
+        ipv6,
+    )
+}
+
+fn certificate_config_json(
+    private_key_b64: &str,
+    server_public_key_pem: &str,
+    endpoint: &str,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+) -> serde_json::Result<String> {
     #[derive(serde::Serialize)]
     struct CertificateConfig<'a> {
-        endpoint: SocketAddr,
+        endpoint: &'a str,
         private_key: &'a str,
         endpoint_pub_key: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]

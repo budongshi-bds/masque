@@ -1,7 +1,7 @@
 mod cli;
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use clap::Parser as _;
@@ -20,7 +20,7 @@ use masque::server::{Server, validate_config};
 fn enroll_client(
     cert_path: &Path,
     name: &str,
-    endpoint: SocketAddr,
+    endpoint: &enroll::ClientEndpoint,
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
     out: Option<PathBuf>,
@@ -28,7 +28,7 @@ fn enroll_client(
     let pair = enroll::generate_client_key()?;
     let server_key = enroll::server_public_key_pem(cert_path)?;
 
-    let client_json = Zeroizing::new(enroll::client_config_json(
+    let client_json = Zeroizing::new(enroll::client_config_json_for_endpoint(
         &pair.private_key_b64,
         &server_key,
         endpoint,
@@ -340,7 +340,7 @@ fn main() -> anyhow::Result<()> {
         out,
     }) = cli.command
     {
-        return enroll_client(&cfg.tls.cert_path, &name, endpoint, ipv4, ipv6, out);
+        return enroll_client(&cfg.tls.cert_path, &name, &endpoint, ipv4, ipv6, out);
     }
 
     if matches!(cli.command, Some(Command::CheckConfig)) {

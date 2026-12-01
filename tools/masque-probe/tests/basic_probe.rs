@@ -23,6 +23,10 @@ struct TempTls {
 
 impl TempTls {
     fn new() -> Self {
+        Self::with_ip_san(None)
+    }
+
+    fn with_ip_san(ip: Option<&str>) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "masque-probe-it-{}-{:?}",
             std::process::id(),
@@ -51,6 +55,13 @@ impl TempTls {
             .set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
         certificate.set_pubkey(&key_pair).unwrap();
+        if let Some(ip) = ip {
+            let extension = boring::x509::extension::SubjectAlternativeName::new()
+                .ip(ip)
+                .build(&certificate.x509v3_context(None, None))
+                .unwrap();
+            certificate.append_extension(extension).unwrap();
+        }
         certificate
             .sign(&key_pair, MessageDigest::sha256())
             .unwrap();
@@ -130,10 +141,25 @@ async fn spawn_server_with_udp_policy(
     transport: ListenerTransport,
     allow_loopback_udp: bool,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_server_at(
+        tls,
+        transport,
+        allow_loopback_udp,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+}
+
+async fn spawn_server_at(
+    tls: &TempTls,
+    transport: ListenerTransport,
+    allow_loopback_udp: bool,
+    listen_addr: SocketAddr,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let mut config = ServerConfig::default();
     config.tls.cert_path = tls.cert.clone();
     config.tls.key_path = tls.key.clone();
-    config.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+    config.listeners[0].listen_addr = listen_addr;
     config.listeners[0].transport = transport;
     config.listeners[0].auth.username.clear();
     config.listeners[0].auth.password_hash.clear();
@@ -205,7 +231,22 @@ async fn spawn_certificate_server(
 }
 
 fn run_probe(endpoint: SocketAddr, target: SocketAddr, transport: &str) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_masque-probe"))
+    run_probe_with_ca(endpoint, target, transport, None)
+}
+
+fn run_probe_with_ca(
+    endpoint: SocketAddr,
+    target: SocketAddr,
+    transport: &str,
+    ca: Option<&Path>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_masque-probe"));
+    if let Some(ca) = ca {
+        command.arg("--ca-cert").arg(ca);
+    } else {
+        command.arg("--insecure");
+    }
+    let mut child = command
         .args([
             &endpoint.to_string(),
             "--transport",
@@ -213,7 +254,6 @@ fn run_probe(endpoint: SocketAddr, target: SocketAddr, transport: &str) -> std::
             "--username",
             "probe-user",
             "--password-stdin",
-            "--insecure",
             "--tcp-mode",
             "echo",
             "--tcp-target",
@@ -322,6 +362,45 @@ async fn released_probe_checks_basic_http2_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn released_probe_checks_basic_http3_end_to_end() {
     check_basic_probe("http3", ListenerTransport::Http3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_literals_verify_ip_sans_on_both_transports() {
+    let (target, tcp_echo, udp_echo) = spawn_echo().await;
+    for (transport, configured) in [
+        ("http2", ListenerTransport::Http2),
+        ("http3", ListenerTransport::Http3),
+    ] {
+        for (certificate_ip, expected) in [("::1", true), ("::2", false)] {
+            let tls = TempTls::with_ip_san(Some(certificate_ip));
+            let (endpoint, server) =
+                spawn_server_at(&tls, configured, true, "[::1]:0".parse().unwrap()).await;
+            let output = tokio::task::block_in_place(|| {
+                run_probe_with_ca(endpoint, target, transport, Some(&tls.cert))
+            });
+            if expected {
+                assert_probe_passed(output, transport);
+            } else {
+                assert!(!output.status.success());
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let expected_code = if transport == "http3" {
+                    "HTTP3_HANDSHAKE_FAILED"
+                } else {
+                    "HTTP2_HANDSHAKE_FAILED"
+                };
+                let checks = report["checks"].as_array().unwrap();
+                assert!(
+                    checks
+                        .iter()
+                        .any(|check| check["code"] == expected_code && check["status"] == "fail"),
+                    "{report}"
+                );
+            }
+            server.abort();
+        }
+    }
+    tcp_echo.abort();
+    udp_echo.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
