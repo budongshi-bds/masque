@@ -24,11 +24,15 @@ coverage gap; do not claim equivalent coverage from another platform.
 | Protocol framing | `crates/masque-wire/src/` and H2/H3 request paths; run relevant integration tests and bounded parser fuzzing below | Native Rust build; fuzzing needs nightly and `cargo-fuzz` |
 
 CI runs quality checks, MSRV validation, and Linux tests on GitHub-hosted
-Ubuntu runners. The macOS tests run on GitHub-hosted arm64 runners. These checks
-also run on pushes to the default branch. CI limits compilation to two jobs per
+Ubuntu runners. Hosted macOS CI runs the workspace suite on Intel for pull
+requests, default-branch pushes and manual runs. CI limits compilation to two jobs per
 runner. The installer test uses a disposable Ubuntu runner, while scheduled
 TUN tests use isolated containers. Release jobs build Linux archives and both
 macOS probe architectures. See the workflow files for the exact commands.
+
+Run `scripts/check.sh macos-arm64` from the candidate checkout on a native Apple
+Silicon Mac. It runs the full workspace suite and the probe's IPv4 and IPv6
+loopback interface binding test. Record the tested commit with the result.
 
 The [verification guide](../verification/README.md) describes the protocol obligation matrix,
 proof bounds, unsafe inventory, CI jobs and offline replay for a release revision.
@@ -63,7 +67,8 @@ proof bounds, unsafe inventory, CI jobs and offline replay for a release revisio
 ## Release verification and promotion
 
 Before tagging, validate the new version with `scripts/validate-release.sh`
-and run CI, formal verification and scheduled verification on the candidate commit.
+and run CI, formal verification, scheduled verification and the local
+`macos-arm64` check on the candidate commit.
 The formal workflow runs ASan and the otherwise ignored Linux resource-pressure
 test. The scheduled workflow covers Docker TUN forwarding and parser fuzzing.
 An already cross-compiled pressure test can use

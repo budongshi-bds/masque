@@ -63,11 +63,24 @@ quality() (
 msrv() { cargo +1.88.0 check --workspace --locked; }
 test_workspace() { cargo test --workspace --locked; }
 
+test_macos_arm64() {
+    if [ "$(uname -s)/$(uname -m)" != Darwin/arm64 ]; then
+        echo 'scripts/check.sh macos-arm64 requires native Apple Silicon macOS.' >&2
+        return 2
+    fi
+    test_workspace
+    result=$(cargo test --locked -p masque-probe --bin masque-probe \
+        binds_loopback_for_both_address_families -- --ignored)
+    printf '%s\n' "$result"
+    printf '%s\n' "$result" | grep -q 'test result: ok. 1 passed; 0 failed'
+}
+
 case "${1:-}" in
     quick) quick ;;
     quality) quality ;;
     msrv) msrv ;;
     test) test_workspace ;;
+    macos-arm64) test_macos_arm64 ;;
     full) quality; msrv; test_workspace ;;
-    *) echo "Usage: scripts/check.sh {quick|quality|msrv|test|full}" >&2; exit 2 ;;
+    *) echo "Usage: scripts/check.sh {quick|quality|msrv|test|macos-arm64|full}" >&2; exit 2 ;;
 esac

@@ -111,9 +111,7 @@ jobs:
           - name: Linux
             runner: ubuntu-24.04
           - name: macOS
-            # PR checks use Intel while the hosted arm64 pool is constrained.
-            # Main and manual runs retain the arm64 test job.
-            runner: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"
@@ -123,12 +121,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Add native and Rust tools to PATH
-        run: |
-          if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then
-            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust
         run: |
