@@ -274,7 +274,14 @@ async fn partial_h2_preface_times_out_and_releases_admission() {
 
 async fn assert_idle_h2_reclaimed(send_request_first: bool) {
     let files = TestFiles::new();
-    let server = ObservedServer::start(&files, !send_request_first).await;
+    let mut config = http2_config(&files);
+    config.server.http2_connection_idle_timeout_secs = Some(1);
+    if send_request_first {
+        config.server.max_connections = 1;
+    } else {
+        config.server.max_connections_per_ip = 1;
+    }
+    let server = ObservedServer::bind(config).await;
     let tls = connect_tls(server.addr).await;
     let (client, mut connection) = h2::client::handshake(tls).await.unwrap();
     let mut ping = connection.ping_pong().unwrap();
@@ -376,7 +383,10 @@ fn udp_request(target_addr: SocketAddr) -> Request<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_tcp_tunnel_survives_then_idle_timeout_releases_its_slot() {
     let files = TestFiles::new();
-    let server = ObservedServer::start(&files, false).await;
+    let mut config = http2_config(&files);
+    config.server.tcp_tunnel_idle_timeout_secs = Some(1);
+    config.server.max_tunnels_per_connection = 1;
+    let server = ObservedServer::bind(config).await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_addr = target.local_addr().unwrap();
     let (mut client, driver) = connect_h2(server.addr).await;

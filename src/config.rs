@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Top-level server configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -45,9 +46,24 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSection {
-    /// Inactive tunnel lifetime, and the lifetime of an HTTP/2 connection
-    /// with no active requests. UDP tunnels keep their 120-second minimum.
+    /// Default for connection and tunnel overrides. Also bounds initial Basic
+    /// authentication and pending setup or response work.
     pub idle_timeout_secs: u64,
+    /// Negotiated QUIC connection idle timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic_idle_timeout_secs: Option<u64>,
+    /// HTTP/2 connection inactivity when no request tasks remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http2_connection_idle_timeout_secs: Option<u64>,
+    /// Inactivity of an established CONNECT TCP tunnel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_tunnel_idle_timeout_secs: Option<u64>,
+    /// Inactivity of an established CONNECT-UDP tunnel, with a 120-second floor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_tunnel_idle_timeout_secs: Option<u64>,
+    /// Inactivity of an established CONNECT-IP tunnel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_tunnel_idle_timeout_secs: Option<u64>,
     pub max_connections: usize,
     /// Process-wide cap for live HTTP/2 and HTTP/3 connections admitted from
     /// one canonical source IP address.
@@ -500,6 +516,41 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerSection {
+    pub(crate) fn quic_idle_timeout_secs(&self) -> u64 {
+        self.quic_idle_timeout_secs
+            .unwrap_or(self.idle_timeout_secs)
+    }
+
+    pub(crate) fn http2_connection_idle_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.http2_connection_idle_timeout_secs
+                .unwrap_or(self.idle_timeout_secs),
+        )
+    }
+
+    pub(crate) fn tcp_tunnel_idle_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.tcp_tunnel_idle_timeout_secs
+                .unwrap_or(self.idle_timeout_secs),
+        )
+    }
+
+    pub(crate) fn udp_tunnel_idle_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.udp_tunnel_idle_timeout_secs
+                .unwrap_or(self.idle_timeout_secs),
+        )
+    }
+
+    pub(crate) fn ip_tunnel_idle_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.ip_tunnel_idle_timeout_secs
+                .unwrap_or(self.idle_timeout_secs),
+        )
+    }
+}
+
 impl Default for ServerSection {
     fn default() -> Self {
         Self {
@@ -507,6 +558,11 @@ impl Default for ServerSection {
             // commonly default to, so a tunnel that is merely quiet does not
             // race its own keepalive to the timeout.
             idle_timeout_secs: 60,
+            quic_idle_timeout_secs: None,
+            http2_connection_idle_timeout_secs: None,
+            tcp_tunnel_idle_timeout_secs: None,
+            udp_tunnel_idle_timeout_secs: None,
+            ip_tunnel_idle_timeout_secs: None,
             max_connections: 10_000,
             max_connections_per_ip: 64,
             max_pending_auth_per_ip: 8,
@@ -657,6 +713,26 @@ pub fn parse_toml(toml_str: &str) -> Result<ServerConfig, toml::de::Error> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn idle_timeout_overrides_inherit_legacy_values_independently() {
+        let server: ServerSection = toml::from_str("idle_timeout_secs = 95").unwrap();
+        assert_eq!(server.quic_idle_timeout_secs(), 95);
+        assert_eq!(server.http2_connection_idle_timeout().as_secs(), 95);
+        assert_eq!(server.tcp_tunnel_idle_timeout().as_secs(), 95);
+        assert_eq!(server.udp_tunnel_idle_timeout().as_secs(), 95);
+        assert_eq!(server.ip_tunnel_idle_timeout().as_secs(), 95);
+
+        let server: ServerSection = toml::from_str(
+            "idle_timeout_secs = 95\nquic_idle_timeout_secs = 10\nhttp2_connection_idle_timeout_secs = 20\n             tcp_tunnel_idle_timeout_secs = 30\nudp_tunnel_idle_timeout_secs = 120\nip_tunnel_idle_timeout_secs = 40",
+        ).unwrap();
+        assert_eq!(server.quic_idle_timeout_secs(), 10);
+        assert_eq!(server.http2_connection_idle_timeout().as_secs(), 20);
+        assert_eq!(server.tcp_tunnel_idle_timeout().as_secs(), 30);
+        assert_eq!(server.udp_tunnel_idle_timeout().as_secs(), 120);
+        assert_eq!(server.ip_tunnel_idle_timeout().as_secs(), 40);
+    }
+
     use super::*;
 
     const DISABLED_LISTENER: &str = r#"

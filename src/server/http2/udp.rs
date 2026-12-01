@@ -382,8 +382,7 @@ pub(super) async fn serve(
         }
     };
 
-    let idle_timeout =
-        udp_idle_timeout(Duration::from_secs(context.config.server.idle_timeout_secs));
+    let idle_timeout = udp_idle_timeout(context.config.server.udp_tunnel_idle_timeout());
     enum Completion {
         Client(Result<(), RelayError>),
         Target(Result<(), RelayError>),

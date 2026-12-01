@@ -146,7 +146,7 @@ pub(super) async fn serve(
 
     let result = tokio::select! {
         result = relay => result,
-        _ = wait_until_idle(Arc::clone(&activity), Duration::from_secs(context.config.server.idle_timeout_secs)) => {
+        _ = wait_until_idle(Arc::clone(&activity), context.config.server.tcp_tunnel_idle_timeout()) => {
             send.send_reset(Reason::CANCEL);
             return Ok(());
         }

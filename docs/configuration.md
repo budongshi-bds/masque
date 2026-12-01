@@ -79,6 +79,12 @@ default; `--log-format json` emits newline-delimited structured JSON.
 ```toml
 [server]
 idle_timeout_secs = 60
+# Optional overrides inherit idle_timeout_secs when absent.
+# quic_idle_timeout_secs = 120
+# http2_connection_idle_timeout_secs = 60
+# tcp_tunnel_idle_timeout_secs = 1800
+# udp_tunnel_idle_timeout_secs = 120
+# ip_tunnel_idle_timeout_secs = 60
 max_connections = 10000
 max_connections_per_ip = 64
 max_pending_auth_per_ip = 8
@@ -87,18 +93,26 @@ max_tunnels_per_connection = 100
 
 | Key | Meaning |
 | --- | --- |
-| `idle_timeout_secs` | Inactive tunnel lifetime, HTTP/2 connection idle timeout, and time allowed for the first successful Basic authentication |
+| `idle_timeout_secs` | Fallback for the five idle timeouts, plus the deadline for initial Basic authentication and pending setup or response work |
+| `quic_idle_timeout_secs` | QUIC connection idle timeout advertised to the peer |
+| `http2_connection_idle_timeout_secs` | Idle timeout for an HTTP/2 connection with no active requests |
+| `tcp_tunnel_idle_timeout_secs` | Inactivity of established TCP CONNECT tunnels over HTTP/2 and HTTP/3 |
+| `udp_tunnel_idle_timeout_secs` | Inactivity of established CONNECT-UDP tunnels over both transports, with a 120-second floor |
+| `ip_tunnel_idle_timeout_secs` | Inactivity of established CONNECT-IP tunnels over both transports |
 | `max_connections` | Per-HTTP/3-shard or per-HTTP/2-listener connection cap; `1..1000000` |
 | `max_connections_per_ip` | Process-wide live H2 + H3 connections from one source IP; `1..65536` |
 | `max_pending_auth_per_ip` | Process-wide running + queued Basic/Argon2 checks from one source; `1..256` |
 | `max_tunnels_per_connection` | CONNECT streams retained per connection; `1..4096` |
 
-This section contains process-wide connection limits only. Socket addresses and
-shard counts belong to [`[[listeners]]`](#listeners).
+Supply each override as a positive number of seconds. When omitted, it
+inherits `idle_timeout_secs`. Restart the server to apply changes. The
+negotiated QUIC idle timeout can end the entire HTTP/3 connection before a
+tunnel's inactivity timer expires. Socket addresses and shard counts belong
+to [`[[listeners]]`](#listeners).
 
 HTTP/2 bounds TLS and H2 preface handshakes independently to 10 seconds each.
 After H2 establishment, a connection with no request tasks expires after
-`idle_timeout_secs`. The clock restarts when the last request finishes; active
+`http2_connection_idle_timeout_secs` or its fallback. The clock restarts when the last request finishes; active
 tunnels retain their protocol-specific inactivity rules, including the
 120-second minimum for UDP. Connection-level PING traffic does not extend the
 empty-connection lifetime. Timeout shutdown sends GOAWAY and permits at most
