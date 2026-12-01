@@ -168,7 +168,7 @@ jobs:
   build-probe-macos:
     name: Build macOS probe ${{ matrix.arch }}
     needs: verify
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -187,10 +187,8 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.verify.outputs.sha }}
 
-      - name: Prepare build tools
-        run: |
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust target
         run: |
@@ -214,9 +212,9 @@ jobs:
           scripts/package-probe.sh
           if [[ "$ARCH" == aarch64 ]]; then
             lipo "target/$TARGET/release/masque-probe" -verify_arch arm64
-            "target/$TARGET/release/masque-probe" --help >/dev/null
           else
             lipo "target/$TARGET/release/masque-probe" -verify_arch x86_64
+            "target/$TARGET/release/masque-probe" --help >/dev/null
           fi
 
       - name: Upload workflow artifact

@@ -80,6 +80,9 @@ including tags without a SemVer prerelease suffix. Automatic installers stay
 on the previous stable release while the exact, checksummed candidate is
 verified through the operations CLI on one host. Verify the external probe,
 configuration preservation, bounded resources, and rollback before promotion.
+The hosted Intel runner also cross-builds the arm64 macOS probe. Verify the
+published arm64 archive checksum and run its extracted probe with `--version`
+on a native Apple Silicon Mac before promotion.
 For a stable tag such as `v0.14.0`, promote those same artifacts only after
 verification with `gh release edit v0.14.0 --prerelease=false --latest`.
 SemVer prerelease tags must retain their prerelease status.
