@@ -72,7 +72,7 @@ async fn stalled_ip_setup_expires_and_releases_lease_and_slot() {
     config.listeners[0].auth.enabled = true;
     config.listeners[0].auth.users = vec![BasicUser {
         username: "audit".into(),
-        password_hash: deadline_test_password_hash(b"audit-test-secret"),
+        password_hash: support::fast_test_password_hash(b"audit-test-secret"),
     }];
     config.ip_proxy.enabled = true;
     config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();

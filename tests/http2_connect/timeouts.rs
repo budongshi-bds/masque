@@ -581,7 +581,7 @@ async fn first_basic_auth_deadline_releases_active_unauthenticated_connection() 
     let mut config = http2_config(&files);
     config.listeners[0].auth.enabled = true;
     config.listeners[0].auth.username = "test".into();
-    config.listeners[0].auth.password_hash = deadline_test_password_hash(b"password");
+    config.listeners[0].auth.password_hash = support::fast_test_password_hash(b"password");
     config.server.idle_timeout_secs = IDLE_SECS;
     config.server.max_connections = 1;
     let server = ObservedServer::bind(config).await;

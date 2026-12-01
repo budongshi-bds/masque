@@ -3397,8 +3397,7 @@ fn all_basic_rejections_are_counted_once() {
     config.listeners[0].listen_addr = ephemeral_addr();
     config.listeners[0].auth.enabled = true;
     config.listeners[0].auth.username = "audit".into();
-    config.listeners[0].auth.password_hash =
-        masque::auth::hash_password(b"audit-test-secret").unwrap();
+    config.listeners[0].auth.password_hash = support::fast_test_password_hash(b"audit-test-secret");
     config.observability.listen_addr = Some(ephemeral_addr());
     let server = spawn_server_with_observability(config);
     let listeners = server.addrs();

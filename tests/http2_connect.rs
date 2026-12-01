@@ -72,23 +72,6 @@ fn self_signed(key: &PKey<Private>) -> boring::x509::X509 {
     support::self_signed_cert(key, Some("localhost"), 1)
 }
 
-// Exercise real Basic verification while keeping deadline tests independent
-// of the production Argon2 cost under sanitizer and concurrent test load.
-fn deadline_test_password_hash(password: &[u8]) -> String {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    use argon2::{Algorithm, Argon2, Params, Version};
-
-    let salt = SaltString::encode_b64(b"auth-deadline-test").unwrap();
-    Argon2::new(
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(64, 1, 1, None).unwrap(),
-    )
-    .hash_password(password, &salt)
-    .unwrap()
-    .to_string()
-}
-
 fn http2_config(files: &TestFiles) -> ServerConfig {
     let mut config = ServerConfig::default();
     config.tls.cert_path = files.cert.clone();

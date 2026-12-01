@@ -101,3 +101,20 @@ pub fn write_ec_identity(
     std::fs::write(&key_path, key_pem).unwrap();
     (cert_path, key_path, key)
 }
+
+// Exercise real Basic verification while keeping protocol tests independent
+// of the production Argon2 cost under sanitizer and concurrent test load.
+pub fn fast_test_password_hash(password: &[u8]) -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+
+    let salt = SaltString::encode_b64(b"protocol-auth-test").unwrap();
+    Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(64, 1, 1, None).unwrap(),
+    )
+    .hash_password(password, &salt)
+    .unwrap()
+    .to_string()
+}

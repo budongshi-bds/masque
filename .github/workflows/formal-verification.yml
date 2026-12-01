@@ -219,6 +219,7 @@ jobs:
       ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
       RUSTFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
       RUSTDOCFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
+      RUST_TEST_THREADS: "2"
       MASQUE_RESOURCE_RSS_DELTA_MIB: "512"
     steps:
       - name: Check out source
