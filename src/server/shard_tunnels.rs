@@ -759,12 +759,14 @@ impl Shard {
                             "TCP tunnel setup failed"
                         );
                         if let Some(h3) = client.h3.as_mut() {
-                            Self::send_error_response(
+                            let include = self.config.tcp_proxy.include_proxy_status
+                                && (self.auth.is_some() || client.identity.is_some());
+                            client.pending_error_responses.send_with_proxy_status(
                                 h3,
                                 &mut client.quic,
-                                &mut client.pending_error_responses,
                                 stream_id,
                                 failure.status,
+                                failure.proxy_status.filter(|_| include),
                             );
                         }
                     }

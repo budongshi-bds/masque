@@ -624,7 +624,10 @@ pub(crate) async fn resolve_and_connect(
     let connected =
         tokio::time::timeout_at(deadline, happy_eyeballs_connect(resolved.into_addresses()))
             .await
-            .map_err(|_| TcpSetupFailure::timeout("DNS resolution or TCP connect"))?
+            .map_err(|_| TcpSetupFailure {
+                proxy_status: Some("masque; error=connection_timeout"),
+                ..TcpSetupFailure::timeout("TCP connect")
+            })?
             .map_err(|error| TcpSetupFailure::connect("TCP", error))?;
 
     let (stream, address) = connected;

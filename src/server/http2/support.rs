@@ -53,10 +53,19 @@ pub(super) fn send_error(
     respond: &mut SendResponse<Bytes>,
     status: StatusCode,
 ) -> Result<(), h2::Error> {
-    let response = Response::builder()
-        .status(status)
-        .body(())
-        .expect("status-only response is valid");
+    send_error_with_proxy_status(respond, status, None)
+}
+
+pub(super) fn send_error_with_proxy_status(
+    respond: &mut SendResponse<Bytes>,
+    status: StatusCode,
+    proxy_status: Option<&'static str>,
+) -> Result<(), h2::Error> {
+    let mut response = Response::builder().status(status);
+    if let Some(value) = proxy_status {
+        response = response.header("proxy-status", value);
+    }
+    let response = response.body(()).expect("static error response is valid");
     respond.send_response(response, true).map(|_| ())
 }
 

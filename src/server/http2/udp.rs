@@ -18,12 +18,13 @@ use tracing::{info, warn};
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
 use super::support::{
-    Activity, TunnelMetricsGuard, send_data, send_error, until_reset, wait_until_idle,
+    Activity, TunnelMetricsGuard, send_data, send_error_with_proxy_status, until_reset,
+    wait_until_idle,
 };
 use crate::capsule::datagram::DatagramCapsules;
 use crate::capsule::decoder::DecodeError;
 use crate::capsule::encoder;
-use crate::metrics::TunnelProtocol;
+use crate::metrics::{ShardMetrics, TunnelProtocol};
 use crate::net::target_udp;
 use crate::tunnel::udp::{Http2UdpTarget, connect_udp_target, udp_idle_timeout};
 use crate::uri::UdpTarget;
@@ -66,6 +67,7 @@ fn encoded_datagram_capsule_len(payload_len: usize) -> usize {
 async fn send_target_datagram(
     socket: &tokio::net::UdpSocket,
     payload: &[u8],
+    metrics: &ShardMetrics,
 ) -> std::io::Result<()> {
     match socket.send(payload).await {
         Ok(written) if written == payload.len() => Ok(()),
@@ -73,7 +75,10 @@ async fn send_target_datagram(
             std::io::ErrorKind::WriteZero,
             "target UDP socket accepted a partial datagram",
         )),
-        Err(error) if target_udp::is_message_too_large(&error) => Ok(()),
+        Err(error) if target_udp::is_message_too_large(&error) => {
+            metrics.record_udp_target_send_oversize(1);
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -108,18 +113,13 @@ pub(super) async fn serve(
                 "HTTP/2 UDP target setup failed"
             );
             let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            if context.config.udp_proxy.include_proxy_status
-                && (context.auth.is_some() || context.client_certs.is_some())
-                && let Some(value) = failure.proxy_status
-            {
-                let response = Response::builder()
-                    .status(status)
-                    .header("proxy-status", value)
-                    .body(())?;
-                respond.send_response(response, true)?;
-            } else {
-                send_error(&mut respond, status)?;
-            }
+            let include = context.config.udp_proxy.include_proxy_status
+                && (context.auth.is_some() || context.client_certs.is_some());
+            send_error_with_proxy_status(
+                &mut respond,
+                status,
+                failure.proxy_status.filter(|_| include),
+            )?;
             return Ok(());
         }
     };
@@ -200,7 +200,8 @@ pub(super) async fn serve(
                         Ok(sent) => {
                             idx += sent;
                             if sent < batch.len() {
-                                send_target_datagram(&socket, &stage[idx]).await?;
+                                send_target_datagram(&socket, &stage[idx], &context.metrics)
+                                    .await?;
                                 idx += 1;
                             }
                             continue;
@@ -215,11 +216,12 @@ pub(super) async fn serve(
                             continue;
                         }
                         Err(error) if target_udp::is_message_too_large(&error) => {
+                            context.metrics.record_udp_target_send_oversize(1);
                             idx += 1;
                             continue;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            send_target_datagram(&socket, &stage[idx]).await?;
+                            send_target_datagram(&socket, &stage[idx], &context.metrics).await?;
                             idx += 1;
                             continue;
                         }
@@ -228,7 +230,7 @@ pub(super) async fn serve(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    send_target_datagram(&socket, &stage[idx]).await?;
+                    send_target_datagram(&socket, &stage[idx], &context.metrics).await?;
                     idx += 1;
                 }
             }

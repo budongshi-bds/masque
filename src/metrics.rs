@@ -641,6 +641,9 @@ impl ListenerMetrics {
             ("udp_quic_datagram_oversize", |shard| {
                 &shard.dropped_udp_quic_oversize
             }),
+            ("udp_target_send_oversize", |shard| {
+                &shard.dropped_udp_target_send_oversize
+            }),
             ("udp_target_receive_oversize", |shard| {
                 &*shard.dropped_udp_target_oversize
             }),
@@ -727,6 +730,7 @@ define_shard_metrics! {
         tcp_relay_bytes,
         dropped_datagram_queue,
         dropped_udp_quic_oversize,
+        dropped_udp_target_send_oversize,
     ],
     padded: [
         quic_cross_shard_forwarded_packets,
@@ -984,6 +988,13 @@ impl ShardMetrics {
     pub(crate) fn record_udp_target_oversize(&self, packets: usize) {
         if self.enabled && packets != 0 {
             self.dropped_udp_target_oversize
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_udp_target_send_oversize(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.dropped_udp_target_send_oversize
                 .fetch_add(packets as u64, RELAXED);
         }
     }
@@ -1320,6 +1331,7 @@ mod tests {
         listener.record_cross_shard_forward(3, 3600);
         listener.record_shard_queue_drop(2);
         listener.record_udp_target_oversize(3);
+        listener.record_udp_target_send_oversize(7);
         listener.record_udp_quic_oversize(5);
         listener.record_tcp_relay_batch(4, 256 * 1024);
         listener.update_tunnels([0, 0, 0], [1, 2, 1]);
@@ -1388,6 +1400,9 @@ mod tests {
         ));
         assert!(rendered.contains(
             "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_target_receive_oversize\"} 3"
+        ));
+        assert!(rendered.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_target_send_oversize\"} 7"
         ));
         assert!(rendered.contains(
             "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_quic_datagram_oversize\"} 5"

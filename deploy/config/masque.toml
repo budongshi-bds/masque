@@ -161,6 +161,8 @@ retry_token_ttl_secs = 30
 # Invalid entries fail startup and check-config, even if the proxy is disabled.
 [tcp_proxy]
 enabled = true
+# Emit a standard error category on authenticated target setup failures.
+include_proxy_status = false
 connect_timeout_secs = 10
 allow_targets = ["0.0.0.0/0", "::/0"]
 deny_targets = [

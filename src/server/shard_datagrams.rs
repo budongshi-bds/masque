@@ -21,18 +21,19 @@ impl Shard {
     pub(super) fn relay_early_udp_datagrams(
         tunnel: &mut UdpTunnel,
         early_datagrams: crate::tunnel::udp::EarlyUdpDatagrams,
+        metrics: &ShardMetrics,
     ) {
         let count = early_datagrams.len();
         let bytes = early_datagrams.bytes();
         for payload in early_datagrams.into_payloads() {
             if tunnel.stage_to_target(payload)
-                && let Err(error) = tunnel.flush_to_target()
+                && let Err(error) = tunnel.flush_to_target_with_metrics(metrics)
             {
                 debug!(stream_id = tunnel.stream_id, %error, "failed to flush early UDP datagrams");
             }
         }
         if tunnel.has_staged()
-            && let Err(error) = tunnel.flush_to_target()
+            && let Err(error) = tunnel.flush_to_target_with_metrics(metrics)
         {
             debug!(stream_id = tunnel.stream_id, %error, "failed to flush early UDP datagrams");
         }
@@ -138,7 +139,7 @@ impl Shard {
                     // A full stage is written straight away so a long burst
                     // does not grow the staging buffer without bound.
                     if tunnel.stage_to_target(advance_datagram_payload(wire, payload_offset))
-                        && let Err(e) = tunnel.flush_to_target()
+                        && let Err(e) = tunnel.flush_to_target_with_metrics(&self.metrics)
                     {
                         debug!(stream_id, %e, "send to target failed");
                     }
@@ -207,7 +208,7 @@ impl Shard {
                 if !tunnel.has_staged() {
                     continue;
                 }
-                if let Err(e) = tunnel.flush_to_target() {
+                if let Err(e) = tunnel.flush_to_target_with_metrics(&self.metrics) {
                     debug!(stream_id, %e, "send to target failed");
                 }
             }

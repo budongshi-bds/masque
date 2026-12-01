@@ -430,7 +430,7 @@ impl Shard {
                     && let Some(early_datagrams) = early_datagrams
                     && let Some(tunnel) = client.udp_tunnels.get_mut(&stream_id)
                 {
-                    Self::relay_early_udp_datagrams(tunnel, early_datagrams);
+                    Self::relay_early_udp_datagrams(tunnel, early_datagrams, &self.metrics);
                 }
             }
         }
