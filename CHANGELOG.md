@@ -7,12 +7,28 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-02
+
+### Fixed
+
+- Let an in-flight HTTP/3 TCP CONNECT response finish when the peer resets
+  its upload. Release the request-side resources.
+- Classify HTTP/3 DATAGRAM input by request state and enabled proxy modes.
+  Discard queued datagrams when a response closes while preserving already
+  serialized packets.
+- Publish consistent concurrent authentication cache snapshots and bound
+  QUIC Retry token issuance per key, with key rotation and a validation grace
+  period.
+
 ### Changed
 
-The Rust library now keeps HTTP/3 per-stream owners in a shard-owned registry.
-Consumers that accessed `ClientConnection::{pending_tcp_tunnels, tcp_tunnels, udp_tunnels, ip_tunnels}` directly
-must adapt to the updated connection API. Network clients use the same wire
-protocols.
+- Store HTTP/3 per-stream owners in a shard-owned registry. Rust consumers of
+  the former `ClientConnection` tunnel fields need to adapt to the connection
+  API. The network wire formats are unchanged.
+- Check protocol obligations, memory instrumentation and Linux ABI layouts.
+  Release builds attach verification evidence tied to the built revision.
+- Run hosted macOS workspace tests on Intel and validate Apple Silicon on a
+  native Mac before tagging.
 
 ## 0.1.2 - 2026-12-01
 
