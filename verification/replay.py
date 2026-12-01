@@ -93,7 +93,7 @@ KANI_GROUPS = {
     "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
                           "ipv6_pool_cursor", "production_percent_triplet"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix"}),
-    "timer": (CORE_KANI, {"timer_replacement_and_cancel"}),
+    "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
 }
 KANI_COMPILER = r"rustc 1\.100\.0-nightly \(8925ea358 2026-08-20\)"
 

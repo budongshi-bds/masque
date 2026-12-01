@@ -403,7 +403,10 @@
         "verification/models/timeouts.smt2",
         "verification/models/limits.smt2",
         "reservation_and_release",
-        "timer_replacement_and_cancel"
+        "timer_replace_earlier",
+        "timer_replace_later",
+        "timer_cancel_root",
+        "timer_expire_due"
       ],
       "scope": "Explicit clocks in pure checks, Tokio virtual time in Tokio tasks, real Linux timerfd in integration."
     },

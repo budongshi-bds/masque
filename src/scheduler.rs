@@ -176,60 +176,75 @@ impl<T: Copy + Ord> DeadlineQueue<T> {
 }
 
 #[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(3)]
-fn timer_replacement_and_cancel() {
-    // Each operation starts from the same valid two-element heap. Replacement
-    // crosses the other key in both directions; removal displaces the tail.
-    let mut timers = DeadlineQueue {
-        heap: vec![Timer { at: 2u8, index: 0 }, Timer { at: 3, index: 1 }],
-        positions: FxHashMap::default(),
-    };
-    timers.positions.insert(0, 0);
-    timers.positions.insert(1, 1);
-    match kani::any::<u8>() {
-        0 => {
-            timers.schedule(1, 1);
-            assert_eq!(timers.next_wakeup(), Some((1, 1)));
-            assert_eq!(timers.positions.get(&0), Some(&1));
-            assert_eq!(timers.positions.get(&1), Some(&0));
-        }
-        1 => {
-            timers.schedule(0, 4);
-            assert_eq!(timers.next_wakeup(), Some((1, 3)));
-            assert_eq!(timers.positions.get(&1), Some(&0));
-            assert_eq!(timers.positions.get(&0), Some(&1));
-        }
-        2 => {
-            timers.cancel(0);
-            assert_eq!(timers.next_wakeup(), Some((1, 3)));
-            assert!(timers.positions.get(&0).is_none());
-            assert_eq!(timers.positions.get(&1), Some(&0));
-        }
-        _ => {
-            let now: u8 = kani::any();
-            let mut count = 0;
-            timers.expire(now, |id, at| {
-                assert_eq!((id, at), (count, 2 + count as u8));
-                count += 1;
-            });
-            assert_eq!(count, u64::from(now >= 2) + u64::from(now >= 3));
-            match count {
-                0 => {
-                    assert_eq!(timers.next_wakeup(), Some((0, 2)));
-                    assert_eq!(timers.positions.get(&0), Some(&0));
-                    assert_eq!(timers.positions.get(&1), Some(&1));
-                }
-                1 => {
-                    assert_eq!(timers.next_wakeup(), Some((1, 3)));
-                    assert!(timers.positions.get(&0).is_none());
-                    assert_eq!(timers.positions.get(&1), Some(&0));
-                }
-                _ => {
-                    assert!(timers.next_wakeup().is_none());
-                    assert!(timers.positions.get(&0).is_none());
-                    assert!(timers.positions.get(&1).is_none());
-                }
+mod proofs {
+    use super::*;
+
+    fn two_deadlines() -> DeadlineQueue<u8> {
+        let mut timers = DeadlineQueue {
+            heap: vec![Timer { at: 2, index: 0 }, Timer { at: 3, index: 1 }],
+            positions: FxHashMap::default(),
+        };
+        timers.positions.insert(0, 0);
+        timers.positions.insert(1, 1);
+        timers
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn timer_replace_earlier() {
+        let mut timers = two_deadlines();
+        timers.schedule(1, 1);
+        assert!(timers.next_wakeup() == Some((1, 1)));
+        assert!(timers.positions.get(&0) == Some(&1));
+        assert!(timers.positions.get(&1) == Some(&0));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn timer_replace_later() {
+        let mut timers = two_deadlines();
+        timers.schedule(0, 4);
+        assert!(timers.next_wakeup() == Some((1, 3)));
+        assert!(timers.positions.get(&0) == Some(&1));
+        assert!(timers.positions.get(&1) == Some(&0));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn timer_cancel_root() {
+        let mut timers = two_deadlines();
+        timers.cancel(0);
+        assert!(timers.next_wakeup() == Some((1, 3)));
+        assert!(timers.positions.get(&0).is_none());
+        assert!(timers.positions.get(&1) == Some(&0));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn timer_expire_due() {
+        let mut timers = two_deadlines();
+        let now: u8 = kani::any();
+        let mut count = 0;
+        timers.expire(now, |id, at| {
+            assert!((id, at) == (count, 2 + count as u8));
+            count += 1;
+        });
+        assert!(count == u64::from(now >= 2) + u64::from(now >= 3));
+        match count {
+            0 => {
+                assert!(timers.next_wakeup() == Some((0, 2)));
+                assert!(timers.positions.get(&0) == Some(&0));
+                assert!(timers.positions.get(&1) == Some(&1));
+            }
+            1 => {
+                assert!(timers.next_wakeup() == Some((1, 3)));
+                assert!(timers.positions.get(&0).is_none());
+                assert!(timers.positions.get(&1) == Some(&0));
+            }
+            _ => {
+                assert!(timers.next_wakeup().is_none());
+                assert!(timers.positions.get(&0).is_none());
+                assert!(timers.positions.get(&1).is_none());
             }
         }
     }
