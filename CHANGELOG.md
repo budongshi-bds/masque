@@ -7,6 +7,26 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-01
+
+### Fixed
+
+- Reset HTTP/2 CONNECT-UDP streams with CONNECT_ERROR on target socket
+  failures while retaining PROTOCOL_ERROR for malformed capsules.
+- Restore HTTP/2 bootstrap support for the public v0.1.x release series.
+- Accept IPv6 literals in the probe and verify certificate IP subject
+  alternative names over HTTP/2 and HTTP/3.
+- Accept DNS endpoints for certificate enrollment. Bootstrap preflight
+  detects the IP-only enrollment requirement of v0.1.0 and v0.1.1.
+
+### Added
+
+- Opt-in Proxy-Status for authenticated TCP CONNECT setup failures.
+- A packet drop counter reason for CONNECT-UDP datagrams rejected as
+  oversized by the target socket.
+- Independent idle timeouts for QUIC, idle HTTP/2 connections, and TCP,
+  UDP, and IP tunnels. Existing configurations retain their timeouts.
+
 ## 0.1.1 - 2026-11-30
 
 ### Fixed
