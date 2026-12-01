@@ -228,7 +228,6 @@ impl Shard {
         let mut tun_remainder = None;
 
         let local_addr = self.socket.local_addr()?;
-        let idle_timeout = Duration::from_secs(self.config.server.idle_timeout_secs);
 
         let mut shutting_down = false;
         let mut drain_deadline: Option<Instant> = None;
@@ -486,7 +485,7 @@ impl Shard {
                         applied_roster_generation = generation;
                         self.enforce_roster();
                     }
-                    self.cleanup_idle_tunnels(idle_timeout);
+                    self.cleanup_idle_tunnels();
                     self.dirty.take_into(&mut serviced);
                 }
             }

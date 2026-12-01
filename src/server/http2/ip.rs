@@ -182,7 +182,7 @@ pub(super) async fn serve(
     let activity = Arc::new(Activity::new());
     let idle = wait_until_idle(
         Arc::clone(&activity),
-        Duration::from_secs(context.config.server.idle_timeout_secs),
+        context.config.server.ip_tunnel_idle_timeout(),
     );
     tokio::pin!(idle);
 

@@ -258,6 +258,43 @@ pub fn validate_config(config: &ServerConfig) -> anyhow::Result<Vec<ResolvedList
 pub(super) fn validate_server_config(
     config: &ServerConfig,
 ) -> anyhow::Result<ValidatedServerConfig> {
+    let now = std::time::Instant::now();
+    for (name, seconds) in [
+        (
+            "quic_idle_timeout_secs",
+            config.server.quic_idle_timeout_secs,
+        ),
+        (
+            "http2_connection_idle_timeout_secs",
+            config.server.http2_connection_idle_timeout_secs,
+        ),
+        (
+            "tcp_tunnel_idle_timeout_secs",
+            config.server.tcp_tunnel_idle_timeout_secs,
+        ),
+        (
+            "udp_tunnel_idle_timeout_secs",
+            config.server.udp_tunnel_idle_timeout_secs,
+        ),
+        (
+            "ip_tunnel_idle_timeout_secs",
+            config.server.ip_tunnel_idle_timeout_secs,
+        ),
+    ] {
+        if let Some(seconds) = seconds {
+            anyhow::ensure!(
+                seconds != 0 && now.checked_add(Duration::from_secs(seconds)).is_some(),
+                "server.{name} must be a positive, representable duration"
+            );
+        }
+    }
+    if let Some(seconds) = config.server.quic_idle_timeout_secs {
+        anyhow::ensure!(
+            seconds <= crate::varint::MAX_VALUE / 1000,
+            "server.quic_idle_timeout_secs cannot be represented as a QUIC timeout in milliseconds"
+        );
+    }
+
     let listeners = plan_listeners(config)?;
     let any_client_cert = any_client_cert_listener(config);
 
@@ -636,16 +673,15 @@ pub(super) fn build_quic_config(
 
     quic_config.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
 
-    let idle_timeout_ms = config
-        .server
-        .idle_timeout_secs
-        .checked_mul(1000)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "server.idle_timeout_secs ({}) is too large",
-                config.server.idle_timeout_secs
-            )
-        })?;
+    let idle_timeout_secs = config.server.quic_idle_timeout_secs();
+    let idle_timeout_field = if config.server.quic_idle_timeout_secs.is_some() {
+        "server.quic_idle_timeout_secs"
+    } else {
+        "server.idle_timeout_secs"
+    };
+    let idle_timeout_ms = idle_timeout_secs.checked_mul(1000).ok_or_else(|| {
+        anyhow::anyhow!("{idle_timeout_field} ({idle_timeout_secs}) is too large")
+    })?;
 
     quic_config.set_max_idle_timeout(idle_timeout_ms);
     quic_config.set_max_recv_udp_payload_size(max_datagram_size);

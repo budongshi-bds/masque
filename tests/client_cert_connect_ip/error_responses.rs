@@ -617,9 +617,19 @@ fn first_basic_auth_has_a_fixed_quic_deadline() {
 #[test]
 fn idle_tunnels_release_the_bidirectional_stream_slot() {
     let mut config = unauthenticated_config();
-    config.server.idle_timeout_secs = 1;
+    config.server.quic_idle_timeout_secs = Some(7);
+    config.server.tcp_tunnel_idle_timeout_secs = Some(1);
+    config.server.ip_tunnel_idle_timeout_secs = Some(1);
     config.quic.initial_max_streams_bidi = 1;
     let (_dir, mut client) = error_client(config, 262_144, 1_048_576);
+    assert_eq!(
+        client
+            .quic
+            .peer_transport_params()
+            .unwrap()
+            .max_idle_timeout,
+        7_000
+    );
     let target = std::net::TcpListener::bind(ephemeral_addr()).unwrap();
     for protocol in ["tcp", "ip"] {
         let stream = match protocol {

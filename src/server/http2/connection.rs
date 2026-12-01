@@ -116,7 +116,7 @@ pub(super) async fn serve(
     let mut requests = JoinSet::new();
     let mut draining = false;
     let mut drain_deadline = None;
-    let idle_timeout = Duration::from_secs(context.config.server.idle_timeout_secs);
+    let idle_timeout = context.config.server.http2_connection_idle_timeout();
     // Only a connection without request tasks is idle. Tunnel tasks enforce
     // their own protocol-specific inactivity rules; a connection-age timer
     // would cut off healthy long-lived tunnels (including quiet UDP tunnels).
@@ -127,7 +127,11 @@ pub(super) async fn serve(
     let first_auth = context
         .auth
         .as_ref()
-        .and_then(|_| established.checked_add(idle_timeout.max(Duration::from_secs(1))))
+        .and_then(|_| {
+            established.checked_add(Duration::from_secs(
+                context.config.server.idle_timeout_secs.max(1),
+            ))
+        })
         .map(|deadline| {
             Arc::new(FirstAuth {
                 deadline,

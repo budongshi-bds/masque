@@ -84,6 +84,16 @@ struct ListenerSummary {
 #[derive(Debug, Serialize)]
 struct ServerLimitsSummary {
     idle_timeout_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quic_idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http2_connection_idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_tunnel_idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_tunnel_idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_tunnel_idle_timeout_secs: Option<u64>,
     max_connections: usize,
     max_connections_per_ip: usize,
     max_pending_auth_per_ip: usize,
@@ -207,6 +217,13 @@ pub fn collect(
             registered_client_count: config.clients.len(),
             server: ServerLimitsSummary {
                 idle_timeout_secs: config.server.idle_timeout_secs,
+                quic_idle_timeout_secs: config.server.quic_idle_timeout_secs,
+                http2_connection_idle_timeout_secs: config
+                    .server
+                    .http2_connection_idle_timeout_secs,
+                tcp_tunnel_idle_timeout_secs: config.server.tcp_tunnel_idle_timeout_secs,
+                udp_tunnel_idle_timeout_secs: config.server.udp_tunnel_idle_timeout_secs,
+                ip_tunnel_idle_timeout_secs: config.server.ip_tunnel_idle_timeout_secs,
                 max_connections: config.server.max_connections,
                 max_connections_per_ip: config.server.max_connections_per_ip,
                 max_pending_auth_per_ip: config.server.max_pending_auth_per_ip,
