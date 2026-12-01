@@ -200,8 +200,10 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(2)]
     fn timer_replace_later() {
+        // The root swaps with its only child, then the sift stops at the leaf.
+        // Kani still checks that this loop bound is sufficient.
         let mut timers = two_deadlines();
         timers.schedule(0, 4);
         assert!(timers.next_wakeup() == Some((1, 3)));
