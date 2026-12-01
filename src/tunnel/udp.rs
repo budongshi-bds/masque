@@ -55,9 +55,7 @@ impl EarlyUdpBudget {
     fn try_reserve(&self, bytes: usize) -> bool {
         self.bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current
-                    .checked_add(bytes)
-                    .filter(|next| *next <= MAX_EARLY_DATAGRAM_BYTES_PER_CONNECTION)
+                super::budget::reserve(current, bytes, MAX_EARLY_DATAGRAM_BYTES_PER_CONNECTION)
             })
             .is_ok()
     }
@@ -235,8 +233,8 @@ impl PendingUdpTunnel {
         std::mem::take(&mut self.early_datagrams)
     }
 
-    pub(crate) fn is_idle(&self, timeout: Duration) -> bool {
-        self.started_at.elapsed() > timeout
+    pub(crate) fn is_idle_at(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.started_at) > timeout
     }
 }
 
@@ -562,7 +560,11 @@ impl UdpTunnel {
 
     /// Check whether the tunnel has been idle longer than `timeout`.
     pub fn is_idle(&self, timeout: std::time::Duration) -> bool {
-        self.last_activity.elapsed() > timeout
+        self.is_idle_at(Instant::now(), timeout)
+    }
+
+    pub(crate) fn is_idle_at(&self, now: Instant, timeout: std::time::Duration) -> bool {
+        now.saturating_duration_since(self.last_activity) > timeout
     }
 
     /// Get the quarter stream ID for datagram framing.

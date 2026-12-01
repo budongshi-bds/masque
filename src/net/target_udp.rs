@@ -63,17 +63,8 @@ pub(crate) fn is_message_too_large(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EMSGSIZE)
 }
 
-/// Datagrams moved per syscall in either direction.
-pub const TARGET_BATCH_SIZE: usize = 16;
-
-#[cfg(target_os = "linux")]
-const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
-
-/// `sendmmsg` already amortizes the syscall for small datagrams. Below this
-/// size, building a UDP_SEGMENT message costs more than the kernel work it
-/// saves on the Linux loopback path used by the benchmark suite.
-#[cfg(target_os = "linux")]
-const UDP_MIN_GSO_SEGMENT_SIZE: usize = 512;
+mod plan;
+pub use plan::TARGET_BATCH_SIZE;
 
 #[cfg(target_os = "linux")]
 const CONTROL_WORDS: usize = 4;
@@ -104,65 +95,12 @@ impl ControlBuffer {
     }
 }
 
-/// One kernel message in a target-side UDP send batch.
-///
-/// With GSO, several payload vectors become scatter/gather segments of one
-/// UDP super-packet. The kernel splits their concatenated contents back into
-/// datagrams without a userspace copy.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SendGroup {
-    first: usize,
-    segments: usize,
-    segment_size: usize,
-}
-
 #[cfg(target_os = "linux")]
 fn plan_send<T: AsRef<[u8]>>(
     payloads: &[T],
     enable_gso: bool,
-) -> ([SendGroup; TARGET_BATCH_SIZE], usize) {
-    let mut groups = [SendGroup::default(); TARGET_BATCH_SIZE];
-    let count = payloads.len().min(TARGET_BATCH_SIZE);
-    let mut group_count = 0;
-    let mut first = 0;
-
-    while first < count {
-        let segment_size = payloads[first].as_ref().len();
-        let mut segments = 1;
-        let mut total = segment_size;
-
-        if enable_gso
-            && segment_size >= UDP_MIN_GSO_SEGMENT_SIZE
-            && segment_size <= u16::MAX as usize
-        {
-            while first + segments < count && segments < TARGET_BATCH_SIZE {
-                let next = payloads[first + segments].as_ref().len();
-                if next == 0 || next > segment_size || total + next > UDP_MAX_GSO_PAYLOAD {
-                    break;
-                }
-
-                // Equal segments may continue the aggregate. One shorter
-                // segment is a legal tail, but it must end this message so the
-                // following datagram cannot be merged behind it.
-                segments += 1;
-                total += next;
-                if next < segment_size {
-                    break;
-                }
-            }
-        }
-
-        groups[group_count] = SendGroup {
-            first,
-            segments,
-            segment_size,
-        };
-        group_count += 1;
-        first += segments;
-    }
-
-    (groups, group_count)
+) -> ([plan::SendGroup; TARGET_BATCH_SIZE], usize) {
+    plan::plan_send(payloads.len(), |i| payloads[i].as_ref().len(), enable_gso)
 }
 
 /// Probe whether Linux accepts UDP segmentation offload on this socket.
@@ -288,18 +226,11 @@ impl TargetRecvBatch {
     /// client intact. Drop both responses detected by the sentinel byte and
     /// responses the Linux kernel explicitly marked as truncated.
     fn is_deliverable(&self, index: usize) -> bool {
-        if self.lengths[index] > self.max_datagram_size {
-            return false;
-        }
         #[cfg(target_os = "linux")]
-        {
-            !self.truncated[index]
-        }
+        let truncated = self.truncated[index];
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = index;
-            true
-        }
+        let truncated = false;
+        plan::deliverable(self.lengths[index], self.max_datagram_size, truncated)
     }
 
     /// First buffer, for the portable single-datagram path.
@@ -375,6 +306,9 @@ pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io
     Ok(received)
 }
 
+/// # Safety
+/// All buffers referenced by the initialized header prefix must remain valid
+/// for the synchronous syscall, including iovecs and ancillary storage.
 #[cfg(target_os = "linux")]
 unsafe fn raw_send_mmsg(
     fd: std::os::fd::RawFd,
@@ -456,7 +390,7 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
     // Batches normally carry one traffic shape. If the first segment is small,
     // retain the exact low-overhead sendmmsg path for the whole batch; a later
     // large datagram can start a GSO batch on the next event-loop round.
-    if !enable_gso || payloads[0].as_ref().len() < UDP_MIN_GSO_SEGMENT_SIZE {
+    if !enable_gso || payloads[0].as_ref().len() < plan::UDP_MIN_GSO_SEGMENT_SIZE {
         return send_mmsg_plain(fd, payloads);
     }
 
@@ -503,16 +437,10 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
     }
 
     // SAFETY: Every header points at live iovec, payload, and control storage.
-    let sent_messages = match unsafe { raw_send_mmsg(fd, &mut headers, group_count) } {
-        // A failed aggregate may contain smaller datagrams that still fit.
-        // Retry without segmentation before classifying a packet by its size.
-        Err(error) if is_message_too_large(&error) => return send_mmsg_plain(fd, payloads),
-        result => result?,
-    };
-    Ok(groups[..sent_messages]
-        .iter()
-        .map(|group| group.segments)
-        .sum())
+    let result = unsafe { raw_send_mmsg(fd, &mut headers, group_count) };
+    plan::sent_datagrams(&groups[..group_count], result, is_message_too_large, || {
+        send_mmsg_plain(fd, payloads)
+    })
 }
 
 #[cfg(test)]
@@ -580,12 +508,12 @@ mod tests {
         assert_eq!(
             &groups[..count],
             &[
-                SendGroup {
+                plan::SendGroup {
                     first: 0,
                     segments: 3,
                     segment_size: 1_200,
                 },
-                SendGroup {
+                plan::SendGroup {
                     first: 3,
                     segments: 1,
                     segment_size: 1_200,

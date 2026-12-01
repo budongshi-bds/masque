@@ -1,5 +1,6 @@
 // Tunnel types — shared definitions for CONNECT, CONNECT-UDP, and CONNECT-IP.
 
+mod budget;
 pub mod ip;
 pub(crate) mod resolver;
 pub(crate) mod target;

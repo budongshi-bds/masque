@@ -5,7 +5,8 @@
 //! state. The client address is bound by IP rather than port so a NAT is free
 //! to rewrite its mapping between the Retry packet and the second Initial.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::QuicRetryMode;
@@ -13,16 +14,13 @@ use crate::crypto::{
     AES_256_GCM_KEY_LEN, AES_256_GCM_NONCE_LEN, AES_256_GCM_TAG_LEN, Aes256GcmKey, rand_bytes,
 };
 
-const TOKEN_VERSION: u8 = 1;
+use masque_wire::retry::{self, MAX_BODY_LEN, MAX_TOKEN_LEN, NONCE_LEN};
 const KEY_LEN: usize = AES_256_GCM_KEY_LEN;
-const NONCE_LEN: usize = AES_256_GCM_NONCE_LEN;
-const TAG_LEN: usize = AES_256_GCM_TAG_LEN;
-// Bound the encoded version, timestamp, source IP, listener IP/port/scope,
-// and length-prefixed original CID. Encrypt the fields without extra padding.
-const MIN_BODY_LEN: usize = 1 + 8 + (1 + 4) + (1 + 4 + 2 + 4) + 1 + 1;
-const MAX_BODY_LEN: usize = 1 + 8 + (1 + 16) + (1 + 16 + 2 + 4) + 1 + quiche::MAX_CONN_ID_LEN;
-const MIN_TOKEN_LEN: usize = NONCE_LEN + MIN_BODY_LEN + TAG_LEN;
-const MAX_TOKEN_LEN: usize = NONCE_LEN + MAX_BODY_LEN + TAG_LEN;
+const _: () = assert!(
+    retry::MAX_CID_LEN == quiche::MAX_CONN_ID_LEN
+        && NONCE_LEN == AES_256_GCM_NONCE_LEN
+        && retry::TAG_LEN == AES_256_GCM_TAG_LEN
+);
 const TOKEN_CONTEXT: &[u8] = b"quic retry address validation";
 
 #[derive(Debug)]
@@ -41,16 +39,52 @@ impl From<crate::crypto::AeadError> for RetryTokenError {
 }
 
 pub(super) struct RetryTokenCodec {
-    key: Aes256GcmKey,
+    keys: Mutex<RetryKeys>,
     epoch: Instant,
     ttl: Duration,
+}
+
+// NIST SP 800-38D §8.3, RBG-based 96-bit IV construction. Every
+// reservation counts, including an invocation that subsequently fails.
+const MAX_MINTS_PER_KEY: u64 = 1 << 32;
+
+struct RetryKeys {
+    current: Arc<Aes256GcmKey>,
+    reservations: u64,
+    previous: Option<(Arc<Aes256GcmKey>, u64)>,
+}
+
+impl RetryKeys {
+    fn reserve(&mut self, now: u64, ttl: u64) -> Result<Arc<Aes256GcmKey>, RetryTokenError> {
+        if self.reservations == MAX_MINTS_PER_KEY {
+            // Bound retained generations without evicting still-valid tokens.
+            if self
+                .previous
+                .as_ref()
+                .is_some_and(|(_, end)| now.saturating_sub(*end) <= ttl)
+            {
+                return Err(RetryTokenError);
+            }
+            let mut material = zeroize::Zeroizing::new([0; KEY_LEN]);
+            rand_bytes(&mut material[..])?;
+            let next = Arc::new(Aes256GcmKey::new(&material)?);
+            self.previous = Some((std::mem::replace(&mut self.current, next), now));
+            self.reservations = 0;
+        }
+        self.reservations += 1;
+        Ok(Arc::clone(&self.current))
+    }
 }
 
 impl RetryTokenCodec {
     pub(super) fn new(key: &[u8], ttl: Duration) -> Result<Self, RetryTokenError> {
         let key: &[u8; KEY_LEN] = key.try_into().map_err(|_| RetryTokenError)?;
         Ok(Self {
-            key: Aes256GcmKey::new(key)?,
+            keys: Mutex::new(RetryKeys {
+                current: Arc::new(Aes256GcmKey::new(key)?),
+                reservations: 0,
+                previous: None,
+            }),
             epoch: Instant::now(),
             ttl,
         })
@@ -65,19 +99,18 @@ impl RetryTokenCodec {
         if !(1..=quiche::MAX_CONN_ID_LEN).contains(&original_dcid.len()) {
             return Err(RetryTokenError);
         }
+        let (key, now) = {
+            let mut keys = self.keys.lock().expect("Retry keys poisoned");
+            let now = self.epoch.elapsed().as_secs();
+            (keys.reserve(now, self.ttl.as_secs())?, now)
+        };
         let mut nonce = [0; NONCE_LEN];
         rand_bytes(&mut nonce)?;
 
         let mut body = Vec::with_capacity(MAX_TOKEN_LEN);
         body.extend_from_slice(&nonce);
-        body.push(TOKEN_VERSION);
-        body.extend_from_slice(&self.epoch.elapsed().as_secs().to_be_bytes());
-        encode_ip(source.ip().to_canonical(), &mut body);
-        encode_socket(canonical_socket(local), &mut body);
-        body.push(original_dcid.len() as u8);
-        body.extend_from_slice(original_dcid);
-        self.key
-            .seal_in_place_append_tag(&nonce, TOKEN_CONTEXT, &mut body, NONCE_LEN)?;
+        retry::append_body(&mut body, now, source, local, original_dcid).ok_or(RetryTokenError)?;
+        key.seal_in_place_append_tag(&nonce, TOKEN_CONTEXT, &mut body, NONCE_LEN)?;
         Ok(body)
     }
 
@@ -99,39 +132,31 @@ impl RetryTokenCodec {
     ) -> Option<quiche::ConnectionId<'static>> {
         // Bound unauthenticated allocation and decryption before inspecting
         // any fields. No version, timestamp, address, or CID is sent in clear.
-        if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
-            return None;
-        }
-        let nonce: &[u8; NONCE_LEN] = token[..NONCE_LEN].try_into().ok()?;
+        let (nonce, ciphertext) = retry::envelope(token)?;
         let mut storage = [0_u8; MAX_BODY_LEN];
-        let body = self
-            .key
-            .open(nonce, TOKEN_CONTEXT, &token[NONCE_LEN..], &mut storage)?;
+        let (current, previous) = {
+            let mut keys = self.keys.lock().expect("Retry keys poisoned");
+            if keys
+                .previous
+                .as_ref()
+                .is_some_and(|(_, end)| now.saturating_sub(*end) > self.ttl.as_secs())
+            {
+                keys.previous = None;
+            }
+            (
+                Arc::clone(&keys.current),
+                keys.previous.as_ref().map(|(key, _)| Arc::clone(key)),
+            )
+        };
+        let body = if let Some(body) = current.open(nonce, TOKEN_CONTEXT, ciphertext, &mut storage)
+        {
+            body
+        } else {
+            previous?.open(nonce, TOKEN_CONTEXT, ciphertext, &mut storage)?
+        };
 
-        let mut cursor = 0usize;
-        if *take(body, &mut cursor, 1)?.first()? != TOKEN_VERSION {
-            return None;
-        }
-        let issued = u64::from_be_bytes(take(body, &mut cursor, 8)?.try_into().ok()?);
-        if issued > now || now - issued > self.ttl.as_secs() {
-            return None;
-        }
-
-        if decode_ip(body, &mut cursor)? != source.ip().to_canonical() {
-            return None;
-        }
-        if decode_socket(body, &mut cursor)? != canonical_socket(local) {
-            return None;
-        }
-        let odcid_len = *take(body, &mut cursor, 1)?.first()? as usize;
-        if !(1..=quiche::MAX_CONN_ID_LEN).contains(&odcid_len) {
-            return None;
-        }
-        let odcid = take(body, &mut cursor, odcid_len)?;
-        if cursor != body.len() {
-            return None;
-        }
-        Some(quiche::ConnectionId::from_vec(odcid.to_vec()))
+        retry::validated_cid(body, source, local, now, self.ttl.as_secs())
+            .map(|cid| quiche::ConnectionId::from_vec(cid.to_vec()))
     }
 }
 
@@ -147,73 +172,33 @@ pub(super) fn retry_required(
     }
 }
 
-fn take<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [u8]> {
-    let end = cursor.checked_add(len)?;
-    let value = bytes.get(*cursor..end)?;
-    *cursor = end;
-    Some(value)
-}
-
-fn encode_ip(ip: IpAddr, out: &mut Vec<u8>) {
-    match ip {
-        IpAddr::V4(ip) => {
-            out.push(4);
-            out.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            out.push(6);
-            out.extend_from_slice(&ip.octets());
-        }
-    }
-}
-
-fn decode_ip(bytes: &[u8], cursor: &mut usize) -> Option<IpAddr> {
-    match *take(bytes, cursor, 1)?.first()? {
-        4 => Some(IpAddr::V4(Ipv4Addr::from(
-            <[u8; 4]>::try_from(take(bytes, cursor, 4)?).ok()?,
-        ))),
-        6 => Some(IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(take(bytes, cursor, 16)?).ok()?,
-        ))),
-        _ => None,
-    }
-}
-
-fn encode_socket(address: SocketAddr, out: &mut Vec<u8>) {
-    encode_ip(address.ip(), out);
-    out.extend_from_slice(&address.port().to_be_bytes());
-    let scope_id = match address {
-        SocketAddr::V4(_) => 0,
-        SocketAddr::V6(address) => address.scope_id(),
-    };
-    out.extend_from_slice(&scope_id.to_be_bytes());
-}
-
-fn decode_socket(bytes: &[u8], cursor: &mut usize) -> Option<SocketAddr> {
-    let ip = decode_ip(bytes, cursor)?;
-    let port = u16::from_be_bytes(take(bytes, cursor, 2)?.try_into().ok()?);
-    let scope_id = u32::from_be_bytes(take(bytes, cursor, 4)?.try_into().ok()?);
-    match ip {
-        IpAddr::V4(ip) if scope_id == 0 => Some(SocketAddr::new(IpAddr::V4(ip), port)),
-        IpAddr::V4(_) => None,
-        IpAddr::V6(ip) => Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id))),
-    }
-}
-
-fn canonical_socket(address: SocketAddr) -> SocketAddr {
-    let mut canonical = SocketAddr::new(address.ip().to_canonical(), address.port());
-    if let (SocketAddr::V6(orig), SocketAddr::V6(canon)) = (address, &mut canonical) {
-        canon.set_scope_id(orig.scope_id());
-    }
-    canonical
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn codec(ttl: Duration) -> RetryTokenCodec {
         RetryTokenCodec::new(&[0x42; 32], ttl).unwrap()
+    }
+
+    #[test]
+    fn rotation_preserves_live_tokens_and_reserves_before_sealing() {
+        let codec = codec(Duration::from_secs(30));
+        let source = "192.0.2.1:12".parse().unwrap();
+        let local = "192.0.2.2:34".parse().unwrap();
+        let cid = quiche::ConnectionId::from_ref(b"cid");
+        codec.keys.lock().unwrap().reservations = MAX_MINTS_PER_KEY - 1;
+        let old = codec.mint(source, local, &cid).unwrap();
+        let fresh = codec.mint(source, local, &cid).unwrap();
+        for token in [old, fresh] {
+            assert_eq!(codec.validate(source, local, &token).unwrap(), cid);
+        }
+        let mut keys = codec.keys.lock().unwrap();
+        assert_eq!(keys.reservations, 1);
+        keys.reservations = MAX_MINTS_PER_KEY;
+        let end = keys.previous.as_ref().unwrap().1;
+        assert!(keys.reserve(end + 30, 30).is_err());
+        assert!(keys.reserve(end + 31, 30).is_ok());
+        assert_eq!(keys.reservations, 1);
     }
 
     #[test]
@@ -297,7 +282,7 @@ mod tests {
         let mut lengths = std::collections::HashSet::new();
         for _ in 0..64 {
             let token = codec.mint(source, local, &odcid).unwrap();
-            assert!((MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()));
+            assert!((retry::MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()));
             assert!(nonces.insert(token[..NONCE_LEN].to_vec()));
             lengths.insert(token.len());
             assert!(
@@ -330,7 +315,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(shortest, MIN_TOKEN_LEN);
+        assert_eq!(shortest, retry::MIN_TOKEN_LEN);
         assert_eq!(longest, MAX_TOKEN_LEN);
     }
 

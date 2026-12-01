@@ -80,17 +80,25 @@ pub struct HttpDatagramRef<'a> {
     pub payload: &'a [u8],
 }
 
-/// Decode an HTTP Datagram without allocating or copying its payload.
+/// Decode the RFC 9297 stream association before interpreting any
+/// extension-specific fields. The returned offset starts the HTTP payload.
 #[inline]
-pub fn decode_ref(buf: &[u8]) -> Result<HttpDatagramRef<'_>, DatagramError> {
+pub fn decode_stream_id(buf: &[u8]) -> Result<(u64, usize), DatagramError> {
     let (qsid, qlen) = varint::decode(buf).map_err(|_| DatagramError::MissingQuarterStreamId)?;
     if qsid > MAX_QUARTER_STREAM_ID {
         return Err(DatagramError::InvalidQuarterStreamId(qsid));
     }
+    Ok((qsid * 4, qlen))
+}
+
+/// Decode an HTTP Datagram without allocating or copying its payload.
+#[inline]
+pub fn decode_ref(buf: &[u8]) -> Result<HttpDatagramRef<'_>, DatagramError> {
+    let (stream_id, qlen) = decode_stream_id(buf)?;
     let (context_id, clen) = varint::decode(&buf[qlen..]).map_err(|_| DatagramError::TooShort)?;
 
     Ok(HttpDatagramRef {
-        stream_id: qsid * 4,
+        stream_id,
         context_id,
         payload: &buf[qlen + clen..],
     })
@@ -196,7 +204,7 @@ impl DatagramHeader {
         buf.freeze()
     }
 
-    /// Encode `payload` behind this header into a reusable [`BytesMut`] slab.
+    /// Encode `payload` behind this header into a reusable [`bytes::BytesMut`] slab.
     #[inline]
     pub fn encode_into_bytes(&self, payload: &[u8], buf: &mut bytes::BytesMut) -> Bytes {
         debug_assert!(buf.is_empty());
@@ -512,5 +520,25 @@ mod tests {
         let wire = encode(&original).unwrap();
         let decoded = decode(&wire).unwrap();
         assert_eq!(decoded, original);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn production_stream_association() {
+    let header: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= header.len());
+    let width = 1usize << (header[0] >> 6);
+    let decoded = decode_stream_id(&header[..len]);
+    if len < width {
+        assert_eq!(decoded, Err(DatagramError::MissingQuarterStreamId));
+    } else {
+        let (q, _) = varint::decode(&header[..width]).unwrap();
+        if q <= MAX_QUARTER_STREAM_ID {
+            assert_eq!(decoded, Ok((q * 4, width)));
+        } else {
+            assert_eq!(decoded, Err(DatagramError::InvalidQuarterStreamId(q)));
+        }
     }
 }

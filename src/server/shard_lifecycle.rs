@@ -1,6 +1,11 @@
 //! HTTP/3 shard lifecycle operations.
 
 use super::*;
+use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::tcp::PendingTcpTunnel;
+use crate::tunnel::tcp::TcpTunnel;
+use crate::tunnel::udp::PendingUdpTunnel;
+use crate::tunnel::udp::UdpTunnel;
 
 /// Close an idle stream before releasing the tunnel. If the empty DATA frame
 /// carrying FIN is blocked, RESET_STREAM closes the response without credit.
@@ -61,6 +66,7 @@ impl Shard {
     }
 
     pub(super) fn cleanup_idle_tunnels(&mut self) {
+        let now = Instant::now();
         let server = &self.config.server;
         let timeout = Duration::from_secs(server.idle_timeout_secs);
         let tcp_timeout = server.tcp_tunnel_idle_timeout();
@@ -73,17 +79,20 @@ impl Shard {
         for (conn_id, client) in &mut self.connections {
             if client
                 .pending_error_responses
-                .expire(&mut client.quic, timeout)
+                .expire(&mut client.quic, now, timeout)
             {
                 dirty.mark(client.index);
             }
             let expired_ip: Vec<u64> = client
-                .pending_ip_responses
+                .streams
+                .rows::<Instant>()
                 .iter()
-                .filter_map(|(stream, started)| (started.elapsed() > timeout).then_some(*stream))
+                .filter_map(|(stream, started)| {
+                    (now.saturating_duration_since(*started) > timeout).then_some(*stream)
+                })
                 .collect();
             for stream in expired_ip {
-                client.pending_ip_responses.remove(&stream);
+                client.streams.remove::<Instant>(&stream);
                 let code = quiche::h3::WireErrorCode::RequestCancelled as u64;
                 let _ = client
                     .quic
@@ -97,13 +106,9 @@ impl Shard {
             // while still writing to the same connection's H3 stream.
             let ClientConnection {
                 quic,
+                streams,
                 h3,
-                pending_tcp_tunnels,
                 pending_error_responses,
-                tcp_tunnels,
-                pending_udp_tunnels,
-                udp_tunnels,
-                ip_tunnels,
                 capsule_streams,
                 index,
                 ..
@@ -115,8 +120,8 @@ impl Shard {
 
             // Pending connects are bounded by their connect timeout, but the
             // idle sweep is also a final guard if a resolver stalls.
-            pending_tcp_tunnels.retain(|stream_id, tunnel| {
-                if !tunnel.is_idle(timeout) {
+            streams.retain::<PendingTcpTunnel>(|stream_id, tunnel| {
+                if !tunnel.is_idle_at(now, timeout) {
                     return true;
                 }
                 info!(stream_id, "closing idle pending TCP tunnel");
@@ -134,8 +139,8 @@ impl Shard {
                 false
             });
 
-            pending_udp_tunnels.retain(|stream_id, tunnel| {
-                if !tunnel.is_idle(timeout) {
+            streams.retain::<PendingUdpTunnel>(|stream_id, tunnel| {
+                if !tunnel.is_idle_at(now, timeout) {
                     return true;
                 }
                 info!(stream_id, "closing idle pending UDP tunnel");
@@ -153,8 +158,8 @@ impl Shard {
                 false
             });
 
-            tcp_tunnels.retain(|stream_id, tunnel| {
-                if !tunnel.is_idle(tcp_timeout) {
+            streams.retain::<TcpTunnel>(|stream_id, tunnel| {
+                if !tunnel.is_idle_at(now, tcp_timeout) {
                     return true;
                 }
                 info!(stream_id, "closing idle TCP tunnel");
@@ -164,11 +169,11 @@ impl Shard {
             });
 
             // UDP tunnels: dropping the tunnel aborts its receive task.
-            udp_tunnels.retain(|stream_id, tunnel| {
+            streams.retain::<UdpTunnel>(|stream_id, tunnel| {
                 let drain_expired = capsule_streams
                     .get(stream_id)
-                    .and_then(|stream| stream.drain_expired(timeout));
-                if !drain_expired.unwrap_or_else(|| tunnel.is_idle(udp_timeout)) {
+                    .and_then(|stream| stream.drain_expired(now, timeout));
+                if !drain_expired.unwrap_or_else(|| tunnel.is_idle_at(now, udp_timeout)) {
                     return true;
                 }
                 info!(stream_id, "closing idle UDP tunnel");
@@ -183,13 +188,13 @@ impl Shard {
 
             // IP tunnels also need pool and route cleanup, which needs
             // `&mut self`, so only signal the close here and tear down below.
-            for (stream_id, tunnel) in ip_tunnels.iter() {
+            for (stream_id, tunnel) in streams.rows::<IpTunnel>().iter() {
                 // Native datagrams can still arrive after stream FIN. They
                 // must not renew the deadline for a blocked control reply.
                 let drain_expired = capsule_streams
                     .get(stream_id)
-                    .and_then(|stream| stream.drain_expired(timeout));
-                if !drain_expired.unwrap_or_else(|| tunnel.is_idle(ip_timeout)) {
+                    .and_then(|stream| stream.drain_expired(now, timeout));
+                if !drain_expired.unwrap_or_else(|| tunnel.is_idle_at(now, ip_timeout)) {
                     continue;
                 }
                 info!(stream_id, "closing idle IP tunnel");
@@ -210,7 +215,8 @@ impl Shard {
                 .keys()
                 .copied()
                 .filter(|id| {
-                    !client.udp_tunnels.contains_key(id) && !client.ip_tunnels.contains_key(id)
+                    !client.streams.get::<UdpTunnel>(id).is_some()
+                        && !client.streams.get::<IpTunnel>(id).is_some()
                 })
                 .collect();
             for stream_id in closed {

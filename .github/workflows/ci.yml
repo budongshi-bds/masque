@@ -54,6 +54,12 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-1.97.1-native-
 
+      - name: Prepare pinned Z3
+        run: bash verification/ci-tools.sh z3
+
+      - name: Check the arithmetic obligations
+        run: python3 verification/replay.py z3
+
       - name: Run shared quality checks
         run: scripts/check.sh quality
 
@@ -148,6 +154,12 @@ jobs:
 
       - name: Run workspace tests
         run: scripts/check.sh test
+
+      - name: Verify IPv4 and IPv6 loopback interface binding
+        run: |
+          set -o pipefail
+          cargo test --locked -p masque-probe binds_loopback_for_both_address_families -- --ignored |
+            grep 'test result: ok. 1 passed; 0 failed'
 
       - name: Test systemd shutdown signals
         if: runner.os == 'Linux'

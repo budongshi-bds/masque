@@ -15,6 +15,8 @@ fn fixture() -> (TestEnv, Client, UdpSocket) {
     config.listeners[0].auth.enabled = false;
     config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.udp_proxy.deny_targets.clear();
+    config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
+    config.tcp_proxy.deny_targets.clear();
     let server = spawn_server(config);
     let peer = server.addr();
     let mut client = Client::connect_with_windows(
@@ -602,4 +604,38 @@ fn udp_stop_sending_drops_late_native_responses_without_affecting_siblings() {
     }
     assert!(received_sibling);
     assert!(client.quic.peer_error().is_none());
+}
+
+#[test]
+fn tcp_datagram_resets_only_its_request_before_decoding_context() {
+    let (_env, mut client, udp) = fixture();
+    let sibling = open_udp(&mut client, &udp);
+    let tcp = std::net::TcpListener::bind(ephemeral_addr()).unwrap();
+    let authority = tcp.local_addr().unwrap().to_string();
+    let h3 = client.h3.as_mut().unwrap();
+    let id = h3
+        .send_request(
+            &mut client.quic,
+            &[
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":authority", authority.as_bytes()),
+            ],
+            false,
+        )
+        .unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client.response_status(id, Duration::from_secs(5)).unwrap(),
+        200
+    );
+    let mut association = Vec::new();
+    masque_wire::varint::encode_to_vec(id / 4, &mut association).unwrap();
+    client.quic.dgram_send(&association).unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client.stream_reset(id),
+        masque_wire::datagram::H3_DATAGRAM_ERROR
+    );
+    send_native(&mut client, sibling, b"still open");
+    receive_target(&mut client, &udp, b"still open");
 }

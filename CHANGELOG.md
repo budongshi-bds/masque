@@ -7,6 +7,13 @@ pre-1.0.
 
 ## Unreleased
 
+### Changed
+
+The Rust library now keeps HTTP/3 per-stream owners in a shard-owned registry.
+Consumers that accessed `ClientConnection::{pending_tcp_tunnels, tcp_tunnels, udp_tunnels, ip_tunnels}` directly
+must adapt to the updated connection API. Network clients use the same wire
+protocols.
+
 ## 0.1.2 - 2026-12-01
 
 ### Fixed

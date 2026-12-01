@@ -43,7 +43,11 @@ impl IpTunnel {
 
     /// Check whether the tunnel has been idle longer than `timeout`.
     pub fn is_idle(&self, timeout: std::time::Duration) -> bool {
-        self.last_activity.elapsed() > timeout
+        self.is_idle_at(Instant::now(), timeout)
+    }
+
+    pub(crate) fn is_idle_at(&self, now: Instant, timeout: std::time::Duration) -> bool {
+        now.saturating_duration_since(self.last_activity) > timeout
     }
 }
 

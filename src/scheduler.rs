@@ -61,21 +61,31 @@ impl DirtySet {
 /// Replacing and cancelling deadlines cost O(log n); storage is bounded by
 /// peak live connections, independent of packet rate or deadline churn.
 /// `positions` is a bijection between connection indices and heap positions.
-#[derive(Default)]
-pub(crate) struct TimerQueue {
-    heap: Vec<Timer>,
+pub(crate) type TimerQueue = DeadlineQueue<Instant>;
+
+pub(crate) struct DeadlineQueue<T> {
+    heap: Vec<Timer<T>>,
     positions: FxHashMap<u64, usize>,
 }
 
+impl<T> Default for DeadlineQueue<T> {
+    fn default() -> Self {
+        Self {
+            heap: Vec::new(),
+            positions: FxHashMap::default(),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Timer {
-    at: Instant,
+struct Timer<T> {
+    at: T,
     index: u64,
 }
 
-impl TimerQueue {
+impl<T: Copy + Ord> DeadlineQueue<T> {
     /// Insert or replace a connection's deadline without retaining stale entries.
-    pub(crate) fn schedule(&mut self, index: u64, at: Instant) {
+    pub(crate) fn schedule(&mut self, index: u64, at: T) {
         if let Some(&position) = self.positions.get(&index) {
             self.heap[position].at = at;
             self.repair(position);
@@ -141,13 +151,13 @@ impl TimerQueue {
     }
 
     /// The earliest live deadline.
-    pub(crate) fn next_wakeup(&self) -> Option<(u64, Instant)> {
+    pub(crate) fn next_wakeup(&self) -> Option<(u64, T)> {
         self.heap.first().map(|timer| (timer.index, timer.at))
     }
 
     /// Pop every entry due at `now`, passing each `(index, deadline)` to
     /// `fire` after removing it from the queue.
-    pub(crate) fn expire(&mut self, now: Instant, mut fire: impl FnMut(u64, Instant)) {
+    pub(crate) fn expire(&mut self, now: T, mut fire: impl FnMut(u64, T)) {
         while let Some(timer) = self.heap.first() {
             if timer.at > now {
                 break;
@@ -162,6 +172,66 @@ impl TimerQueue {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.heap.len()
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(3)]
+fn timer_replacement_and_cancel() {
+    // Each operation starts from the same valid two-element heap. Replacement
+    // crosses the other key in both directions; removal displaces the tail.
+    let mut timers = DeadlineQueue {
+        heap: vec![Timer { at: 2u8, index: 0 }, Timer { at: 3, index: 1 }],
+        positions: FxHashMap::default(),
+    };
+    timers.positions.insert(0, 0);
+    timers.positions.insert(1, 1);
+    match kani::any::<u8>() {
+        0 => {
+            timers.schedule(1, 1);
+            assert_eq!(timers.next_wakeup(), Some((1, 1)));
+            assert_eq!(timers.positions.get(&0), Some(&1));
+            assert_eq!(timers.positions.get(&1), Some(&0));
+        }
+        1 => {
+            timers.schedule(0, 4);
+            assert_eq!(timers.next_wakeup(), Some((1, 3)));
+            assert_eq!(timers.positions.get(&1), Some(&0));
+            assert_eq!(timers.positions.get(&0), Some(&1));
+        }
+        2 => {
+            timers.cancel(0);
+            assert_eq!(timers.next_wakeup(), Some((1, 3)));
+            assert!(timers.positions.get(&0).is_none());
+            assert_eq!(timers.positions.get(&1), Some(&0));
+        }
+        _ => {
+            let now: u8 = kani::any();
+            let mut count = 0;
+            timers.expire(now, |id, at| {
+                assert_eq!((id, at), (count, 2 + count as u8));
+                count += 1;
+            });
+            assert_eq!(count, u64::from(now >= 2) + u64::from(now >= 3));
+            match count {
+                0 => {
+                    assert_eq!(timers.next_wakeup(), Some((0, 2)));
+                    assert_eq!(timers.positions.get(&0), Some(&0));
+                    assert_eq!(timers.positions.get(&1), Some(&1));
+                }
+                1 => {
+                    assert_eq!(timers.next_wakeup(), Some((1, 3)));
+                    assert!(timers.positions.get(&0).is_none());
+                    assert_eq!(timers.positions.get(&1), Some(&0));
+                }
+                _ => {
+                    assert!(timers.next_wakeup().is_none());
+                    assert!(timers.positions.get(&0).is_none());
+                    assert!(timers.positions.get(&1).is_none());
+                }
+            }
+        }
     }
 }
 
@@ -348,6 +418,61 @@ mod tests {
             assert_eq!(timers.next_wakeup(), next.map(|(at, id)| (id, at)));
             for (position, timer) in timers.heap.iter().enumerate() {
                 assert_eq!(timers.positions[&timer.index], position);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod differential {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn indexed_heap_matches_linear_deadline_oracle() {
+        // Include replacement, cancellation, re-insertion and equal deadlines.
+        let origin = Instant::now();
+        for seed in 1..=32 {
+            let mut rng = seed;
+            let mut deadlines = [None; 16];
+            let mut queue = TimerQueue::default();
+            for _ in 0..1024 {
+                rng = u64::wrapping_add(u64::wrapping_mul(rng, 6364136223846793005), 1);
+                let id = ((rng >> 9) % 16) as usize;
+                let at = origin + Duration::from_millis((rng >> 32) % 16);
+                match rng % 4 {
+                    0 => {
+                        queue.cancel(id as u64);
+                        deadlines[id] = None;
+                    }
+                    1 => {
+                        let mut expected = Vec::new();
+                        for (i, deadline) in deadlines.iter_mut().enumerate() {
+                            if deadline.is_some_and(|t| t <= at) {
+                                expected.push((deadline.take().unwrap(), i as u64));
+                            }
+                        }
+                        expected.sort();
+                        let mut actual = Vec::new();
+                        queue.expire(at, |i, t| actual.push((t, i)));
+                        assert_eq!(actual, expected);
+                    }
+                    _ => {
+                        deadlines[id] = Some(at);
+                        queue.schedule(id as u64, at);
+                    }
+                }
+                let next = deadlines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| d.map(|t| (t, i as u64)))
+                    .min();
+                assert_eq!(queue.next_wakeup(), next.map(|(t, i)| (i, t)));
+                assert_eq!(queue.heap.len(), deadlines.iter().flatten().count());
+                assert_eq!(queue.heap.len(), queue.positions.len());
+                for (i, timer) in queue.heap.iter().enumerate() {
+                    assert_eq!(queue.positions.get(&timer.index), Some(&i));
+                }
             }
         }
     }

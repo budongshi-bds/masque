@@ -22,10 +22,12 @@ print(sys.executable)
 
 quick() {
     cargo fmt --all --check
+    cargo fmt --manifest-path verification/inventory/Cargo.toml --check
+    cargo fmt --manifest-path verification/rust/Cargo.toml --check
     # Check each file individually with the interpreter named by its shebang.
     for script in install-latest.sh install-ops.sh install-probe.sh \
         .agents/skills/masque-ops/scripts/*.sh \
-        deploy/install.sh deploy/masque-maintain scripts/*.sh tests/*.sh tests/e2e/*.sh; do
+        deploy/install.sh deploy/masque-maintain scripts/*.sh verification/*.sh tests/*.sh tests/e2e/*.sh; do
         case "$(head -n 1 "$script")" in
             *bash) bash -n "$script" ;;
             *) sh -n "$script" ;;
@@ -42,14 +44,20 @@ quality() (
     PATH="$python_bin:$PATH"
     export PATH
     quick
+    "$MASQUE_OPS_PYTHON" verification/check_matrix.py
+    "$MASQUE_OPS_PYTHON" verification/alignment.py
+    cargo clippy --locked --manifest-path verification/inventory/Cargo.toml --all-targets -- -D warnings
+    cargo test --locked --manifest-path verification/rust/Cargo.toml --features concurrency
+    cargo test --locked --manifest-path verification/inventory/Cargo.toml
+    cargo run --locked --quiet --manifest-path verification/inventory/Cargo.toml -- check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     shellcheck install-latest.sh install-ops.sh install-probe.sh \
         .agents/skills/masque-ops/scripts/*.sh \
-        deploy/install.sh deploy/masque-maintain scripts/*.sh tests/*.sh tests/e2e/*.sh
+        deploy/install.sh deploy/masque-maintain scripts/*.sh verification/*.sh tests/*.sh tests/e2e/*.sh
     sh tests/install-ops.sh
     sh tests/install-probe.sh
     sh tests/release-metadata.sh
-    "$MASQUE_OPS_PYTHON" -m unittest -v tests/test_masque_ops.py tests/test_performance_baseline.py
+    "$MASQUE_OPS_PYTHON" -m unittest -v tests/test_masque_ops.py tests/test_performance_baseline.py verification/test_evidence.py
 )
 
 msrv() { cargo +1.88.0 check --workspace --locked; }

@@ -1,0 +1,29 @@
+[package]
+name = "masque-production-proofs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lib]
+test = false
+doctest = false
+
+[features]
+concurrency = ["dep:loom", "dep:bytes", "dep:tokio"]
+
+[dependencies]
+loom = { version = "=0.7.2", optional = true }
+bytes = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["sync"] }
+
+[[test]]
+name = "concurrency"
+required-features = ["concurrency"]
+[[test]]
+name = "cache"
+required-features = ["concurrency"]

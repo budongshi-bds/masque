@@ -426,3 +426,20 @@ mod tests {
         assert_eq!(extract_prefix("/static/path/"), "/static/path/");
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+fn production_uri_hex_digit() {
+    let byte: u8 = kani::any();
+    let value = hex_digit(byte);
+    assert_eq!(value.is_some(), byte.is_ascii_hexdigit());
+    if let Some(nibble) = value {
+        assert!(nibble < 16);
+        let encoded = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + nibble - 10
+        };
+        assert_eq!(encoded, byte.to_ascii_lowercase());
+    }
+}

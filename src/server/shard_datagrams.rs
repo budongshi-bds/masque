@@ -1,5 +1,8 @@
 //! HTTP/3 shard datagrams operations.
 
+use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::tcp::PendingTcpTunnel;
+use crate::tunnel::tcp::TcpTunnel;
 use bytes::Bytes;
 
 use super::*;
@@ -92,47 +95,49 @@ impl Shard {
                         }
                     };
 
-                let (stream_id, context_id, payload_offset) = match datagram::decode_ref(&wire) {
-                    Ok(d) => (d.stream_id, d.context_id, wire.len() - d.payload.len()),
-                    Err(e) => {
-                        debug!(%e, "malformed datagram");
-                        if e.is_connection_error() {
-                            let _ = client.quic.close(
-                                true,
-                                datagram::H3_DATAGRAM_ERROR,
-                                b"invalid HTTP Datagram quarter stream id",
-                            );
-                            break;
-                        }
-                        continue;
+                let (stream_id, header_len) = match datagram::decode_stream_id(&wire) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        debug!(%error, "invalid datagram stream association");
+                        let _ = client.quic.close(
+                            true,
+                            datagram::H3_DATAGRAM_ERROR,
+                            b"invalid HTTP Datagram quarter stream id",
+                        );
+                        break;
                     }
                 };
-
-                // RFC 9297 section 2.1: native datagrams received after the
-                // request's receive side closes are silently discarded. QUIC
-                // retains EOF even while auth/setup or response FIN is pending.
-                // Capsules already parsed before FIN still need forwarding.
-                if !from_capsule
-                    && (client.quic.stream_finished(stream_id)
-                        || (client.capsule_streams.contains_key(&stream_id)
-                            && client.quic.stream_readable(stream_id)))
-                {
-                    // An active stream can still be draining buffered H3
-                    // framing before EOF becomes observable. Native input is
-                    // lossy: do not forward it ahead of that receive-state check.
-                    continue;
+                if !from_capsule {
+                    use crate::connection::datagram_input::Input;
+                    match client.native_input(stream_id) {
+                        Input::Drop => continue,
+                        Input::DecodeContext => {}
+                        Input::AbortRequest => {
+                            for direction in [quiche::Shutdown::Read, quiche::Shutdown::Write] {
+                                let _ = client.quic.stream_shutdown(
+                                    stream_id,
+                                    direction,
+                                    datagram::H3_DATAGRAM_ERROR,
+                                );
+                            }
+                            client.pending_error_responses.remove(stream_id);
+                            client.streams.remove::<AwaitingAuth>(&stream_id);
+                            client.streams.remove::<PendingTcpTunnel>(&stream_id);
+                            client.streams.remove::<TcpTunnel>(&stream_id);
+                            client.tcp_read_resumes.remove(&stream_id);
+                            continue;
+                        }
+                    }
                 }
-
-                // Only handle context_id=0 (raw payload)
-                if context_id != 0 {
-                    debug!(context_id, "ignoring non-zero context_id");
+                let Ok((0, context_len)) = masque_wire::varint::decode(&wire[header_len..]) else {
                     continue;
-                }
+                };
+                let payload_offset = header_len + context_len;
 
                 // Check UDP tunnels first. Datagrams are staged and written
                 // as a batch once the connection's queue is drained, so a
                 // client burst costs one syscall rather than one per datagram.
-                if let Some(tunnel) = client.udp_tunnels.get_mut(&stream_id) {
+                if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
                     if !staged_udp_tunnels.contains(&stream_id) {
                         staged_udp_tunnels.push(stream_id);
                     }
@@ -149,7 +154,7 @@ impl Shard {
                 let payload = &wire[payload_offset..];
 
                 // Check IP tunnels — validate source and destination before TUN.
-                if let Some(tunnel) = client.ip_tunnels.get_mut(&stream_id) {
+                if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
                     if !super::tun_dispatch::validate_client_ip_packet(
                         payload,
                         &tunnel.assigned_addrs,
@@ -202,7 +207,7 @@ impl Shard {
             // The queue is drained, so whatever is still staged is a complete
             // burst and can go out in one syscall per tunnel.
             for stream_id in &staged_udp_tunnels {
-                let Some(tunnel) = client.udp_tunnels.get_mut(stream_id) else {
+                let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(stream_id) else {
                     continue;
                 };
                 if !tunnel.has_staged() {
@@ -231,7 +236,7 @@ impl Shard {
             };
             let mut queue_full = false;
             if let Some(client) = self.connections.get_mut(&batch.connection_index)
-                && let Some(tunnel) = client.udp_tunnels.get_mut(&batch.stream_id)
+                && let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&batch.stream_id)
             {
                 self.dirty.mark(batch.connection_index);
                 let datagrams = match batch.datagrams {
@@ -288,7 +293,7 @@ impl Shard {
     /// Reset this stream (not its connection) so the client can reconnect;
     /// removing capsule state releases queued output and its shared budget.
     pub(super) fn reset_udp_stream(client: &mut ClientConnection, stream_id: u64) {
-        client.udp_tunnels.remove(&stream_id);
+        client.streams.remove::<UdpTunnel>(&stream_id);
         client.remove_capsule_stream(stream_id);
         let error = quiche::h3::WireErrorCode::ConnectError as u64;
         let _ = client
@@ -385,7 +390,7 @@ impl Shard {
         };
 
         if !client.native_datagrams() {
-            if let Some(tunnel) = client.ip_tunnels.get_mut(&owner.stream_id) {
+            if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
                 tunnel.last_activity = Instant::now();
                 self.dirty.mark(owner.conn_id);
                 if !client.queue_datagram_capsule(owner.stream_id, pkt) {
@@ -396,7 +401,7 @@ impl Shard {
         }
 
         // Update tunnel activity and send DATAGRAM to client.
-        if let Some(tunnel) = client.ip_tunnels.get_mut(&owner.stream_id) {
+        if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
             // Check for backpressure before framing, so a full queue costs no
             // allocation.
             if client.quic.is_dgram_send_queue_full() {
@@ -460,9 +465,9 @@ mod tests {
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();
         tunnel.recv_task = Some(task);
-        client.udp_tunnels.insert(0, tunnel);
+        client.streams.insert(0, tunnel);
         client
-            .udp_tunnels
+            .streams
             .insert(4, UdpTunnel::new(4, peer).await.unwrap());
         for stream in [0, 4] {
             client.capsule_streams.insert(
@@ -477,14 +482,14 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(abort.is_finished());
         assert!(socket.upgrade().is_none());
-        assert!(!client.udp_tunnels.contains_key(&0));
+        assert!(!client.streams.get::<UdpTunnel>(&0).is_some());
         assert!(!client.capsule_streams.contains_key(&0));
         assert!(!client.capsule_readable.contains(&0));
         assert!(!client.capsule_writable.contains(&0));
         assert_eq!(client.finished_capsules, [4]);
         assert_eq!(client.capsule_send_bytes, 1024);
         assert_eq!(client.capsule_send_packets, 1);
-        assert!(client.udp_tunnels.contains_key(&4));
+        assert!(client.streams.get::<UdpTunnel>(&4).is_some());
         assert!(client.capsule_streams.contains_key(&4));
         assert!(!client.quic.is_closed());
     }

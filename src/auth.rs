@@ -1,7 +1,9 @@
 //! HTTP proxy authentication helpers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "auth/snapshot.rs"]
+mod snapshot;
+use std::sync::atomic as atomics;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -50,18 +52,14 @@ pub(crate) struct BasicCredential {
 /// around an acquire fence, falling back to the mutex if a write is in flight.
 struct CachedSuccess {
     epoch: Instant,
-    seq: AtomicU64,
-    expires_ms: AtomicU64,
-    tag: [AtomicU64; 4],
+    snapshot: snapshot::Snapshot<4>,
 }
 
 impl CachedSuccess {
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
-            seq: AtomicU64::new(0),
-            expires_ms: AtomicU64::new(0),
-            tag: std::array::from_fn(|_| AtomicU64::new(0)),
+            snapshot: snapshot::Snapshot::new(),
         }
     }
 }
@@ -326,22 +324,14 @@ impl BasicAuthenticator {
 
 impl BasicCredential {
     fn cached(&self, password: &[u8]) -> bool {
-        let s1 = self.cached.seq.load(Ordering::Acquire);
-        if s1 == 0 {
-            return false;
-        }
-        if s1 & 1 != 0 {
-            return self.cached_slow(password);
-        }
-        let exp_ms = self.cached.expires_ms.load(Ordering::Relaxed);
-        let mut tag = [0_u8; 32];
-        for (chunk, slot) in tag.chunks_exact_mut(8).zip(self.cached.tag.iter()) {
-            chunk.copy_from_slice(&slot.load(Ordering::Relaxed).to_le_bytes());
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-        let s2 = self.cached.seq.load(Ordering::Relaxed);
-        if s1 != s2 {
-            return self.cached_slow(password);
+        let (exp_ms, words) = match self.cached.snapshot.read() {
+            snapshot::Read::Empty => return false,
+            snapshot::Read::Contended => return self.cached_slow(password),
+            snapshot::Read::Ready(expiry, words) => (expiry, words),
+        };
+        let mut tag = [0; 32];
+        for (chunk, word) in tag.chunks_exact_mut(8).zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
         }
         let now_ms = self
             .cached
@@ -369,16 +359,14 @@ impl BasicCredential {
             .saturating_duration_since(self.cached.epoch)
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        let odd = self.cached.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        debug_assert_eq!(odd & 1, 1);
-        self.cached.expires_ms.store(exp_ms, Ordering::Relaxed);
-        for (slot, chunk) in self.cached.tag.iter().zip(digest.chunks_exact(8)) {
-            slot.store(
-                u64::from_le_bytes(chunk.try_into().expect("8-byte HMAC slice")),
-                Ordering::Relaxed,
-            );
-        }
-        self.cached.seq.store(odd + 1, Ordering::Release);
+        let words = std::array::from_fn(|i| {
+            u64::from_le_bytes(
+                digest[i * 8..i * 8 + 8]
+                    .try_into()
+                    .expect("8-byte HMAC slice"),
+            )
+        });
+        self.cached.snapshot.publish(exp_ms, Some(words));
     }
 
     #[cfg(test)]
@@ -388,9 +376,7 @@ impl BasicCredential {
         if let Some((_, expires)) = state.success.as_mut() {
             *expires = now;
         }
-        let odd = self.cached.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.cached.expires_ms.store(0, Ordering::Relaxed);
-        self.cached.seq.store(odd + 1, Ordering::Release);
+        self.cached.snapshot.publish(0, None);
     }
 
     /// Join identical work before taking a CPU permit or blocking-pool thread.

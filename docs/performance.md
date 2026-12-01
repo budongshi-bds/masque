@@ -841,3 +841,15 @@ Record at minimum:
 
 Do not compare a loopback run, a cross-region run, and a provider-limited VPS
 as if they isolate server implementation cost.
+
+For a paired HTTP/3 migration comparison, add `--include-migrated` and
+select `--case udp-h3-migrated` with `scripts/performance-baseline.py`.
+The runner sets `MASQUE_BENCH_MIGRATED=1` for that workload, validates the
+migrated path labels, and records both direct controls and post-migration
+measurements. Preserve the complete `report.json` with its case definitions,
+config, platform, binary hashes and individual runs for independent analysis.
+
+To recompute the full GSO profile and its migration case from the retained
+records, run `python3 verification/check_paired_report.py /path/to/report.json`.
+The checker requires at least 16 balanced rounds, 3 seconds per run, 9 setup cohorts, 1024 RTT samples and 512 MiB per TCP transfer. The maximum permitted tolerances are 10% regression and 1 percentage point of response shortfall.
+Add `--require-clear` to fail on a regression or an inconclusive metric.

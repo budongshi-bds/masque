@@ -504,3 +504,19 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn decimal_protocol_captures_match_the_byte_domain() {
+    for width in 1..=3 {
+        for value in 0..10_u16.pow(width as u32) {
+            let text = format!("{value:0width$}");
+            assert_eq!(
+                parse_protocol(&text).ok().flatten(),
+                u8::try_from(value).ok()
+            );
+        }
+    }
+    assert_eq!(parse_protocol("%31%37").unwrap(), Some(17));
+    assert!(parse_protocol("%zz").is_err());
+}

@@ -91,7 +91,8 @@ release_count=0
 release_date=
 while IFS= read -r line || [ -n "$line" ]; do
     line_number=$((line_number + 1))
-    if [ "$line" = "## Unreleased" ] && [ "$unreleased_line" -eq 0 ]; then
+    if [ "$line" = "## Unreleased" ]; then
+        [ "$unreleased_line" -eq 0 ] || die "$changelog_path has duplicate Unreleased headings"
         unreleased_line=$line_number
     fi
     case "$line" in

@@ -51,88 +51,14 @@ impl TargetRestrictions {
     }
 }
 
-trait CheckedAddOne: Sized {
-    fn checked_add_one(self) -> Option<Self>;
-}
-
-impl CheckedAddOne for u32 {
-    #[inline]
-    fn checked_add_one(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-}
-
-impl CheckedAddOne for u128 {
-    #[inline]
-    fn checked_add_one(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-}
+#[path = "policy/intervals.rs"]
+mod intervals;
+use intervals::{contains_interval, intersect_intervals, merge_intervals, union_intervals};
 
 #[derive(Clone, Default)]
 struct IpIntervals {
     v4: Box<[(u32, u32)]>,
     v6: Box<[(u128, u128)]>,
-}
-
-fn merge_intervals<T: Ord + Copy + CheckedAddOne>(mut intervals: Vec<(T, T)>) -> Box<[(T, T)]> {
-    if intervals.is_empty() {
-        return Box::default();
-    }
-    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut merged: Vec<(T, T)> = Vec::with_capacity(intervals.len());
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut()
-            && (start <= last.1 || last.1.checked_add_one().is_some_and(|next| start <= next))
-        {
-            if end > last.1 {
-                last.1 = end;
-            }
-            continue;
-        }
-        merged.push((start, end));
-    }
-    merged.into_boxed_slice()
-}
-
-fn union_intervals<T: Ord + Copy + CheckedAddOne>(a: &[(T, T)], b: &[(T, T)]) -> Box<[(T, T)]> {
-    if b.is_empty() {
-        return a.into();
-    }
-    if a.is_empty() {
-        return b.into();
-    }
-    let mut combined = Vec::with_capacity(a.len() + b.len());
-    combined.extend_from_slice(a);
-    combined.extend_from_slice(b);
-    merge_intervals(combined)
-}
-
-fn intersect_intervals<T: Ord + Copy>(a: &[(T, T)], b: &[(T, T)]) -> Box<[(T, T)]> {
-    if a.is_empty() || b.is_empty() {
-        return Box::default();
-    }
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let start = a[i].0.max(b[j].0);
-        let end = a[i].1.min(b[j].1);
-        if start <= end {
-            out.push((start, end));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out.into_boxed_slice()
-}
-
-#[inline]
-fn contains_interval<T: Ord + Copy>(addr: T, ranges: &[(T, T)]) -> bool {
-    let idx = ranges.partition_point(|&(start, _)| start <= addr);
-    idx > 0 && addr <= ranges[idx - 1].1
 }
 
 impl IpIntervals {

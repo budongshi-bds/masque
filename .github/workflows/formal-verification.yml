@@ -1,0 +1,247 @@
+name: Formal verification
+on:
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'crates/masque-wire/**'
+      - 'src/**'
+      - 'tools/masque-probe/**'
+      - 'tools/masque-e2e/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/check.sh'
+      - '.agents/skills/masque-ops/scripts/**'
+      - '.github/workflows/formal-verification.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'verification/**'
+      - 'crates/masque-wire/**'
+      - 'src/**'
+      - 'tools/masque-probe/**'
+      - 'tools/masque-e2e/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/check.sh'
+      - '.agents/skills/masque-ops/scripts/**'
+      - '.github/workflows/formal-verification.yml'
+  schedule:
+    - cron: '24 4 * * 2'
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      - name: Add Rust tools to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes graphviz
+      - name: Prepare pinned toolchains and Cargo dependencies
+        run: |
+          bash verification/ci-tools.sh z3
+          bash verification/ci-tools.sh tier2
+      - name: Replay the proof obligations and record the source revision
+        run: python3 verification/replay.py all --report "$RUNNER_TEMP/replay.json"
+      - name: Verify independent production and model mutations
+        run: |
+          set -o pipefail
+          python3 verification/mutations.py | tee "$RUNNER_TEMP/mutations.txt"
+      - run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          cp "$RUNNER_TEMP/replay.json" "$RUNNER_TEMP/results/"
+      - name: Record completed check
+        run: python3 verification/gate_result.py mutations "$RUNNER_TEMP/results" --details "$RUNNER_TEMP/mutations.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-mutations
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+
+  linux-abi:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        libc: [gnu, musl]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      - name: Compile native libc and kernel UAPI layout assertions
+        env:
+          LIBC: ${{ matrix.libc }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools linux-libc-dev linux-tools-generic
+          rustup target add "$(uname -m)-unknown-linux-$LIBC"
+          export BPFTOOL
+          BPFTOOL=$(find /usr/lib -name bpftool -type f -print -quit)
+          ABI_ASSERTIONS="$RUNNER_TEMP/abi-assertions.rs" bash verification/check-abi.sh "$LIBC"
+
+      - name: Record completed check
+        run: python3 verification/gate_result.py abi-${{ matrix.runner }}-${{ matrix.libc }} "$RUNNER_TEMP/results" --details "$RUNNER_TEMP/abi-assertions.rs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-abi-${{ matrix.runner }}-${{ matrix.libc }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+
+  wire-miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      - run: rustup toolchain install nightly-2026-11-07 --profile minimal --component miri,rust-src
+      - name: Interpret the wire tests
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance
+        run: |
+          set -eu
+          printf 'MIRIFLAGS=%s\n' "$MIRIFLAGS" > "$RUNNER_TEMP/miri-checks.txt"
+          run_miri() {
+            local label=$1
+            shift
+            cargo +nightly-2026-11-07 miri test --locked "$@" > "$RUNNER_TEMP/miri-$label.log"
+            echo "$label" >> "$RUNNER_TEMP/miri-checks.txt"
+            grep -E '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/miri-$label.log" >> "$RUNNER_TEMP/miri-checks.txt"
+          }
+          run_miri wire -p masque-wire
+          run_miri control-buffer --lib control_buffer_fits
+          run_miri gro --lib gro_control_message_requires_a_bounded_u16_payload
+
+      - name: Record completed check
+        run: python3 verification/gate_result.py wire-miri "$RUNNER_TEMP/results" --details "$RUNNER_TEMP/miri-checks.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-wire-miri
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+
+  native-ubsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CC: clang
+      CXX: clang++
+      CFLAGS: -fsanitize=undefined -fno-sanitize-recover=undefined
+      CXXFLAGS: -fsanitize=undefined -fno-sanitize-recover=undefined
+      CMAKE_EXPORT_COMPILE_COMMANDS: 'ON'
+      UBSAN_OPTIONS: halt_on_error=1
+      RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=undefined
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      - name: Exercise native TLS, AEAD and Retry rotation
+        run: |
+          cargo test --locked --lib crypto::
+          cargo test --locked --lib server::retry::
+          cargo test --locked --test client_cert_connect_ip
+      - name: Collect instrumented BoringSSL translation units
+        run: python3 verification/ubsan_units.py target > "$RUNNER_TEMP/boringssl-units.txt"
+      - name: Record completed check
+        run: python3 verification/gate_result.py native-ubsan "$RUNNER_TEMP/results" --units "$RUNNER_TEMP/boringssl-units.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-native-ubsan
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+
+  linux-asan:
+    name: Linux GNU ASan and resource bounds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+      RUSTFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
+      RUSTDOCFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
+      MASQUE_RESOURCE_RSS_DELTA_MIB: "512"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+
+      - name: Prepare Rust tools
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install nightly Rust with instrumented standard library support
+        run: rustup toolchain install nightly-2026-11-07 --profile minimal --component rust-src
+
+      - name: Compile server and probe Rust translation units under ASan
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +nightly-2026-11-07 test -Zbuild-std --no-run --workspace --lib --bins --locked \
+            --target x86_64-unknown-linux-gnu --message-format=json |
+            python3 verification/asan_units.py target/x86_64-unknown-linux-gnu > "$RUNNER_TEMP/asan-units.txt"
+      - name: Run workspace tests under ASan
+        run: cargo +nightly-2026-11-07 test -Zbuild-std --workspace --locked --target x86_64-unknown-linux-gnu
+
+      - name: Exercise native loopback interface binding under ASan
+        run: |
+          set -o pipefail
+          cargo +nightly-2026-11-07 test -Zbuild-std --locked --target x86_64-unknown-linux-gnu \
+            -p masque-probe binds_loopback_for_both_address_families -- --ignored |
+            grep 'test result: ok. 1 passed; 0 failed'
+
+      - name: Pressure authentication, streams, datagrams, and half-open peers
+        run: >-
+          cargo +nightly-2026-11-07 test -Zbuild-std
+          --target x86_64-unknown-linux-gnu --locked
+          --test resource_exhaustion -- --ignored --nocapture
+
+      - name: Record completed check
+        run: python3 verification/gate_result.py linux-asan "$RUNNER_TEMP/results" --units "$RUNNER_TEMP/asan-units.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-linux-asan
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+
+  evidence:
+    needs: [replay, linux-abi, wire-miri, native-ubsan, linux-asan]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: gate-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+      - run: python3 verification/bundle.py "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/results/replay.json" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: masque-verification-evidence
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error

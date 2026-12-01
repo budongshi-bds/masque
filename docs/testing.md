@@ -30,6 +30,9 @@ runner. The installer test uses a disposable Ubuntu runner, while scheduled
 TUN tests use isolated containers. Release jobs build Linux archives and both
 macOS probe architectures. See the workflow files for the exact commands.
 
+The [verification guide](../verification/README.md) describes the protocol obligation matrix,
+proof bounds, unsafe inventory, CI jobs and offline replay for a release revision.
+
 ## Validation matrix
 
 | Layer | Command | Purpose |
@@ -55,14 +58,14 @@ macOS probe architectures. See the workflow files for the exact commands.
 | Linux package | `scripts/package-linux.sh` | Artifact layout and static binary build |
 | Parser fuzzing | `cargo +nightly fuzz run protocol_parsers` | Incremental capsule, datagram, varint, IP, and URI parser safety |
 | Dependency security | `cargo audit && cargo deny --workspace --locked check licenses sources bans` | RustSec, license, duplicate-version, and source policy |
-| Linux GNU ASan | Scheduled `linux-asan` job | Unsafe QUIC/target UDP FFI, 0-RTT ticket regression, and resource-pressure suite |
+| Linux GNU ASan | Formal verification `linux-asan` job | Unsafe QUIC/target UDP FFI, 0-RTT ticket regression, and resource-pressure suite |
 
 ## Release verification and promotion
 
 Before tagging, validate the new version with `scripts/validate-release.sh`
-and run both the ordinary CI and manually dispatched scheduled verification
-on the candidate commit. The latter explicitly runs the otherwise ignored
-Linux resource-pressure test, ASan, Docker TUN forwarding, and parser fuzzing.
+and run CI, formal verification and scheduled verification on the candidate commit.
+The formal workflow runs ASan and the otherwise ignored Linux resource-pressure
+test. The scheduled workflow covers Docker TUN forwarding and parser fuzzing.
 An already cross-compiled pressure test can use
 `MASQUE_RESOURCE_SERVER_BIN=/absolute/path/to/masque-server` to launch the
 matching server executable after transfer to a disposable Linux environment.
@@ -321,10 +324,13 @@ frame, cannot hold an empty connection open.
 
 ## Scheduled verification
 
+The reusable formal workflow runs Linux GNU ASan, the resource-pressure suite
+and the 0-RTT ticket regression on candidate source revisions. Release jobs
+also exercise the packaged static binaries on both native Linux architectures.
+
 The weekly and manually dispatchable `Scheduled verification` workflow keeps
 the expensive checks off ordinary commits. It runs dependency policy/security
-audits, Linux GNU ASan over the unsafe packet paths, an isolated resource
-pressure test, the real 0-RTT ticket regression, Docker CONNECT-IP E2E, an
+audits, Docker CONNECT-IP E2E, an
 HTTP/2 + HTTP/3 smoke test with QUIC Retry forced on, and a bounded parser fuzz
 session. A longer local parser run is:
 

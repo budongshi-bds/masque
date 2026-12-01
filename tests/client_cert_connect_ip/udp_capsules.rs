@@ -187,7 +187,8 @@ fn http3_udp_unknown_capsules_match_http2_streaming_and_truncation_behavior() {
     for marker in [0x55, 0x77] {
         let payload = [marker; 1200];
         let wire = wire_fixtures::ignored_capsules_then_datagram(&payload);
-        for chunk in wire[..16].chunks(1).chain(wire[16..].chunks(997)) {
+        let seed = (marker == 0x77).then_some(0x00a5_7e17);
+        for chunk in wire_fixtures::fragments(&wire, seed) {
             send_fragment(&mut client, stream, chunk);
         }
         assert_echo(&mut client, &target, stream, &payload);

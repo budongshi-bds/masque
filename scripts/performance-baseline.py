@@ -115,15 +115,16 @@ def validate_records(records, case):
     if len(resources) != 1 or resources[0].get("peak_rss_bytes", 0) <= 0:
         raise ValueError("server resource measurement missing")
     if case["mode"] == "udp":
+        tunnel_path = "masque_migrated" if case.get("migrated") else "masque"
         measurements = {(r.get("path"), r.get("payload_bytes")) for r in records if r["type"] == "UDP_RESULT"}
-        if measurements != {(path, size) for path in ("direct", "masque") for size in (64, 1200)}:
+        if measurements != {(path, size) for path in ("direct", tunnel_path) for size in (64, 1200)}:
             raise ValueError("UDP payload or direct baseline measurement missing")
         latency_paths = {r.get("path") for r in records if r["type"] == "UDP_LATENCY_RESULT"}
-        if latency_paths != {"direct", "masque"}:
+        if latency_paths != {"direct", tunnel_path}:
             raise ValueError("UDP latency measurement missing; rebuild the benchmark client")
         if case["transport"] == "http3":
-            loaded_payloads = {r.get("payload_bytes") for r in records if r["type"] == "UDP_LOAD_LATENCY_RESULT"}
-            if loaded_payloads != {64, 1200}:
+            loaded = {(r.get("path"), r.get("payload_bytes")) for r in records if r["type"] == "UDP_LOAD_LATENCY_RESULT"}
+            if loaded != {(tunnel_path, 64), (tunnel_path, 1200)}:
                 raise ValueError("loaded UDP latency measurement missing; rebuild the benchmark client")
     elif case["mode"] == "load":
         loads = [r for r in records if r["type"] == "LOAD_RESULT"]
@@ -142,7 +143,7 @@ def identity(record):
 def work_records(records):
     """Bulk work done by the proxy, never direct controls or duplicate RTT counts."""
     return [r for r in records if r["type"] in ("LOAD_RESULT", "TCP_DOWNLOAD_RESULT")
-            or (r["type"] == "UDP_RESULT" and r.get("path") == "masque")]
+            or (r["type"] == "UDP_RESULT" and r.get("path") in ("masque", "masque_migrated"))]
 
 
 def normalize_resources(records):
@@ -338,7 +339,7 @@ def compare(aggregates, threshold, shortfall_tolerance):
             a = reference["metrics"].get("direct_transfer_mbps_median", {}).get("median", 0)
             b = candidate["metrics"].get("direct_transfer_mbps_median", {}).get("median", 0)
             direct_drift = direct_values_drifted(a, b, threshold, "direct_transfer_mbps_median")
-        if candidate.get("path") == "masque":
+        if candidate.get("path") in ("masque", "masque_migrated"):
             direct_type = "UDP_RESULT" if candidate["type"] == "UDP_LOAD_LATENCY_RESULT" else candidate["type"]
             direct_identity = identity({**candidate, "type": direct_type, "path": "direct"})
             direct_a = by_key.get((candidate["case"], "reference", direct_identity))
@@ -456,7 +457,7 @@ def paired_cpu_reasons(case, indexed, threshold):
         for number in common
         for key, record in reference[number].items()
         if record and (record["type"] in ("LOAD_RESULT", "TCP_DOWNLOAD_RESULT")
-                       or (record["type"] == "UDP_RESULT" and record.get("path") == "masque"))
+                       or (record["type"] == "UDP_RESULT" and record.get("path") in ("masque", "masque_migrated")))
     }
     reasons = []
     direct_drifted = False
@@ -529,7 +530,7 @@ def compare_paired(runs, aggregates, threshold, shortfall_tolerance):
         if metric.startswith("cpu_secs_per_"):
             cpu_reasons, paired_direct_drift = paired_cpu_reasons(case, indexed, threshold)
             reasons.extend(cpu_reasons)
-        elif row["type"] == "TCP_DOWNLOAD_SUMMARY" or row.get("path") == "masque":
+        elif row["type"] == "TCP_DOWNLOAD_SUMMARY" or row.get("path") in ("masque", "masque_migrated"):
             if row["type"] == "TCP_DOWNLOAD_SUMMARY":
                 direct_key, direct_metric = key, "direct_transfer_mbps_median"
             else:
@@ -646,6 +647,8 @@ def execute(case, label, server, bin_dir, directory, args):
         "LOAD_DURATION_SECS": args.duration, "LOAD_WINDOW": args.window,
         "LOAD_EXPIRY_MS": args.expiry_ms, "LOAD_WARM_AUTH": 1,
     }
+    if case.get("migrated"):
+        values["BENCH_MIGRATED"] = 1
     udp_buffer_bytes = args.udp_buffer_bytes
     # Inherited defaults may differ between builds. An explicit zero keeps
     # the OS defaults on supported builds and is omitted on older builds.
@@ -698,6 +701,7 @@ def run_network_bench(environment, directory, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("quick", "standard", "gso", "congestion"), default="standard")
+    parser.add_argument("--include-migrated", action="store_true", help="also measure HTTP/3 UDP after validated migration")
     parser.add_argument("--case", action="append", dest="selected_cases", metavar="NAME",
                         help="run a named case from the selected profile; may be repeated")
     parser.add_argument("--bin-dir", type=Path, help="prebuilt workspace binaries; skips the build")
@@ -768,6 +772,8 @@ def main():
     if args.profile == "gso" and sys.platform != "linux":
         parser.error("the GSO profile requires Linux")
     workloads = cases(args.profile)
+    if args.include_migrated:
+        workloads.append({"name": "udp-h3-migrated", "mode": "udp", "transport": "http3", "shards": 1, "migrated": True})
     if args.selected_cases:
         names = set(args.selected_cases)
         if names - {case["name"] for case in workloads}:

@@ -1,0 +1,886 @@
+{
+  "baseline": {
+    "tag": "v0.1.2",
+    "commit": "b5c17d8ee950760d5e426936ba85d9be127ca52a"
+  },
+  "obligations": [
+    {
+      "id": "wire.varint.roundtrip",
+      "source": "RFC 9000 §16",
+      "strength": "MUST",
+      "role": "encoder and decoder",
+      "transport": [
+        "QUIC"
+      ],
+      "precondition": "u64 input and eight writable bytes",
+      "outcome": "A representable input round-trips with the same consumed length. Larger inputs return Overflow.",
+      "owner": "masque-wire",
+      "implementation": "crates/masque-wire/src/varint.rs",
+      "tests": [
+        "roundtrip_all_lengths",
+        "encode_overflow"
+      ],
+      "evidence": [
+        "production_varint_roundtrip"
+      ],
+      "scope": "Production Rust functions under Kani; symbolic u64, eight-byte stack buffer, no stubs."
+    },
+    {
+      "id": "h3.datagram.qsid",
+      "source": "RFC 9297 §2.1",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "HTTP/3 native DATAGRAM"
+      ],
+      "precondition": "A QUIC DATAGRAM is delivered to HTTP/3.",
+      "outcome": "Truncated or excessive QSID closes the connection with H3_DATAGRAM_ERROR. A legal QSID maps numerically to stream 4*q.",
+      "owner": "masque-wire and H3 shard",
+      "implementation": "src/server/shard_datagrams.rs",
+      "tests": [
+        "quarter_stream_id_bounds_are_enforced_before_context_decoding",
+        "malformed_datagram_quarter_stream_ids_close_the_http3_connection"
+      ],
+      "evidence": [
+        "verification/models/qsid.smt2",
+        "verification/models/Qsid.lean"
+      ],
+      "scope": "Arithmetic models cover only the stream-ID bound. Baseline tests exercise selected wire and connection outcomes."
+    },
+    {
+      "id": "h3.datagram.request-semantics",
+      "source": "RFC 9297 §2",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "HTTP/3 native DATAGRAM"
+      ],
+      "precondition": "The request is known, its receive side is open, and the request has no HTTP Datagram semantics or overriding extension.",
+      "outcome": "Abort only that request with H3_DATAGRAM_ERROR.",
+      "owner": "H3 shard",
+      "implementation": "src/server/shard_datagrams.rs",
+      "tests": [
+        "tcp_datagram_resets_only_its_request_before_decoding_context",
+        "native_decisions_match_request_state_before_context",
+        "ordinary_open_request_aborts_with_unread_h3_data",
+        "datagram_requests_use_enabled_proxy_semantics"
+      ],
+      "evidence": [
+        "verification/alignment.py",
+        "verification/models/Lifecycle.lean"
+      ],
+      "scope": "The finite association table covers ten decisions. The real QUIC adapter test observes unread DATA at classification and recovers the body afterwards. A separate H3 integration test verifies the reset code and sibling delivery."
+    },
+    {
+      "id": "h3.datagram.closed-receive",
+      "source": "RFC 9297 §2.1",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "HTTP/3 native DATAGRAM"
+      ],
+      "precondition": "Legal QSID maps to a stream whose receive side has closed.",
+      "outcome": "Silently discard late native datagrams.",
+      "owner": "H3 shard",
+      "implementation": "src/server/shard_datagrams.rs",
+      "tests": [
+        "udp_native_datagrams_stop_at_request_fin_while_response_fin_is_blocked",
+        "udp_native_datagrams_after_body_fin_are_not_replayed_after_pending_response"
+      ],
+      "evidence": [],
+      "scope": "Receive EOF during pending and active response drains. RESET_STREAM applies only to its sending direction."
+    },
+    {
+      "id": "h3.datagram.closed-send",
+      "source": "RFC 9297 §2.1 and project queue policy",
+      "strength": "MUST",
+      "role": "sender",
+      "transport": [
+        "HTTP/3 native DATAGRAM"
+      ],
+      "precondition": "The response direction of the associated stream closes.",
+      "outcome": "Stop admission and purge its unserialized DATAGRAMs. Allow previously serialized packets to leave the pacing queue.",
+      "owner": "H3 shard and quiche",
+      "implementation": "src/server/capsules.rs",
+      "tests": [
+        "udp_stop_sending_drops_late_native_responses_without_affecting_siblings",
+        "close_purges_only_unserialized_ids_and_preserves_sibling_delivery"
+      ],
+      "evidence": [
+        "verification/models/Lifecycle.lean",
+        "verification/rust/tests/lifecycle.rs",
+        "src/server/capsules/serialization_test.rs",
+        "verification/mutations.py"
+      ],
+      "scope": "Two streams share one connection. Distinct payload IDs correlate admission, serialization, pacing, kernel acceptance and peer receipt. Linux additionally exercises a partial batch."
+    },
+    {
+      "id": "h3.datagram.stream-credit",
+      "source": "RFC 9297 §2.1",
+      "strength": "SHOULD",
+      "role": "receiver",
+      "transport": [
+        "H3"
+      ],
+      "precondition": "A valid QSID refers to a request which cannot be created under advertised stream credit.",
+      "outcome": "Prefer a connection error H3_ID_ERROR.",
+      "owner": "receiver",
+      "implementation": "src/server/shard_datagrams.rs",
+      "tests": [
+        "native_decisions_match_request_state_before_context"
+      ],
+      "evidence": [],
+      "scope": "Open exception. quiche 0.30.1 does not expose locally advertised cumulative incoming bidirectional stream credit here. Unknown streams are dropped. The peer credit getter describes the opposite direction."
+    },
+    {
+      "id": "h3.datagram.context",
+      "source": "RFC 9297 §2, RFC 9298 §5",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "H3"
+      ],
+      "precondition": "Valid QSID and a known Datagram-capable request.",
+      "outcome": "Context 0 can deliver one UDP payload. Unknown or truncated contexts are discarded.",
+      "owner": "receiver",
+      "implementation": "src/server/shard_datagrams.rs",
+      "tests": [
+        "malformed_or_unknown_datagram_contexts_leave_http3_usable",
+        "decode_nonzero_context_id",
+        "decode_too_short_no_context_id"
+      ],
+      "evidence": [],
+      "scope": "Native context decoding occurs after classification. Pending setup storage is bounded."
+    },
+    {
+      "id": "h3.direction.stop",
+      "source": "RFC 9000 §3.5, RFC 9297 §3.5",
+      "strength": "project",
+      "role": "endpoint",
+      "transport": [
+        "H3"
+      ],
+      "precondition": "Peer stops its receive direction or resets its send direction.",
+      "outcome": "Observe STOP_SENDING, transport reset obligation and local response cleanup separately.",
+      "owner": "endpoint",
+      "implementation": "src/server/capsules.rs",
+      "tests": [
+        "udp_stop_sending_drops_late_native_responses_without_affecting_siblings",
+        "stop_sending_during_cold_auth_cancels_tcp_without_dialing",
+        "serialized_response_fin_distinguishes_stop_from_request_reset"
+      ],
+      "evidence": [
+        "verification/models/Lifecycle.lean"
+      ],
+      "scope": "QUIC transport owns reset emission. The application owns per-stream purge and cleanup."
+    },
+    {
+      "id": "tcp.half-close",
+      "source": "RFC 9110 §9.3.6",
+      "strength": "project",
+      "role": "relay",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "One tunnel direction finishes while the other has pending bytes.",
+      "outcome": "Preserve backpressure and progress of the opposite direction.",
+      "owner": "relay",
+      "implementation": "src/tunnel/tcp.rs",
+      "tests": [
+        "half_closed_target_receives_entire_backpressured_upload",
+        "shard_request_reset_preserves_unacknowledged_tcp_response_fin",
+        "tcp_reset_after_response_fin_releases_a_backpressured_upload"
+      ],
+      "evidence": [
+        "verification/models/Lifecycle.lean"
+      ],
+      "scope": "Integration covers selected response FIN, reset and saturated upload schedules."
+    },
+    {
+      "id": "ip.leases",
+      "source": "RFC 9484 §4",
+      "strength": "project",
+      "role": "address allocator",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "A client requests an address or a predecessor releases a route.",
+      "outcome": "Echo the request identifier, preserve pinned leases and remove only matching owners.",
+      "owner": "address allocator",
+      "implementation": "src/routing.rs",
+      "tests": [
+        "http2_address_requests_match_ids_preserve_leases_and_drain_before_fin",
+        "http3_address_requests_match_ids_without_expanding_pinned_leases",
+        "routing_publication",
+        "allocate_v6_zero_prefix_wraps_without_reusing_reserved_or_live_addresses",
+        "routing_publication_after_delta_eviction"
+      ],
+      "evidence": [
+        "verification/models/Ownership.lean",
+        "verification/rust/tests/concurrency.rs",
+        "ipv6_pool_cursor"
+      ],
+      "scope": "Stale-owner theorem, bounded concurrent publication and integration tests. Kernel TUN remains trusted."
+    },
+    {
+      "id": "retry.validation",
+      "source": "RFC 9000 §8.1.2",
+      "strength": "project",
+      "role": "token verifier",
+      "transport": [
+        "QUIC"
+      ],
+      "precondition": "Token presented to the corresponding listener, source IP and generation.",
+      "outcome": "Reject invalid length before AEAD. Reject altered bindings and expired tokens. Valid tokens can be presented repeatedly.",
+      "owner": "token verifier",
+      "implementation": "src/server/retry.rs",
+      "tests": [
+        "token_bounds_cover_address_families_and_cid_lengths",
+        "token_expires_after_its_ttl",
+        "token_is_bound_to_listener_and_authenticated"
+      ],
+      "evidence": [
+        "production_retry_envelope",
+        "production_retry_fields",
+        "verification/models/Authorization.spthy"
+      ],
+      "scope": "Authenticated plaintext fields are symbolic. Real BoringSSL validation is covered by runtime tests. The model slot covers one lifetime. The closed model has no adversary or network."
+    },
+    {
+      "id": "retry.invocations",
+      "source": "NIST SP 800-38D §8.3",
+      "strength": "project",
+      "role": "key owner",
+      "transport": [
+        "QUIC"
+      ],
+      "precondition": "Independent random 96-bit IVs under one process-local key.",
+      "outcome": "Reserve at most 2^32 mint operations per key. Retain the prior key throughout its validation window.",
+      "owner": "key owner",
+      "implementation": "src/server/retry.rs",
+      "tests": [
+        "rotation_preserves_live_tokens_and_reserves_before_sealing"
+      ],
+      "evidence": [
+        "verification/models/limits.smt2"
+      ],
+      "scope": "Birthday union bound conditional on independent uniform randomness. Reservation precedes RNG and sealing. TTL alone supplies no count bound."
+    },
+    {
+      "id": "admission.migration",
+      "source": "project source cap",
+      "strength": "project",
+      "role": "admission limiter",
+      "transport": [
+        "QUIC"
+      ],
+      "precondition": "A live connection moves between sources at capacity.",
+      "outcome": "Transfer the reservation once or reject migration.",
+      "owner": "admission limiter",
+      "implementation": "src/admission.rs",
+      "tests": [
+        "migration_accounting",
+        "migration_to_a_full_source_is_closed",
+        "two_connection_migrations_match_capacity_oracle",
+        "migration_accounting_same_bucket"
+      ],
+      "evidence": [
+        "verification/rust/tests/concurrency.rs"
+      ],
+      "scope": "Bounded Loom rebind and competing reservation, plus live QUIC migration."
+    },
+    {
+      "id": "auth.basic-denial",
+      "source": "RFC 7617 and project empty-denial policy",
+      "strength": "project",
+      "role": "request handler",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "TLS succeeded, headers are structurally valid, Basic rejects and response remains writable.",
+      "outcome": "Send an empty 404, retry if temporarily blocked.",
+      "owner": "request handler",
+      "implementation": "src/server/authentication.rs",
+      "tests": [
+        "blocked_basic_rejections_keep_the_same_empty_404",
+        "fin_preserves_stealth_rejections_and_authenticated_validation",
+        "blocked_error_response_owns_the_datagram_decision"
+      ],
+      "evidence": [],
+      "scope": "Observer sees HTTP status, headers and response body. Clocks, packet sizes, TLS alerts, malformed messages and peer cancellation lie outside this observation."
+    },
+    {
+      "id": "auth.cache",
+      "source": "project success-cache contract",
+      "strength": "project",
+      "role": "cache reader",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Single serialized writer, possibly concurrent readers.",
+      "outcome": "Accept a snapshot only if its version, digest and expiry are coherent.",
+      "owner": "cache reader",
+      "implementation": "src/auth/snapshot.rs",
+      "tests": [
+        "production_publication",
+        "test_only_expiration",
+        "reload_discards_warm_cache_even_with_identical_phc_hash"
+      ],
+      "evidence": [
+        "verification/rust/tests/cache.rs"
+      ],
+      "scope": "Loom uses four digest words, two threads, one update and one read, at most two preemptions. Test-only expiry changes the timestamp without changing digest words. Tests check snapshot coherence."
+    },
+    {
+      "id": "auth.revocation",
+      "source": "project roster reload",
+      "strength": "project",
+      "role": "roster owner",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "A new roster removes a previously authenticated client.",
+      "outcome": "Publish, observe, stop forwarding, then release resources.",
+      "owner": "roster owner",
+      "implementation": "src/server/shard_lifecycle.rs",
+      "tests": [
+        "revoked_client_is_disconnected_on_reload_while_others_keep_running"
+      ],
+      "evidence": [
+        "verification/models/Authorization.spthy"
+      ],
+      "scope": "H2 watch and H3 periodic scan require scheduler service. Publication alone is not a wall-clock forwarding barrier. Closed model does not revoke certificate membership."
+    },
+    {
+      "id": "tls.context",
+      "source": "TLS authentication and application dispatch policy",
+      "strength": "project",
+      "role": "TLS acceptor",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Resumption, early data or ECH key rotation.",
+      "outcome": "Bind tickets to context, gate dispatch on handshake completion and advertise only active ECH retry configs.",
+      "owner": "TLS acceptor",
+      "implementation": "src/server/tls.rs",
+      "tests": [
+        "ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate",
+        "ech_http2_connect_ip_and_plain_tls_share_a_listener",
+        "session_tickets_never_enable_zero_rtt_connect_requests"
+      ],
+      "evidence": [
+        "verification/models/Authorization.spthy",
+        "verification/protocol_models.py"
+      ],
+      "scope": "Certificate verification and TLS key operations are trusted. Six relaxed symbolic rules each preserve a witness and falsify their target. Closed internal facts only. ECH changes require startup or restart."
+    },
+    {
+      "id": "limits.timeout",
+      "source": "project timing and queue budgets",
+      "strength": "project",
+      "role": "shard and H2 task",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Given an override profile, observed clock and finite configured capacity.",
+      "outcome": "Apply independent timeouts, fixed drain deadline, pacing horizon and checked byte reservation.",
+      "owner": "shard and H2 task",
+      "implementation": "src/config.rs",
+      "tests": [
+        "idle_timeout_overrides_inherit_legacy_values_independently",
+        "precise_timer_survives_cancellation_and_rearming",
+        "indexed_heap_matches_linear_deadline_oracle",
+        "first_auth_decision_observes_completion_between_wakeup_and_poll"
+      ],
+      "evidence": [
+        "verification/models/timeouts.smt2",
+        "verification/models/limits.smt2",
+        "reservation_and_release",
+        "timer_replacement_and_cancel"
+      ],
+      "scope": "Explicit clocks in pure checks, Tokio virtual time in Tokio tasks, real Linux timerfd in integration."
+    },
+    {
+      "id": "policy.intervals",
+      "source": "project address policy",
+      "strength": "project",
+      "role": "policy engine",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Inclusive IPv4 or IPv6 ranges and an address query.",
+      "outcome": "Membership agrees with union/intersection for normalized ranges.",
+      "owner": "policy engine",
+      "implementation": "src/policy/intervals.rs",
+      "tests": [
+        "sorted_interval_engine_matches_cidr_oracle_across_edge_cases"
+      ],
+      "evidence": [
+        "verification/models/Intervals.lean",
+        "ipv4_intervals",
+        "ipv6_intervals"
+      ],
+      "scope": "IPv4 Kani uses two arbitrary input ranges. IPv6 Kani uses two ordered cells for merge and lookup. Lean proves mathematical range properties. The right-fold list, ordered tree and pairwise intersection do not establish production algorithm equivalence."
+    },
+    {
+      "id": "socket.batch",
+      "source": "Linux UAPI",
+      "strength": "project",
+      "role": "UDP adapter",
+      "transport": [
+        "H3"
+      ],
+      "precondition": "A bounded batch with an accepted prefix, truncation or a syscall error.",
+      "outcome": "Keep accepted packets and preserve sibling progress across shared sends.",
+      "owner": "UDP adapter",
+      "implementation": "src/net/quic.rs",
+      "tests": [
+        "close_purges_only_unserialized_ids_and_preserves_sibling_delivery",
+        "sendmmsg_initializes_every_live_slot"
+      ],
+      "evidence": [
+        "batch_groups_cover_reported_prefix",
+        "verification/check-abi.sh"
+      ],
+      "scope": "Kani covers target datagram planning. Kernel batching and ancillary data are sampled on real sockets."
+    },
+    {
+      "id": "config.transaction",
+      "source": "project reload and deployment contract",
+      "strength": "project",
+      "role": "configuration owner",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Preparation fails, one process publishes sequentially, or a multi-node rollout stops after a prefix.",
+      "outcome": "Keep old values on preparation failure, account for mixed publication and roll back affected nodes.",
+      "owner": "configuration owner",
+      "implementation": "src/server/mod.rs",
+      "tests": [
+        "a_broken_reload_keeps_the_previous_roster",
+        "test_failed_post_deploy_health_check_restores_previous_release",
+        "test_unverified_automatic_recovery_never_reports_restored"
+      ],
+      "evidence": [
+        "verification/models/Ownership.lean"
+      ],
+      "scope": "A process can expose a mixed generation during publication. Operations tests use isolated fixtures."
+    },
+    {
+      "id": "lifecycle.release",
+      "source": "project resource cleanup",
+      "strength": "project",
+      "role": "stream owner",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "Cancellation is committed or the deadline has fired. Scheduler and external workers eventually retire each positive cleanup rank.",
+      "outcome": "Every modeled execution eventually reaches zero rank.",
+      "owner": "stream owner",
+      "implementation": "src/connection/streams.rs",
+      "tests": [
+        "every_reachable_wait_has_a_release_path",
+        "indexed_heap_matches_linear_deadline_oracle",
+        "typed_owners_match_an_independent_map_after_swaps_and_transitions",
+        "projected_edges"
+      ],
+      "evidence": [
+        "verification/models/Lifecycle.lean",
+        "verification/rust/tests/lifecycle.rs",
+        "verification/replay.py"
+      ],
+      "scope": "Reverse BFS is existential. The unbounded Lean theorem is conditional on eventual decrease at every positive rank. An indefinitely active tunnel is outside the triggering premise. With only the request direction open, service requires peer FIN or RESET; the silent-peer case is open."
+    },
+    {
+      "id": "wire.capsule.fragment",
+      "source": "RFC 9297 §3, RFC 9298 §5",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A capsule header is complete or split across DATA chunks.",
+      "outcome": "Known payloads are reconstructed within their configured limit. Unknown values are skipped incrementally.",
+      "owner": "receiver",
+      "implementation": "crates/masque-wire/src/capsule/datagram.rs",
+      "tests": [
+        "datagrams_survive_every_input_split_and_unknown_capsules",
+        "large_unknown_udp_capsules_are_skipped_across_flow_control_windows"
+      ],
+      "evidence": [
+        "production_capsule_split",
+        "production_ip_control_limits",
+        "verification/models/Lifecycle.lean"
+      ],
+      "scope": "Kani checks the production body-fragment consumption step and control type limits. Lean proves list-fold composition only. Lifecycle.lean has no CapsuleDecoder state machine. H2/H3 suites include fixed and seeded fragmentation of the same wire fixture."
+    },
+    {
+      "id": "request.headers.syntax",
+      "source": "RFC 9114 §4.1.2",
+      "strength": "MUST",
+      "role": "receiver",
+      "transport": [
+        "H3"
+      ],
+      "precondition": "A field section is presented before authentication.",
+      "outcome": "Reject malformed messages before authorization. Percent escapes require two hexadecimal bytes.",
+      "owner": "receiver",
+      "implementation": "src/server/request_headers.rs",
+      "tests": [
+        "malformed_authority_and_path_are_rejected_before_basic_authentication",
+        "credentials_in_later_headers_cannot_authorize_an_initially_unauthenticated_request"
+      ],
+      "evidence": [
+        "production_percent_triplet"
+      ],
+      "scope": "Kani checks every two-byte percent triplet and truncated prefix in the production component validator. Whole field sections use integration tests and fuzzing."
+    },
+    {
+      "id": "ip.uri.protocol",
+      "source": "RFC 9484 §3",
+      "strength": "project",
+      "role": "address allocator",
+      "transport": [
+        "H2",
+        "H3"
+      ],
+      "precondition": "An IP protocol capture is present in the CONNECT-IP URI.",
+      "outcome": "Decode decimal protocol values in range or reject invalid syntax.",
+      "owner": "address allocator",
+      "implementation": "crates/masque-wire/src/uri/connect_ip.rs",
+      "tests": [
+        "optional_query_expansion_preserves_scope_and_rejects_ambiguous_fields",
+        "decimal_protocol_captures_match_the_byte_domain"
+      ],
+      "evidence": [
+        "production_uri_hex_digit"
+      ],
+      "scope": "Kani exhausts the shared hexadecimal digit conversion. A production parser test enumerates every one-, two- and three-digit decimal string and checks representative escaped values."
+    },
+    {
+      "id": "wire.ip.header",
+      "source": "RFC 9484 §4",
+      "strength": "project",
+      "role": "IP proxy",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A bounded packet is presented for routing.",
+      "outcome": "Address projection agrees with the validated IP header.",
+      "owner": "IP packet parser",
+      "implementation": "crates/masque-wire/src/ip_packet.rs",
+      "tests": [
+        "addr_shortcuts_agree_with_full_parse"
+      ],
+      "evidence": [
+        "production_ip_header_projection"
+      ],
+      "scope": "Kani uses at most 40 symbolic bytes. Isolated H2/H3 TUN integration separately checks real fragmented IPv6 packets with offload toggled."
+    },
+    {
+      "id": "ip.cf-connect-ip",
+      "source": "Legacy cf-connect-ip interoperability",
+      "strength": "project acceptance",
+      "role": "IP proxy",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "The configured legacy token is enabled and the client is authorized.",
+      "outcome": "Assign the registered addresses and apply legacy capsule framing.",
+      "owner": "IP proxy",
+      "implementation": "src/server/request.rs",
+      "tests": [
+        "registered_client_gets_its_pinned_addresses_over_cf_connect_ip",
+        "context_free_ip_capsule_omits_context_id_zero"
+      ],
+      "evidence": [],
+      "scope": "Legacy extension, distinct from RFC 9484."
+    },
+    {
+      "id": "h2.half-close",
+      "source": "RFC 9113 §5.1",
+      "strength": "project acceptance",
+      "role": "TCP proxy",
+      "transport": [
+        "HTTP/2"
+      ],
+      "precondition": "The client finishes its request body.",
+      "outcome": "Preserve the independent response direction.",
+      "owner": "TCP proxy",
+      "implementation": "src/server/http2/connection.rs",
+      "tests": [
+        "tcp_reset_after_request_fin_releases_the_tunnel_slot",
+        "tcp_reset_after_response_fin_releases_a_backpressured_upload"
+      ],
+      "evidence": [],
+      "scope": "HTTP/2 directional obligation; cross-transport closure coverage remains partial."
+    },
+    {
+      "id": "udp.proxy-status",
+      "source": "RFC 9209",
+      "strength": "project acceptance",
+      "role": "UDP proxy",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A target setup fails.",
+      "outcome": "Gate error detail on authentication and the configured opt-in.",
+      "owner": "UDP proxy",
+      "implementation": "src/server/shard_tunnels.rs",
+      "tests": [
+        "proxy_status_is_opt_in_and_requires_authentication",
+        "udp_proxy_status_is_opt_in_and_requires_authentication"
+      ],
+      "evidence": [],
+      "scope": "Selected HTTP integration paths."
+    },
+    {
+      "id": "tls.early-data",
+      "source": "RFC 8446 §8",
+      "strength": "project acceptance",
+      "role": "TLS listener",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "A ticket-bearing client attempts early data.",
+      "outcome": "Wait for handshake completion before CONNECT dispatch.",
+      "owner": "TLS listener",
+      "implementation": "src/server/tls.rs",
+      "tests": [
+        "session_tickets_never_enable_zero_rtt_connect_requests"
+      ],
+      "evidence": [],
+      "scope": "Native TLS integration."
+    },
+    {
+      "id": "tls.ech-config",
+      "source": "RFC 9849",
+      "strength": "project acceptance",
+      "role": "TLS listener",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A replacement TLS listener installs active and previous bundles.",
+      "outcome": "Only the active bundle is advertised for retry.",
+      "owner": "TLS listener",
+      "implementation": "src/server/tls/ech.rs",
+      "tests": [
+        "ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate",
+        "ech_http2_connect_ip_and_plain_tls_share_a_listener"
+      ],
+      "evidence": [],
+      "scope": "Startup configuration and selected handshakes. ECH is retained across SIGHUP."
+    },
+    {
+      "id": "ip.packet-validation",
+      "source": "RFC 791 and RFC 8200",
+      "strength": "project acceptance",
+      "role": "IP proxy",
+      "transport": [
+        "CONNECT-IP"
+      ],
+      "precondition": "A packet enters the egress policy.",
+      "outcome": "Validate the packet envelope and apply fragment and extension policy.",
+      "owner": "IP proxy",
+      "implementation": "crates/masque-wire/src/ip_packet.rs",
+      "tests": [
+        "ipv6_fragmented_destination_options_accept_all_fragments",
+        "src_addr_v4"
+      ],
+      "evidence": [],
+      "scope": "Partial packet parser coverage; the bounded header harness omits policy traversal."
+    },
+    {
+      "id": "policy.dns-rebinding",
+      "source": "Project destination policy",
+      "strength": "project acceptance",
+      "role": "resolver",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A domain resolves to candidate socket addresses.",
+      "outcome": "Use one DNS snapshot for filtering and dialing.",
+      "owner": "resolver",
+      "implementation": "src/tunnel/target.rs",
+      "tests": [
+        "one_dns_snapshot_is_used_for_policy_and_connect"
+      ],
+      "evidence": [],
+      "scope": "Resolver fixture with local endpoints."
+    }
+  ],
+  "concurrency": [
+    {
+      "source": "src/auth.rs",
+      "component": "CachedSuccess",
+      "contract": "Atomic sequence, expiry and HMAC words; record_success production, expire_cache test only.",
+      "tests": [
+        "production_publication",
+        "test_only_expiration"
+      ],
+      "scope": "bounded Loom"
+    },
+    {
+      "source": "src/auth.rs",
+      "component": "PasswordLeader / PasswordWaiter",
+      "contract": "In-flight verification, cancellation, leader replacement and waiter wakeup.",
+      "tests": [
+        "identical_verifications_share_results_and_cancelled_leaders_can_be_replaced"
+      ],
+      "scope": "Tokio cancellation"
+    },
+    {
+      "source": "src/routing.rs",
+      "component": "SharedRoutingTable / RoutingSnapshot",
+      "contract": "Generation publication, bounded delta history and full-copy fallback.",
+      "tests": [
+        "routing_publication",
+        "routing_publication_after_delta_eviction"
+      ],
+      "scope": "bounded Loom"
+    },
+    {
+      "source": "src/admission.rs",
+      "component": "SourceAdmissionLimiter",
+      "contract": "Per-source capacity accounting, rebind and rollback.",
+      "tests": [
+        "migration_accounting",
+        "two_connection_migrations_match_capacity_oracle",
+        "migration_accounting_same_bucket"
+      ],
+      "scope": "bounded Loom and exhaustive two-source/two-connection transitions"
+    },
+    {
+      "source": "src/server/authentication.rs",
+      "component": "verify_basic_password",
+      "contract": "Queued cancellation and ownership of a running worker permit.",
+      "tests": [
+        "cancelling_a_queued_leader_does_not_cancel_other_requests"
+      ],
+      "scope": "Tokio task and permit tests"
+    },
+    {
+      "source": "src/scheduler.rs",
+      "component": "DirtySet / TimerQueue",
+      "contract": "Shard-owned wakeup coalescing and timer rescheduling.",
+      "tests": [
+        "indexed_heap_matches_linear_deadline_oracle"
+      ],
+      "scope": "Kani two-key heap replacement, cancellation and expiry, differential heap tests"
+    },
+    {
+      "source": "src/client_identity.rs",
+      "component": "SharedRoster",
+      "contract": "Atomic generation and watch notification of roster replacement.",
+      "tests": [
+        "revoked_client_is_disconnected_on_reload_while_others_keep_running"
+      ],
+      "scope": "TLS and live HTTP/3"
+    },
+    {
+      "source": "src/server/tls.rs",
+      "component": "SharedTlsIdentity",
+      "contract": "TLS identity publication and generation changes on reload.",
+      "tests": [
+        "session_tickets_never_enable_zero_rtt_connect_requests"
+      ],
+      "scope": "TLS adapter integration"
+    },
+    {
+      "source": "src/auth.rs",
+      "component": "SharedBasicAuthenticator",
+      "contract": "Publish a fresh credential snapshot and cache generation.",
+      "tests": [
+        "reload_discards_warm_cache_even_with_identical_phc_hash"
+      ],
+      "scope": "production cache regression"
+    },
+    {
+      "source": "src/runtime_status.rs",
+      "component": "LoadedConfig",
+      "contract": "Prepare and publish the loaded configuration snapshot.",
+      "tests": [
+        "status_compares_running_config_and_successful_reload_without_exposing_values"
+      ],
+      "scope": "configuration integration"
+    },
+    {
+      "source": "src/tunnel/resolver.rs",
+      "component": "ResolverBudget / TargetResolver",
+      "contract": "Hold both permits until blocking resolution completes.",
+      "tests": [
+        "cancelled_lookup_keeps_both_slots_until_the_blocking_call_ends"
+      ],
+      "scope": "bounded worker and task cancellation"
+    },
+    {
+      "source": "src/tunnel/udp.rs",
+      "component": "EarlyUdpBudget",
+      "contract": "Shared setup-time buffering budget across pending UDP streams.",
+      "tests": [
+        "early_udp_budget_is_shared_and_released_on_drop"
+      ],
+      "scope": "production shared budget and Drop"
+    },
+    {
+      "source": "src/tunnel/tcp.rs",
+      "component": "ReadPool / TcpTunnel",
+      "contract": "Read buffer ownership and bounded writer capacity wakeups.",
+      "tests": [
+        "full_upload_queue_wakes_once_and_preserves_fin_order",
+        "retained_read_pool_keeps_its_budget_until_the_last_chunk_drops"
+      ],
+      "scope": "production Tokio/RAII tests"
+    },
+    {
+      "source": "src/server/tun_dispatch.rs",
+      "component": "ForwardedTunBatch / PendingTunBatch",
+      "contract": "Cross-shard packet permits follow the queued batch.",
+      "tests": [],
+      "scope": "Cross-shard RAII carrier. Namespace integration exercises delivery. No independent all-schedules permit proof."
+    },
+    {
+      "source": "src/metrics.rs",
+      "component": "GaugeGuard",
+      "contract": "Concurrent RAII session and resource accounting.",
+      "tests": [
+        "gauge_guards_are_balanced_when_dropped"
+      ],
+      "scope": "production RAII test"
+    },
+    {
+      "source": "src/net/timer.rs",
+      "component": "timerfd",
+      "contract": "Linux clock wakeups and registration; real-clock integration.",
+      "tests": [
+        "precise_timer_survives_cancellation_and_rearming"
+      ],
+      "scope": "real Linux timerfd"
+    }
+  ],
+  "trusted_components": {
+    "quiche": "Transport state, packet serialization and DATAGRAM queues",
+    "h2": "HTTP/2 framing and flow control",
+    "tokio": "Scheduling, task cancellation, channels and Tokio time",
+    "boring-sys / BoringSSL": "TLS, random bytes, AEAD and ABI",
+    "tun-rs / OS kernel": "TUN and socket semantics, clocks and ABI",
+    "compiler and verifiers": "Rust/LLVM, Kani/CBMC, Lean kernel, Z3, Tamarin/Maude",
+    "specification mapping": "Human translation and model-to-production correspondence"
+  }
+}

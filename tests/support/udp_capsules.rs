@@ -47,3 +47,24 @@ pub fn truncated_capsules() -> Vec<Vec<u8>> {
         vec![0, 2, 0],             // partial DATAGRAM value
     ]
 }
+
+/// Keep the bytewise header and vary DATA boundaries with a replayable seed.
+pub fn fragments(wire: &[u8], mut seed: Option<u64>) -> impl Iterator<Item = &[u8]> {
+    let (header, mut body) = wire.split_at(wire.len().min(16));
+    header.chunks(1).chain(std::iter::from_fn(move || {
+        if body.is_empty() {
+            return None;
+        }
+        let width = seed.as_mut().map_or(997, |state| {
+            // SplitMix64. A cap keeps every write within the small stream window.
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut word = *state;
+            word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            1 + ((word ^ (word >> 31)) % 2048) as usize
+        });
+        let (chunk, rest) = body.split_at(body.len().min(width));
+        body = rest;
+        Some(chunk)
+    }))
+}

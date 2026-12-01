@@ -143,4 +143,8 @@ cat >"$CHANGELOG" <<'EOF'
 EOF
 expect_failure "duplicate release heading" validate v0.5.1
 
+write_changelog 0.5.1 2026-08-21
+echo '## Unreleased' >>"$CHANGELOG"
+expect_failure "duplicate Unreleased heading" validate v0.5.1
+
 echo "release metadata validation passed"

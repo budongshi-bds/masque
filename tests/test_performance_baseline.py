@@ -32,6 +32,21 @@ def udp_runs(reference=1, candidate=1, shortfall=0, direct_candidate=1, rounds=3
 
 
 class ReportingTests(unittest.TestCase):
+    def test_migrated_case_requires_migrated_measurements(self):
+        case = {"mode": "udp", "transport": "http3", "migrated": True}
+        records = [{"type": "SERVER_RESOURCE_RESULT", "peak_rss_bytes": 1}]
+        for path in ("direct", "masque_migrated"):
+            records.append({"type": "UDP_LATENCY_RESULT", "path": path})
+            for n in (64, 1200):
+                records.append({"type": "UDP_RESULT", "path": path, "payload_bytes": n})
+        for n in (64, 1200):
+            records.append({"type": "UDP_LOAD_LATENCY_RESULT", "path": "masque_migrated", "payload_bytes": n})
+        baseline.validate_records(records, case)
+        records[-1]["path"] = "masque"
+        with self.assertRaisesRegex(ValueError, "loaded UDP latency"):
+            baseline.validate_records(records, case)
+
+
     def comparison(self, **kwargs):
         result = baseline.compare(baseline.aggregate(udp_runs(**kwargs)), 10, 1)
         self.assertEqual(len(result), 1)  # Direct controls are never build regressions.

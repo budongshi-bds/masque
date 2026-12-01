@@ -205,3 +205,16 @@ fn valid_uri_component(mut value: &[u8], delimiters: &[u8]) -> bool {
     }
     true
 }
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn production_percent_triplet() {
+    let hi: u8 = kani::any();
+    let lo: u8 = kani::any();
+    assert_eq!(
+        valid_uri_component(&[b'%', hi, lo], b"/?:@"),
+        hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()
+    );
+    assert!(!valid_uri_component(&[b'%', hi], b"/?:@"));
+}

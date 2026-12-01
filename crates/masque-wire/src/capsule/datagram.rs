@@ -142,19 +142,28 @@ impl DatagramCapsules {
                 }
                 continue;
             }
-            let take = self.remaining.min(data.len() as u64) as usize;
-            if let Some(value) = &mut self.value {
-                value.extend_from_slice(&data[..take]);
-            }
-            self.remaining -= take as u64;
-            data = &data[take..];
-            if self.remaining == 0
-                && let Some(value) = self.value.take()
-            {
+            let (rest, complete) = self.consume_value(data);
+            data = rest;
+            if let Some(value) = complete {
                 receive(self.kind, Cow::Owned(value))?;
             }
         }
         Ok(())
+    }
+
+    fn consume_value<'a>(&mut self, data: &'a [u8]) -> (&'a [u8], Option<Vec<u8>>) {
+        let take = self.remaining.min(data.len() as u64) as usize;
+        let (chunk, rest) = data.split_at(take);
+        if let Some(value) = &mut self.value {
+            value.extend_from_slice(chunk);
+        }
+        self.remaining -= take as u64;
+        let complete = if self.remaining == 0 {
+            self.value.take()
+        } else {
+            None
+        };
+        (rest, complete)
     }
 
     #[inline]
@@ -286,5 +295,45 @@ mod tests {
             }
             assert_eq!(decoder.is_partial(), end != 0 && end != wire.len());
         }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn production_capsule_split() {
+    // The parser already consumed a header and one body byte. Check a split
+    // before either remaining byte, with the next frame in the same slice.
+    let payload: [u8; 2] = kani::any();
+    let tail = [payload[0], payload[1], 0xaa];
+    let mut decoder = DatagramCapsules::new(3);
+    let mut buffer = Vec::with_capacity(3);
+    buffer.push(7);
+    decoder.value = Some(buffer);
+    decoder.remaining = 2;
+    let split: usize = kani::any();
+    kani::assume(split < 2);
+    let (rest, value) = decoder.consume_value(&tail[..split]);
+    assert!(rest.is_empty() && value.is_none());
+    let (rest, value) = decoder.consume_value(&tail[split..]);
+    assert_eq!(rest, &[0xaa]);
+    assert_eq!(value.unwrap().as_slice(), [7, payload[0], payload[1]]);
+    assert!(!decoder.is_partial());
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn production_ip_control_limits() {
+    use super::ip::MAX_ADDRESS_REQUEST_SIZE;
+    let payload: usize = kani::any();
+    let decoder = DatagramCapsules::with_ip_controls(payload, MAX_ADDRESS_REQUEST_SIZE);
+    let kind: u64 = kani::any();
+    let allowed = decoder.limit_for_kind(kind);
+    match kind {
+        CAPSULE_DATAGRAM => assert_eq!(allowed, Some(payload)),
+        CAPSULE_ADDRESS_ASSIGN | CAPSULE_ADDRESS_REQUEST | CAPSULE_ROUTE_ADVERTISEMENT => {
+            assert_eq!(allowed, Some(16 * 1024));
+        }
+        _ => assert!(allowed.is_none()),
     }
 }

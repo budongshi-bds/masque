@@ -5,12 +5,13 @@
 //! The table is bounded by live admissions: every key owns at least one guard,
 //! and every guard is released when its connection task or QUIC state drops.
 
-use std::collections::{HashMap, hash_map::RandomState};
+use crate::AdmissionHash;
+use crate::shared_sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
 
-const SOURCE_BUCKETS: usize = 16;
+pub(crate) const SOURCE_BUCKETS: usize = 16;
 
 #[repr(align(64))]
 #[derive(Default)]
@@ -20,7 +21,7 @@ struct Inner {
     max_per_ip: usize,
     // Source addresses are peer-controlled; use randomized hashing for
     // both the bucket selection and the maps inside the buckets.
-    bucket_hash: RandomState,
+    bucket_hash: AdmissionHash,
     counts: [SourceBucket; SOURCE_BUCKETS],
 }
 
@@ -29,7 +30,7 @@ impl Inner {
         self.bucket_hash.hash_one(source) as usize % SOURCE_BUCKETS
     }
 
-    fn lock_bucket(&self, index: usize) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn lock_bucket(&self, index: usize) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
         self.counts[index]
             .0
             .lock()
@@ -57,7 +58,7 @@ impl SourceAdmissionLimiter {
         Self {
             inner: Arc::new(Inner {
                 max_per_ip,
-                bucket_hash: RandomState::new(),
+                bucket_hash: AdmissionHash::new(),
                 counts: std::array::from_fn(|_| SourceBucket::default()),
             }),
         }
@@ -145,6 +146,58 @@ fn decrement(counts: &mut HashMap<IpAddr, usize>, source: IpAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_connection_migrations_match_capacity_oracle() {
+        use std::collections::{HashSet, VecDeque};
+        use std::net::Ipv4Addr;
+
+        let sources = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ];
+        let initial: [Option<usize>; 2] = [None; 2];
+        let mut seen = HashSet::from([initial]);
+        let mut pending = VecDeque::from([initial]);
+        while let Some(state) = pending.pop_front() {
+            for slot in 0..2 {
+                for destination in [None, Some(0), Some(1)] {
+                    // Rebuild the node before exploring each outgoing edge.
+                    let limiter = SourceAdmissionLimiter::new(1);
+                    let mut actual =
+                        state.map(|key| key.map(|i| limiter.try_acquire(sources[i]).unwrap()));
+                    let mut next = state;
+                    if destination.is_none() || destination != state[1 - slot] {
+                        next[slot] = destination;
+                    }
+                    match destination {
+                        None => {
+                            actual[slot].take();
+                        }
+                        Some(i) => match &mut actual[slot] {
+                            Some(guard) => {
+                                assert_eq!(guard.try_rebind(sources[i]), next[slot] == destination);
+                            }
+                            empty => *empty = limiter.try_acquire(sources[i]),
+                        },
+                    }
+                    for (guard, expected) in actual.iter().zip(next) {
+                        assert_eq!(
+                            guard.as_ref().map(SourceAdmission::source),
+                            expected.map(|i| sources[i])
+                        );
+                    }
+                    for (i, ip) in sources.iter().enumerate() {
+                        assert_eq!(limiter.try_acquire(*ip).is_some(), !next.contains(&Some(i)));
+                    }
+                    if seen.insert(next) {
+                        pending.push_back(next);
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 7);
+    }
 
     #[test]
     fn one_source_is_bounded_and_release_restores_capacity() {

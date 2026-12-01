@@ -10,3 +10,5 @@ ops-audit.jsonl
 /fuzz/corpus
 /fuzz/target
 __pycache__/
+/verification/inventory/target/
+/verification/rust/target/
