@@ -15,12 +15,19 @@ ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "verification" / "models"
 
 
-def run(*command):
-    completed = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, env={**os.environ, "CARGO_NET_OFFLINE": "true"})
-    if completed.returncode:
-        raise RuntimeError(f"{command[0]} exited {completed.returncode}\n{completed.stdout[-3000:]}")
-    return completed.stdout.strip()
+def run(*command, stream=False):
+    with subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env={**os.environ, "CARGO_NET_OFFLINE": "true"}) as process:
+        lines = []
+        for line in process.stdout:
+            if stream:
+                print(line, end="", flush=True)
+            lines.append(line)
+        output = "".join(lines)
+        code = process.wait()
+    if code:
+        raise RuntimeError(f"{command[0]} exited {code}\n{output[-3000:]}")
+    return output.strip()
 
 
 def require(output, pattern):
@@ -92,7 +99,7 @@ def kani():
     ]
     checked = []
     for args, names in groups:
-        output = run("cargo", "kani", *args, "--output-format", "terse")
+        output = run("cargo", "kani", *args, "--output-format", "terse", stream=True)
         count = len(names)
         require(output, rf"{count} successfully verified harnesses, 0 failures, {count} total")
         harnesses = re.findall(r"^Checking harness ([^ ]+)\.\.\.$", output, re.MULTILINE)
