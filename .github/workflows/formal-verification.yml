@@ -198,10 +198,11 @@ jobs:
       - name: Compile server and probe Rust translation units under ASan
         shell: bash
         run: |
-          set -o pipefail
+          # Wait for Cargo to finish writing its fingerprints before auditing them.
           cargo +nightly-2026-11-07 test -Zbuild-std --no-run --workspace --lib --bins --locked \
-            --target x86_64-unknown-linux-gnu --message-format=json |
-            python3 verification/asan_units.py target/x86_64-unknown-linux-gnu > "$RUNNER_TEMP/asan-units.txt"
+            --target x86_64-unknown-linux-gnu --message-format=json-render-diagnostics > "$RUNNER_TEMP/asan-artifacts.jsonl"
+          python3 verification/asan_units.py target/x86_64-unknown-linux-gnu \
+            < "$RUNNER_TEMP/asan-artifacts.jsonl" > "$RUNNER_TEMP/asan-units.txt"
       - name: Run workspace tests under ASan
         run: cargo +nightly-2026-11-07 test -Zbuild-std --workspace --locked --target x86_64-unknown-linux-gnu
 
