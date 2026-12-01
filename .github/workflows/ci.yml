@@ -111,7 +111,7 @@ jobs:
           - name: Linux
             runner: ubuntu-24.04
           - name: macOS
-            runner: macos-15
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"

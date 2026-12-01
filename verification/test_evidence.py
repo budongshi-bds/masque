@@ -7,10 +7,35 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from verification import asan_units, bundle, check_paired_report
+from verification import asan_units, bundle, check_paired_report, replay
 
 
 class ReleaseEvidenceTests(unittest.TestCase):
+    def test_kani_groups_require_the_same_revision_and_complete_harnesses(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(replay, "run", return_value="a" * 40):
+            root = Path(directory)
+            reports = {}
+            for group, (_, expected) in replay.KANI_GROUPS.items():
+                item = reports[group] = {
+                    "source": "a" * 40, "passed": [group], "system": "Linux", "architecture": "x86_64",
+                    "results": {group: {"compiler": "rustc 1.100.0-nightly (8925ea358 2026-08-20)",
+                                        "harnesses": sorted(expected)}},
+                }
+                (root / f"kani-{group}.json").write_text(json.dumps(item))
+            self.assertEqual(len(set(replay.kani(root)["harnesses"])), 16)
+            path = root / "kani-timer.json"
+            item = reports["timer"]
+            path.write_text(json.dumps({**item, "source": "b" * 40}))
+            with self.assertRaisesRegex(RuntimeError, "report for this revision"):
+                replay.kani(root)
+            item["results"]["timer"]["harnesses"].clear()
+            path.write_text(json.dumps(item))
+            with self.assertRaisesRegex(RuntimeError, "unexpected Kani harness set"):
+                replay.kani(root)
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing or unexpected Kani group reports"):
+                replay.kani(root)
+
     def test_paired_report_rejects_relaxed_acceptance_settings(self):
         strict = {"comparison": "paired", "rounds": 16, "rtt_samples": 1024,
                   "tcp_bytes": 512 * 1024**2, "duration": 3, "setup_cohorts": 9,

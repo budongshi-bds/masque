@@ -9,7 +9,10 @@ import re
 import subprocess
 import sys
 
-import protocol_models
+if __package__:
+    from . import protocol_models
+else:
+    import protocol_models
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "verification" / "models"
@@ -79,34 +82,74 @@ def lean():
     return {"audited_theorems": theorems, "projected_nodes": len(nodes), "projected_edges": len(actual)}
 
 
-def kani():
+WIRE_KANI = ["-p", "masque-wire"]
+CORE_KANI = ["--manifest-path", "verification/rust/Cargo.toml"]
+KANI_GROUPS = {
+    "wire": (WIRE_KANI, {
+        "production_varint_roundtrip", "production_stream_association", "production_capsule_split",
+        "production_ip_header_projection", "production_ip_control_limits", "production_uri_hex_digit",
+    }),
+    "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
+    "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
+                          "ipv6_pool_cursor", "production_percent_triplet"}),
+    "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix"}),
+    "timer": (CORE_KANI, {"timer_replacement_and_cancel"}),
+}
+KANI_COMPILER = r"rustc 1\.100\.0-nightly \(8925ea358 2026-08-20\)"
+
+
+def kani_compiler():
     versions = run("cargo", "kani", "--version")
     require(versions, r"Kani Rust Verifier 0\.68\.0\b")
     require(versions, r"CBMC 6\.11\.0\b")
     bundle = Path(os.environ.get("KANI_HOME", Path.home() / ".kani")) / "kani-0.68.0"
     compiler = (bundle / "rustc-version").read_text().strip()
-    require(compiler, r"rustc 1\.100\.0-nightly \(8925ea358 2026-08-20\)")
+    require(compiler, KANI_COMPILER)
     print(f"Kani 0.68.0, CBMC 6.11.0, {compiler}, {platform.system()}/{platform.machine()}, timer map: two-key table, other harnesses: no Kani stubs", flush=True)
-    groups = [
-        (["-p", "masque-wire"],
-         {"production_varint_roundtrip", "production_stream_association",
-          "production_retry_envelope", "production_retry_fields", "production_retry_roundtrip",
-          "production_capsule_split", "production_ip_header_projection",
-          "production_ip_control_limits", "production_uri_hex_digit"}),
-        (["--manifest-path", "verification/rust/Cargo.toml"],
-         {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
-          "batch_groups_cover_reported_prefix", "timer_replacement_and_cancel", "ipv6_pool_cursor", "production_percent_triplet"}),
-    ]
+    return compiler
+
+
+def check_kani_harnesses(harnesses, expected):
+    if len(harnesses) != len(expected) or {name.split("::")[-1] for name in harnesses} != expected:
+        raise RuntimeError("unexpected Kani harness set")
+
+
+def kani_group(group):
+    compiler = kani_compiler()
+    manifest, expected = KANI_GROUPS[group]
+    selection = [arg for name in sorted(expected) for arg in ("--harness", name)]
+    output = run("cargo", "kani", *manifest, *selection, "--output-format", "terse", stream=True)
+    count = len(expected)
+    require(output, rf"{count} successfully verified harnesses, 0 failures, {count} total")
+    harnesses = re.findall(r"^Checking harness ([^ ]+)\.\.\.$", output, re.MULTILINE)
+    check_kani_harnesses(harnesses, expected)
+    return {"compiler": compiler, "harnesses": harnesses}
+
+
+def kani(reports=None):
     checked = []
-    for args, names in groups:
-        output = run("cargo", "kani", *args, "--output-format", "terse", stream=True)
-        count = len(names)
-        require(output, rf"{count} successfully verified harnesses, 0 failures, {count} total")
-        harnesses = re.findall(r"^Checking harness ([^ ]+)\.\.\.$", output, re.MULTILINE)
-        if {name.split("::")[-1] for name in harnesses} != names:
-            raise RuntimeError("unexpected Kani harness set")
-        checked.extend(harnesses)
-    return {"compiler": compiler, "harnesses": checked, "timer_positions": "two-key table",
+    compilers = set()
+    if reports is not None:
+        revision = run("git", "rev-parse", "HEAD")
+        names = {file.name for file in reports.glob("kani-*.json")}
+        if names != {f"kani-{group}.json" for group in KANI_GROUPS}:
+            raise RuntimeError("missing or unexpected Kani group reports")
+    for group, (_, expected) in KANI_GROUPS.items():
+        if reports is None:
+            result = kani_group(group)
+        else:
+            report = json.loads((reports / f"kani-{group}.json").read_text())
+            if (report["source"], report["passed"], report["system"], report["architecture"]) != (
+                    revision, [group], "Linux", "x86_64"):
+                raise RuntimeError(f"invalid Kani {group} report for this revision")
+            result = report["results"][group]
+            check_kani_harnesses(result["harnesses"], expected)
+        require(result["compiler"], KANI_COMPILER)
+        compilers.add(result["compiler"])
+        checked.extend(result["harnesses"])
+    if len(compilers) != 1:
+        raise RuntimeError("inconsistent Kani compiler versions")
+    return {"compiler": compilers.pop(), "harnesses": checked, "timer_positions": "two-key table",
             "syscall_contract": "per-batch success prefix or error, arbitrary valid fallback prefix"}
 
 
@@ -123,11 +166,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("check", choices=["all", *checks])
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--kani-group", choices=KANI_GROUPS)
+    parser.add_argument("--kani-reports", type=Path)
     args = parser.parse_args()
+    if args.kani_group:
+        if args.check != "kani" or args.kani_reports:
+            parser.error("--kani-group requires the kani check")
+        checks = {args.kani_group: lambda: kani_group(args.kani_group)}
+    if args.kani_reports:
+        if args.check not in ("kani", "all"):
+            parser.error("--kani-reports requires the kani or all check")
+        checks["kani"] = lambda: kani(args.kani_reports)
     results = {}
     try:
         for name, check in checks.items():
-            if args.check in ("all", name):
+            if args.kani_group or args.check in ("all", name):
                 results[name] = check()
                 print(f"{name}: passed", flush=True)
         if args.report:
@@ -139,5 +192,5 @@ if __name__ == "__main__":
                                   "cbmc": "6.11.0", "tamarin": "1.12.0", "maude": "3.5.1"},
                 "system": platform.system(), "architecture": platform.machine()
             }, indent=2) + "\n")
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
         sys.exit(str(error))

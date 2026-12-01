@@ -79,7 +79,10 @@ python3 verification/bundle.py /tmp/masque-evidence /tmp/masque-replay.json /tmp
 
 The release archive includes verification inputs, tool versions, source SHA,
 checksums, declared bounds and trusted components. It requires the matching
-source checkout and cached tools. Performance acceptance uses the independent
+source checkout and cached tools. Hosted Kani runs in separate wire, Retry,
+policy, batch and timer jobs. Replay requires every group report to match the
+checked-out revision and include its full harness set. Local replay runs the
+same groups using the installed toolchain. Performance acceptance uses the independent
 [paired Linux benchmark](../docs/performance.md). Inconclusive metrics remain
 open. Independent specification review is a separate acceptance decision.
 

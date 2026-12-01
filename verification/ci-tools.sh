@@ -26,10 +26,7 @@ install_release() {
 
 case "${1:-}" in
     z3) install_release Z3Prover/z3 z3-5.4.1 z3-5.4.1-x64-glibc-2.39.zip z3 ;;
-    tier2)
-        install_release leanprover/lean4 v4.36.0 lean-4.36.0-linux.zip lean
-        install_release maude-lang/Maude Maude3.5.1 Maude-3.5.1-linux-x86_64.zip maude
-        install_release tamarin-prover/tamarin-prover 1.12.0 tamarin-prover-1.12.0-linux64-ubuntu.tar.gz tamarin-prover
+    kani)
         # The release bundle contains CBMC along with the matching Kani driver.
         (
             cd "$dest"
@@ -45,8 +42,21 @@ case "${1:-}" in
             cargo install --locked --path kani-verifier-0.68.0
             cargo kani setup --use-local-bundle "$dest/$bundle"
         )
+        if [[ ${2:-} == wire ]]; then
+            cargo fetch --locked --manifest-path ../Cargo.toml
+        elif [[ ${2:-} == core ]]; then
+            cargo fetch --locked --manifest-path rust/Cargo.toml
+        else
+            echo "usage: bash verification/ci-tools.sh kani {wire|core}" >&2
+            exit 2
+        fi
+        ;;
+    models)
+        install_release leanprover/lean4 v4.36.0 lean-4.36.0-linux.zip lean
+        install_release maude-lang/Maude Maude3.5.1 Maude-3.5.1-linux-x86_64.zip maude
+        install_release tamarin-prover/tamarin-prover 1.12.0 tamarin-prover-1.12.0-linux64-ubuntu.tar.gz tamarin-prover
         cargo fetch --locked --manifest-path ../Cargo.toml
         cargo fetch --locked --manifest-path rust/Cargo.toml
         ;;
-    *) echo "usage: bash verification/ci-tools.sh {z3|tier2}" >&2; exit 2 ;;
+    *) echo "usage: bash verification/ci-tools.sh {z3|models|kani}" >&2; exit 2 ;;
 esac
