@@ -83,7 +83,7 @@ masque-server	development	tests/bytes_allocations.rs	27:5	CountingAlloc as Globa
 masque-server	development	tests/bytes_allocations.rs	30:9	CountingAlloc as GlobalAlloc::alloc_zeroed	all	block	29
 masque-server	development	tests/bytes_allocations.rs	33:5	CountingAlloc as GlobalAlloc::realloc	all	fn	35
 masque-server	development	tests/bytes_allocations.rs	36:9	CountingAlloc as GlobalAlloc::realloc	all	block	35
-masque-server	development	tests/http2_connect.rs	245:9	connect_h2_with_connector_and_peer	all	block	246
+masque-server	development	tests/http2_connect.rs	262:9	connect_h2_with_connector_and_peer	all	block	263
 masque-server	development	tests/support/ech.rs	94:5	configure_client	all	block	92
 masque-server	development	tests/support/ech.rs	98:1	ech_info	all	extern	99
 masque-server	development	tests/support/ech.rs	101:15	ech_info	all	block	99
