@@ -29,10 +29,8 @@ impl PendingErrorResponses {
         self.responses.contains_key(&stream_id)
     }
 
-    pub(crate) fn cancel(&mut self, quic: &mut crate::connection::ServerQuic, stream_id: u64) {
-        if self.responses.remove(&stream_id).is_some() {
-            Self::reset(quic, stream_id, quiche::h3::WireErrorCode::RequestCancelled);
-        }
+    pub(crate) fn remove(&mut self, stream_id: u64) {
+        self.responses.remove(&stream_id);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -101,11 +99,12 @@ impl PendingErrorResponses {
     pub(crate) fn expire(
         &mut self,
         quic: &mut crate::connection::ServerQuic,
+        now: Instant,
         timeout: Duration,
     ) -> bool {
         let before = self.responses.len();
         self.responses.retain(|id, pending| {
-            if pending.started.elapsed() < timeout {
+            if now.saturating_duration_since(pending.started) < timeout {
                 return true;
             }
             Self::reset(quic, *id, quiche::h3::WireErrorCode::RequestCancelled);

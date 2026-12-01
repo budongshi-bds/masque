@@ -1159,7 +1159,7 @@ mod tests {
         // SAFETY: Zero is a valid initial representation for msghdr; the
         // control pointer and length are filled before inspection.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_control = control.as_mut_ptr().cast::<c_void>();
+        message.msg_control = control_header.cast::<c_void>();
         // SAFETY: The argument is a small constant payload length.
         let required = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as _) as usize };
         message.msg_controllen = required as _;

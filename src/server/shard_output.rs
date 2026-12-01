@@ -1,6 +1,9 @@
 //! HTTP/3 shard output operations.
 
 use super::*;
+use crate::tunnel::tcp::PendingTcpTunnel;
+use crate::tunnel::tcp::TcpTunnel;
+use crate::tunnel::udp::UdpTunnel;
 
 const MAX_READY_BATCH_CONNECTIONS: usize = 8;
 
@@ -55,10 +58,10 @@ impl Shard {
                 continue;
             };
             let share_connection = share_ready
-                && !client.udp_tunnels.is_empty()
+                && !client.streams.rows::<UdpTunnel>().is_empty()
                 && client.native_datagrams()
-                && client.tcp_tunnels.is_empty()
-                && client.pending_tcp_tunnels.is_empty()
+                && client.streams.rows::<TcpTunnel>().is_empty()
+                && client.streams.rows::<PendingTcpTunnel>().is_empty()
                 && client.deferred_send.deadline().is_none();
             if !share_connection && !batch.is_empty() {
                 Self::flush_ready_batch(socket, batch, metrics).await;
@@ -139,7 +142,7 @@ impl Shard {
                     // Serialize a bounded group ahead of its release time.
                     // Packets within one timer tick can share this send; later
                     // packets remain bounded in the deferred queue.
-                    if send_info.at > Instant::now() + crate::connection::PACING_HORIZON
+                    if !crate::connection::within_pacing_horizon(Instant::now(), send_info.at)
                         || client.deferred_send.len() != 0
                     {
                         client.deferred_send.schedule(&out[..write], send_info);

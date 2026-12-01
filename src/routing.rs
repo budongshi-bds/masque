@@ -3,11 +3,12 @@
 // Maps client-assigned IP addresses to (connection_id, stream_id) so that
 // inbound packets from the TUN device can be forwarded to the correct tunnel.
 
+use crate::shared_sync::Mutex;
+use crate::shared_sync::atomic::{AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -58,7 +59,7 @@ pub struct RoutingTable {
     entries: FxHashMap<IpAddr, RouteTarget>,
 }
 
-const MAX_ROUTING_DELTAS: usize = 1024;
+pub(crate) const MAX_ROUTING_DELTAS: usize = 1024;
 
 struct RoutingState {
     table: RoutingTable,

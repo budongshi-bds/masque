@@ -150,6 +150,19 @@ pub fn encode_to_buf(value: u64, output: &mut impl bytes::BufMut) -> Result<usiz
     Ok(len)
 }
 
+#[cfg(kani)]
+#[kani::proof]
+fn production_varint_roundtrip() {
+    let value: u64 = kani::any();
+    let mut bytes = [0u8; 8];
+    if value <= MAX_VALUE {
+        let written = encode(value, &mut bytes).unwrap();
+        assert_eq!(decode(&bytes[..written]), Ok((value, written)));
+    } else {
+        assert_eq!(encode(value, &mut bytes), Err(Error::Overflow));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

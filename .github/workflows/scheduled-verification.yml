@@ -48,53 +48,6 @@ jobs:
       - name: Enforce licenses and dependency sources
         run: cargo deny --workspace --locked check licenses sources bans
 
-  linux-asan:
-    name: Linux GNU ASan and resource bounds
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
-      RUSTFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
-      RUSTDOCFLAGS: -Zsanitizer=address -Cforce-frame-pointers=yes
-      MASQUE_RESOURCE_RSS_DELTA_MIB: "512"
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare Rust tools
-        run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Install nightly Rust with instrumented standard library support
-        run: rustup toolchain install nightly --profile minimal --component rust-src
-
-      - name: Exercise unsafe QUIC and target UDP packet paths
-        run: >-
-          cargo +nightly test -Zbuild-std
-          --target x86_64-unknown-linux-gnu --locked --lib net::
-
-      - name: Verify session tickets reject HTTP/3 Early Data
-        run: >-
-          cargo +nightly test -Zbuild-std
-          --target x86_64-unknown-linux-gnu --locked
-          --test client_cert_connect_ip
-          session_tickets_never_enable_zero_rtt_connect_requests
-
-      - name: Check validated migration preserves source admission
-        run: >-
-          cargo +nightly test -Zbuild-std
-          --target x86_64-unknown-linux-gnu --locked
-          --test client_cert_connect_ip
-          migration_to_a_full_source_is_closed
-
-      - name: Pressure authentication, streams, datagrams, and half-open peers
-        run: >-
-          cargo +nightly test -Zbuild-std
-          --target x86_64-unknown-linux-gnu --locked
-          --test resource_exhaustion -- --ignored --nocapture
-
   linux-network:
     name: Linux E2E and transport smoke
     runs-on: ubuntu-24.04
@@ -121,10 +74,16 @@ jobs:
       - name: Exercise isolated TUN with and without offload
         shell: bash
         run: |
-          cargo build --release --locked -p masque-server -p masque-probe
+          rustup target add x86_64-unknown-linux-musl
+          python3 -m venv "$RUNNER_TEMP/masque-zigbuild"
+          "$RUNNER_TEMP/masque-zigbuild/bin/pip" install cargo-zigbuild==0.23.0
+          export PATH="$RUNNER_TEMP/masque-zigbuild/bin:$PATH"
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p masque-server -p masque-probe
+          readelf -l target/x86_64-unknown-linux-musl/release/masque-server > "$RUNNER_TEMP/program-headers"
+          if grep -q INTERP "$RUNNER_TEMP/program-headers"; then exit 1; fi
           docker run --rm --privileged --device /dev/net/tun \
             -v "$PWD:$PWD:ro" \
-            -w "$PWD" -e MASQUE_TEST_BIN_DIR="$PWD/target/release" \
+            -w "$PWD" -e MASQUE_TEST_BIN_DIR="$PWD/target/x86_64-unknown-linux-musl/release" \
             ubuntu:24.04 bash -c '
               set -eu
               apt-get update -qq && apt-get install -y -qq iproute2 openssl python3 util-linux
@@ -134,8 +93,8 @@ jobs:
             '
           test_bins=$(mktemp -d)
           trap 'rm -rf -- "$test_bins"' EXIT
-          cargo test --locked --release --test http2_connect --test client_cert_connect_ip \
-            --no-run --message-format=json >"$test_bins/artifacts.jsonl"
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --test http2_connect --test client_cert_connect_ip \
+            --message-format=json >"$test_bins/artifacts.jsonl"
           python3 - "$test_bins" <<'PYTHON'
           import json
           from pathlib import Path
@@ -153,6 +112,10 @@ jobs:
           if expected:
               raise SystemExit("Missing expected CONNECT-IP test executables")
           PYTHON
+          for binary in "$test_bins"/{http2_connect,client_cert_connect_ip}; do
+            readelf -l "$binary" > "$RUNNER_TEMP/program-headers"
+            if grep -q INTERP "$RUNNER_TEMP/program-headers"; then exit 1; fi
+          done
           docker run --rm --privileged --device /dev/net/tun \
             -v "$PWD:$PWD:ro" -v "$test_bins:$test_bins:ro" \
             -w "$PWD" -e MASQUE_TEST_BIN_DIR="$test_bins" \

@@ -197,10 +197,14 @@ impl PendingTcpTunnel {
     }
 
     pub fn is_idle(&self, timeout: Duration) -> bool {
-        self.last_activity.elapsed() > timeout
+        self.is_idle_at(Instant::now(), timeout)
+    }
+
+    pub(crate) fn is_idle_at(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.last_activity) > timeout
             || self
                 .response_blocked_at
-                .is_some_and(|started| started.elapsed() > timeout)
+                .is_some_and(|started| now.saturating_duration_since(started) > timeout)
     }
 }
 
@@ -560,7 +564,11 @@ impl TcpTunnel {
     }
 
     pub fn is_idle(&self, timeout: Duration) -> bool {
-        self.last_activity.elapsed() > timeout
+        self.is_idle_at(Instant::now(), timeout)
+    }
+
+    pub(crate) fn is_idle_at(&self, now: Instant, timeout: Duration) -> bool {
+        now.saturating_duration_since(self.last_activity) > timeout
     }
 }
 
@@ -571,7 +579,7 @@ impl TcpTunnel {
 fn reserve_bounded(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
     let mut current = counter.load(Ordering::Acquire);
     loop {
-        let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
+        let Some(next) = super::budget::reserve(current, amount, limit) else {
             return false;
         };
         match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {

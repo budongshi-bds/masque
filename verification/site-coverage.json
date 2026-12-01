@@ -1,0 +1,70 @@
+{
+  "src/cli/config_edit/atomic_file.rs": [
+    "tests/add_listener.rs",
+    "Unix ownership and lock lifecycle in temporary files. Syscall failure interleavings remain sampled."
+  ],
+  "src/cli/config_edit/prompt.rs": [
+    "tests/add_listener.rs",
+    "CLI file and piped-password flows. Interactive terminal restoration has contract review only."
+  ],
+  "src/crypto.rs": [
+    ".github/workflows/formal-verification.yml",
+    "Native AEAD, HKDF and random bytes in the instrumented BoringSSL build. The provider and entropy source are trusted."
+  ],
+  "src/net/quic.rs": [
+    "verification/check-abi.sh",
+    "Kernel UDP loopback, partial shared send, Miri control-buffer cases and ABI layout checks. The kernel writes only the reported initialized prefix."
+  ],
+  "src/net/target_udp.rs": [
+    "verification/rust/src/proofs.rs",
+    "Bounded GSO grouping and kernel tests. Separate C/Rust layout checks cover linked libc."
+  ],
+  "src/net/timer.rs": [
+    "src/net/timer.rs",
+    "Real timerfd cancellation and rearm tests. Scheduler latency is not bounded."
+  ],
+  "src/runtime_status.rs": [
+    "tests/check_config.rs",
+    "Status and ownership paths run on the host OS. Process credential APIs remain trusted."
+  ],
+  "src/server/tls.rs": [
+    "tests/client_cert_connect_ip.rs",
+    "Real TLS handshake tests and instrumented BoringSSL. Session verification is a TCB premise."
+  ],
+  "src/server/tls/ech.rs": [
+    "tests/http2_connect.rs",
+    "ECH key rotation, TLS integration and UBSan native units. BoringSSL callback lifetime contracts remain trusted."
+  ],
+  "tests/add_listener.rs": [
+    "tests/add_listener.rs",
+    "File metadata and Unix ownership fixtures in CLI integration tests."
+  ],
+  "tests/bytes_allocations.rs": [
+    "tests/bytes_allocations.rs",
+    "Allocation-counting test allocator forwards to System."
+  ],
+  "tests/http2_connect.rs": [
+    "tests/http2_connect.rs",
+    "TLS and HTTP/2 integration fixtures."
+  ],
+  "tests/support/ech.rs": [
+    "tests/client_cert_connect_ip.rs",
+    "Client ECH fixture exercised in the native TLS suite."
+  ],
+  "tools/masque-e2e/src/benchmark_io.rs": [
+    "scripts/performance-baseline.py",
+    "Real Linux loopback benchmark I/O. Coverage depends on selected profile and kernel."
+  ],
+  "tools/masque-e2e/src/echo.rs": [
+    "scripts/performance-baseline.py",
+    "TCP and UDP echo fixtures used by the paired Linux benchmark."
+  ],
+  "tools/masque-e2e/src/quic_client.rs": [
+    "scripts/performance-baseline.py",
+    "Client QUIC adapters exercised by loopback workloads. Platform controls are conditional."
+  ],
+  "tools/masque-probe/src/http3.rs": [
+    "tools/masque-probe/src/http3.rs",
+    "binds_loopback_for_both_address_families calls the native helper with IPv4 and IPv6 sockets. Linux ASan can cover SO_BINDTODEVICE. The macOS test exercises if_nametoindex and setsockopt on macOS."
+  ]
+}

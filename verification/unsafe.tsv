@@ -1,0 +1,110 @@
+crate	artifact	file	line:column	enclosing item	local cfg	unsafe kind	contract line
+masque-server	masque-server	src/cli/config_edit/atomic_file.rs	76:19	preserve_owner	unix	block	75
+masque-server	masque-server	src/cli/config_edit/atomic_file.rs	109:12	EditLock::acquire	unix	block	108
+masque-server	masque-server	src/cli/config_edit/atomic_file.rs	134:9	EditLock as Drop::drop	unix	block	133
+masque-server	masque-server	src/cli/config_edit/prompt.rs	173:16	read_hidden_line::EchoOff::restore	unix	block	172
+masque-server	masque-server	src/cli/config_edit/prompt.rs	193:8	read_hidden_line	unix	block	192
+masque-server	masque-server	src/cli/config_edit/prompt.rs	199:17	read_hidden_line	unix	block	198
+masque-server	masque-server	src/cli/config_edit/prompt.rs	203:8	read_hidden_line	unix	block	202
+masque-server	masque-server	src/crypto.rs	102:1	Aes256GcmKey as Send	all	impl	99
+masque-server	masque-server	src/crypto.rs	106:1	Aes256GcmKey as Sync	all	impl	103
+masque-server	masque-server	src/crypto.rs	112:9	Aes256GcmKey as Drop::drop	all	block	110
+masque-server	masque-server	src/crypto.rs	122:19	Aes256GcmKey::new	all	block	120
+masque-server	masque-server	src/crypto.rs	153:18	Aes256GcmKey::seal_in_place_append_tag	all	block	149
+masque-server	masque-server	src/crypto.rs	192:18	Aes256GcmKey::open	all	block	189
+masque-server	masque-server	src/net/quic.rs	49:26	RecvPacketBatch::new	target_os = "linux"	block	47
+masque-server	masque-server	src/net/quic.rs	105:44	RecvPacketBatch::recv_mmsg	target_os = "linux"	block	102
+masque-server	masque-server	src/net/quic.rs	121:22	RecvPacketBatch::recv_mmsg	target_os = "linux"	block	119
+masque-server	masque-server	src/net/quic.rs	138:27	RecvPacketBatch::recv_mmsg	target_os = "linux"	block	136
+masque-server	masque-server	src/net/quic.rs	393:18	attach_reuseport_cid_selector	target_os = "linux"	block	391
+masque-server	masque-server	src/net/quic.rs	424:14	bind_reuseport	target_os = "linux"	block	423
+masque-server	masque-server	src/net/quic.rs	437:18	bind_reuseport	target_os = "linux"	block	435
+masque-server	masque-server	src/net/quic.rs	443:22	bind_reuseport	target_os = "linux"	block	441
+masque-server	masque-server	src/net/quic.rs	459:18	bind_reuseport	target_os = "linux"	block	458
+masque-server	masque-server	src/net/quic.rs	708:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	706
+masque-server	masque-server	src/net/quic.rs	725:5	set_udp_gro	target_os = "linux"	block	723
+masque-server	masque-server	src/net/quic.rs	744:5	detect_udp_gso	target_os = "linux"	block	743
+masque-server	masque-server	src/net/quic.rs	770:5	gro_segment_size	target_os = "linux"	block	768
+masque-server	masque-server	src/net/quic.rs	805:17	raw_to_socket_addr	target_os = "linux"	block	803
+masque-server	masque-server	src/net/quic.rs	813:27	raw_to_socket_addr	target_os = "linux"	block	812
+masque-server	masque-server	src/net/quic.rs	831:47	socket_addr_to_raw	target_os = "linux"	block	829
+masque-server	masque-server	src/net/quic.rs	845:13	socket_addr_to_raw	target_os = "linux"	block	843
+masque-server	masque-server	src/net/quic.rs	867:13	socket_addr_to_raw	target_os = "linux"	block	865
+masque-server	masque-server	src/net/quic.rs	923:49	send_mmsg	target_os = "linux"	block	922
+masque-server	masque-server	src/net/quic.rs	937:18	send_mmsg	target_os = "linux"	block	935
+masque-server	masque-server	src/net/quic.rs	966:1	raw_sendmmsg	target_os = "linux"	fn	961
+masque-server	masque-server	src/net/quic.rs	974:18	raw_sendmmsg	target_os = "linux"	block	972
+masque-server	development	src/net/quic.rs	1139:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	1138
+masque-server	development	src/net/quic.rs	1152:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1150
+masque-server	development	src/net/quic.rs	1161:41	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1159
+masque-server	development	src/net/quic.rs	1164:24	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1163
+masque-server	development	src/net/quic.rs	1171:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1170
+masque-server	development	src/net/quic.rs	1176:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1175
+masque-server	masque-server	src/net/target_udp.rs	44:22	prevent_fragmentation	any (target_os = "linux" , target_os = "macos")	block	42
+masque-server	masque-server	src/net/target_udp.rs	86:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	84
+masque-server	masque-server	src/net/target_udp.rs	117:5	detect_udp_gso	target_os = "linux"	block	115
+masque-server	masque-server	src/net/target_udp.rs	264:56	recv_mmsg	target_os = "linux"	block	263
+masque-server	masque-server	src/net/target_udp.rs	266:59	recv_mmsg	target_os = "linux"	block	265
+masque-server	masque-server	src/net/target_udp.rs	287:18	recv_mmsg	target_os = "linux"	block	284
+masque-server	masque-server	src/net/target_udp.rs	313:1	raw_send_mmsg	target_os = "linux"	fn	309
+masque-server	masque-server	src/net/target_udp.rs	322:18	raw_send_mmsg	target_os = "linux"	block	319
+masque-server	masque-server	src/net/target_udp.rs	348:56	send_mmsg_plain	target_os = "linux"	block	347
+masque-server	masque-server	src/net/target_udp.rs	350:59	send_mmsg_plain	target_os = "linux"	block	349
+masque-server	masque-server	src/net/target_udp.rs	364:5	send_mmsg_plain	target_os = "linux"	block	363
+masque-server	masque-server	src/net/target_udp.rs	400:56	send_mmsg	target_os = "linux"	block	399
+masque-server	masque-server	src/net/target_udp.rs	402:59	send_mmsg	target_os = "linux"	block	401
+masque-server	masque-server	src/net/target_udp.rs	440:18	send_mmsg	target_os = "linux"	block	439
+masque-server	development	src/net/target_udp.rs	559:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	558
+masque-server	masque-server	src/net/timer.rs	89:22	linux::Timer::new	target_os = "linux"	block	87
+masque-server	masque-server	src/net/timer.rs	100:22	linux::Timer::new	target_os = "linux"	block	98
+masque-server	masque-server	src/net/timer.rs	104:22	linux::Timer::new	target_os = "linux"	block	101
+masque-server	masque-server	src/net/timer.rs	130:16	linux::Timer::wait_until	target_os = "linux"	block	128
+masque-server	masque-server	src/net/timer.rs	142:33	linux::Timer::wait_until	target_os = "linux"	block	139
+masque-server	development	src/net/timer.rs	249:18	tests::timer_io_failure_preserves_deadline_and_disables_precise_timer	test && target_os = "linux"	block	247
+masque-server	masque-server	src/runtime_status.rs	226:19	socket::start	unix	block	225
+masque-server	masque-server	src/server/tls.rs	31:5	disable_early_data	all	block	32
+masque-server	masque-server	src/server/tls.rs	144:25	TlsIdentity::install	all	block	145
+masque-server	masque-server	src/server/tls/ech.rs	102:27	EchKeys::validate_certificate	all	block	99
+masque-server	masque-server	src/server/tls/ech.rs	123:20	EchKeys::install	all	block	121
+masque-server	masque-server	src/server/tls/ech.rs	131:20	EchKeys::install	all	block	129
+masque-server	masque-server	src/server/tls/ech.rs	142:31	EchKeys::install	all	block	140
+masque-server	masque-server	src/server/tls/ech.rs	156:29	EchKeys::install	all	block	154
+masque-server	masque-server	src/server/tls/ech.rs	171:13	EchKeys::install	all	block	169
+masque-server	masque-server	src/server/tls/ech.rs	177:13	EchKeys::install	all	block	174
+masque-server	masque-server	src/server/tls/ech.rs	316:9	HpkeKey as Drop::drop	all	block	315
+masque-server	masque-server	src/server/tls/ech.rs	325:9	NativeEchKeys as Drop::drop	all	block	324
+masque-server	development	tests/add_listener.rs	724:9	refuses_to_edit_a_file_another_edit_holds	unix	block	725
+masque-server	development	tests/bytes_allocations.rs	15:1	CountingAlloc as GlobalAlloc	all	impl	13
+masque-server	development	tests/bytes_allocations.rs	16:5	CountingAlloc as GlobalAlloc::alloc	all	fn	18
+masque-server	development	tests/bytes_allocations.rs	19:9	CountingAlloc as GlobalAlloc::alloc	all	block	18
+masque-server	development	tests/bytes_allocations.rs	22:5	CountingAlloc as GlobalAlloc::dealloc	all	fn	23
+masque-server	development	tests/bytes_allocations.rs	24:9	CountingAlloc as GlobalAlloc::dealloc	all	block	23
+masque-server	development	tests/bytes_allocations.rs	27:5	CountingAlloc as GlobalAlloc::alloc_zeroed	all	fn	29
+masque-server	development	tests/bytes_allocations.rs	30:9	CountingAlloc as GlobalAlloc::alloc_zeroed	all	block	29
+masque-server	development	tests/bytes_allocations.rs	33:5	CountingAlloc as GlobalAlloc::realloc	all	fn	35
+masque-server	development	tests/bytes_allocations.rs	36:9	CountingAlloc as GlobalAlloc::realloc	all	block	35
+masque-server	development	tests/http2_connect.rs	245:9	connect_h2_with_connector_and_peer	all	block	246
+masque-server	development	tests/support/ech.rs	94:5	configure_client	all	block	92
+masque-server	development	tests/support/ech.rs	98:1	ech_info	all	extern	99
+masque-server	development	tests/support/ech.rs	101:15	ech_info	all	block	99
+masque-server	development	tests/support/ech.rs	108:9	ech_info	all	block	106
+masque-server	development	tests/support/ech.rs	113:24	ech_info	all	block	112
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	246:26	linux::ReceiveBatch::receive	target_os = "linux"	block	244
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	286:22	linux::send	target_os = "linux"	block	283
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	304:57	linux::headers	target_os = "linux"	block	303
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	367:5	wait_unix	target_os = "linux"	block	365
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	380:16	wait_unix	all (unix , not (target_os = "linux"))	block	378
+masque-e2e	development	tools/masque-e2e/src/benchmark_io.rs	408:5	wait_unix	all (unix , not (target_os = "linux"))	block	407
+masque-e2e	development	tools/masque-e2e/src/echo.rs	128:14	linux_echo::run	target_os = "linux"	block	126
+masque-e2e	development	tools/masque-e2e/src/echo.rs	150:49	linux_echo::run	target_os = "linux"	block	148
+masque-e2e	development	tools/masque-e2e/src/echo.rs	165:30	linux_echo::run	target_os = "linux"	block	162
+masque-e2e	development	tools/masque-e2e/src/echo.rs	193:31	linux_echo::run	target_os = "linux"	block	192
+masque-e2e	development	tools/masque-e2e/src/echo.rs	227:45	linux_echo::run	target_os = "linux"	block	225
+masque-e2e	development	tools/masque-e2e/src/echo.rs	248:28	linux_echo::run	target_os = "linux"	block	245
+masque-e2e	development	tools/masque-e2e/src/echo.rs	294:22	linux_echo::wait_poll	target_os = "linux"	block	293
+masque-e2e	development	tools/masque-e2e/src/quic_client.rs	41:22	tune_udp_socket_buffers	any (target_os = "linux" , target_os = "macos")	block	39
+masque-e2e	development	tools/masque-e2e/src/quic_client.rs	72:27	bind_udp_socket_to_requested_interface	target_os = "macos"	block	71
+masque-e2e	development	tools/masque-e2e/src/quic_client.rs	82:18	bind_udp_socket_to_requested_interface	target_os = "macos"	block	80
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	631:17	bind_socket_to_interface	target_os = "macos"	block	630
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	644:18	bind_socket_to_interface	target_os = "macos"	block	643
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	683:18	bind_socket_to_interface	target_os = "linux"	block	682

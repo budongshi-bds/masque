@@ -1,6 +1,8 @@
 // Per-client QUIC + HTTP/3 connection state.
 
+pub(crate) mod datagram_input;
 mod error_responses;
+pub(crate) mod streams;
 
 pub(crate) use error_responses::PendingErrorResponses;
 
@@ -129,6 +131,10 @@ const MAX_DEFERRED_BYTES: usize = 128 * 1024;
 /// most this far ahead of quiche's desired time to amortize timer wakeups.
 pub(crate) const PACING_HORIZON: std::time::Duration = std::time::Duration::from_millis(1);
 
+pub(crate) fn within_pacing_horizon(now: std::time::Instant, release: std::time::Instant) -> bool {
+    release.saturating_duration_since(now) <= PACING_HORIZON
+}
+
 impl DeferredSend {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.packets.front().map(|(_, info)| info.at)
@@ -145,7 +151,7 @@ impl DeferredSend {
 
     pub(crate) fn can_prefetch(&self) -> bool {
         match (self.packets.front(), self.packets.back()) {
-            (Some((_, first)), Some((_, last))) => last.at <= first.at + PACING_HORIZON,
+            (Some((_, first)), Some((_, last))) => within_pacing_horizon(first.at, last.at),
             _ => true,
         }
     }
@@ -232,29 +238,11 @@ pub struct ClientConnection {
     pub(crate) peer_packets_received: bool,
     pub h3: Option<quiche::h3::Connection>,
     pub(crate) pending_error_responses: PendingErrorResponses,
-    /// Request streams whose initial HTTP/3 HEADERS have been dispatched.
-    pub(crate) request_headers_seen: FxHashSet<u64>,
-    /// Standard CONNECT tunnels waiting for a target TCP connection.
-    pub pending_tcp_tunnels: FxHashMap<u64, PendingTcpTunnel>,
-    /// Active standard CONNECT TCP tunnels, keyed by stream ID.
-    pub tcp_tunnels: FxHashMap<u64, TcpTunnel>,
+    /// Request streams whose initial HEADERS were dispatched, with their Datagram semantics.
+    pub(crate) request_datagrams: FxHashMap<u64, bool>,
+    pub(crate) streams: streams::Streams,
     /// Bounded to known TCP streams; deferred parsing work after a read budget.
     pub(crate) tcp_read_resumes: FxHashSet<u64>,
-    /// CONNECT-UDP streams waiting for asynchronous target setup.
-    pub(crate) pending_udp_tunnels: FxHashMap<u64, PendingUdpTunnel>,
-    /// Active UDP tunnels, keyed by stream ID.
-    pub udp_tunnels: FxHashMap<u64, UdpTunnel>,
-    /// Active IP tunnels, keyed by stream ID.
-    pub ip_tunnels: FxHashMap<u64, IpTunnel>,
-    /// CONNECT-IP response attempts waiting for stream capacity. Addresses
-    /// are not reserved while blocked, so dropping this state leaks no lease.
-    pub(crate) pending_ip_responses: FxHashMap<u64, std::time::Instant>,
-    /// Streams whose CONNECT is waiting on credential verification.
-    ///
-    /// Request-body bytes for these streams are deliberately left unread in
-    /// quiche, so an unauthenticated caller cannot make the server buffer
-    /// anything; stream flow control bounds them until the tunnel exists.
-    pub(crate) awaiting_auth: FxHashMap<u64, AwaitingAuth>,
     /// Absolute deadline for a Basic connection to authenticate once.
     pub(crate) first_auth_deadline: Option<std::time::Instant>,
     /// One constant-time memory budget shared by every early CONNECT-UDP
@@ -309,15 +297,9 @@ impl ClientConnection {
             quic,
             h3: None,
             pending_error_responses: PendingErrorResponses::default(),
-            request_headers_seen: FxHashSet::default(),
-            pending_tcp_tunnels: FxHashMap::default(),
-            tcp_tunnels: FxHashMap::default(),
+            request_datagrams: FxHashMap::default(),
             tcp_read_resumes: FxHashSet::default(),
-            pending_udp_tunnels: FxHashMap::default(),
-            pending_ip_responses: FxHashMap::default(),
-            udp_tunnels: FxHashMap::default(),
-            ip_tunnels: FxHashMap::default(),
-            awaiting_auth: FxHashMap::default(),
+            streams: streams::Streams::default(),
             first_auth_deadline: None,
             early_udp_budget: EarlyUdpBudget::default(),
             index,
@@ -329,6 +311,34 @@ impl ClientConnection {
             metrics,
             published_tunnels: [0; 3],
         }
+    }
+
+    pub(crate) fn native_input(&self, id: u64) -> datagram_input::Input {
+        use datagram_input::Association;
+        let association = match self.request_datagrams.get(&id) {
+            None => Association::Unknown,
+            Some(_) if self.quic.stream_finished(id) => Association::Closed,
+            Some(_) if self.pending_error_responses.contains(id) => Association::Ordinary,
+            Some(supports) => match self.streams.phase(&id) {
+                Some(streams::Phase::Udp | streams::Phase::Ip)
+                    if self.capsule_streams.contains_key(&id) =>
+                {
+                    Association::Active
+                }
+                Some(
+                    streams::Phase::Authorizing
+                    | streams::Phase::ConnectingUdp
+                    | streams::Phase::AwaitingIpResponse,
+                ) if *supports => Association::Pending,
+                Some(
+                    streams::Phase::Tcp
+                    | streams::Phase::ConnectingTcp
+                    | streams::Phase::Authorizing,
+                ) => Association::Ordinary,
+                _ => Association::Closed,
+            },
+        };
+        association.native(association == Association::Active && self.quic.stream_readable(id))
     }
 
     pub(crate) fn source_ip(&self) -> std::net::IpAddr {
@@ -349,10 +359,10 @@ impl ClientConnection {
         stream_id: u64,
         payload: &[u8],
     ) -> EarlyUdpDatagramResult {
-        let pending_setup = self.pending_udp_tunnels.contains_key(&stream_id);
+        let pending_setup = self.streams.get::<PendingUdpTunnel>(&stream_id).is_some();
         let pending_auth = self
-            .awaiting_auth
-            .get(&stream_id)
+            .streams
+            .get::<AwaitingAuth>(&stream_id)
             .is_some_and(AwaitingAuth::accepts_early_udp_datagrams);
         if !pending_setup && !pending_auth {
             // Keep unknown-stream floods on the same constant-time path they
@@ -361,7 +371,7 @@ impl ClientConnection {
             return EarlyUdpDatagramResult::UnknownTunnel;
         }
 
-        if let Some(tunnel) = self.pending_udp_tunnels.get_mut(&stream_id) {
+        if let Some(tunnel) = self.streams.get_mut::<PendingUdpTunnel>(&stream_id) {
             return if tunnel.buffer_early_datagram(payload) {
                 EarlyUdpDatagramResult::Buffered
             } else {
@@ -369,7 +379,7 @@ impl ClientConnection {
             };
         }
 
-        if let Some(awaiting) = self.awaiting_auth.get_mut(&stream_id)
+        if let Some(awaiting) = self.streams.get_mut::<AwaitingAuth>(&stream_id)
             && let Some(buffered) = awaiting.buffer_early_udp_datagram(payload)
         {
             return if buffered {
@@ -390,7 +400,7 @@ impl ClientConnection {
             return false;
         }
         self.first_auth_deadline = None;
-        self.awaiting_auth.clear();
+        self.streams.retain::<AwaitingAuth>(|_, _| false);
         let _ = self.quic.close(false, 0, b"");
         true
     }
@@ -418,20 +428,15 @@ impl ClientConnection {
     /// Total active/connecting tunnels and rejected requests awaiting output.
     /// Pending errors still occupy admission capacity until sent or cancelled.
     pub fn tunnel_count(&self) -> usize {
-        self.pending_tcp_tunnels.len()
-            + self.tcp_tunnels.len()
-            + self.pending_udp_tunnels.len()
-            + self.udp_tunnels.len()
-            + self.ip_tunnels.len()
-            + self.pending_ip_responses.len()
-            + self.pending_error_responses.len()
+        self.streams.tunnel_count() + self.pending_error_responses.len()
     }
 
     /// Use finer deadline wakeups only for TCP-only connections. A pending
     /// non-TCP setup or authentication retains ordinary datagram scheduling.
     pub(crate) fn uses_precise_tcp_pacing(&self) -> bool {
-        let tcp = self.tcp_tunnels.len() + self.pending_tcp_tunnels.len();
-        tcp != 0 && tcp == self.tunnel_count() && self.awaiting_auth.is_empty()
+        let tcp =
+            self.streams.rows::<TcpTunnel>().len() + self.streams.rows::<PendingTcpTunnel>().len();
+        tcp != 0 && tcp == self.tunnel_count() && self.streams.rows::<AwaitingAuth>().is_empty()
     }
 
     /// Publish tunnel gauges once after this connection's event-loop work.
@@ -443,9 +448,9 @@ impl ClientConnection {
             return;
         }
         let current = [
-            self.tcp_tunnels.len(),
-            self.udp_tunnels.len(),
-            self.ip_tunnels.len(),
+            self.streams.rows::<TcpTunnel>().len(),
+            self.streams.rows::<UdpTunnel>().len(),
+            self.streams.rows::<IpTunnel>().len(),
         ];
         self.metrics.update_tunnels(self.published_tunnels, current);
         self.published_tunnels = current;

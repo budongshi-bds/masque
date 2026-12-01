@@ -2,6 +2,8 @@ pub use masque_wire::{capsule, datagram, ip_packet, uri, varint};
 
 pub mod address_pool;
 mod admission;
+pub(crate) use std::collections::hash_map::RandomState as AdmissionHash;
+pub(crate) use std::sync as shared_sync;
 pub mod auth;
 pub mod client_identity;
 pub mod config;
@@ -21,3 +23,7 @@ pub mod server;
 mod systemd;
 pub mod tun;
 pub mod tunnel;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;

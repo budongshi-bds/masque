@@ -3,6 +3,8 @@
 // Allocates individual host addresses from configured CIDR ranges and
 // returns them to the pool when tunnels are torn down.
 
+mod cursor;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -282,16 +284,9 @@ impl AddressPool {
         let mut checked = 0u64;
 
         while checked < max_iter {
-            if self.v6_next > host_mask {
-                self.v6_next = 2;
-            }
-
-            let addr = Ipv6Addr::from(net_bits | self.v6_next);
-            self.v6_next = if self.v6_next == host_mask {
-                2
-            } else {
-                self.v6_next + 1
-            };
+            let (host, next) = cursor::next_v6(self.v6_next, host_mask);
+            self.v6_next = next;
+            let addr = Ipv6Addr::from(net_bits | host);
             checked += 1;
 
             let ip = IpAddr::V6(addr);

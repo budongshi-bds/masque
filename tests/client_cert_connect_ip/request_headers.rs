@@ -13,7 +13,7 @@ fn fixture(auth: bool) -> (TestEnv, Client, std::net::TcpListener) {
     if auth {
         config.listeners[0].auth.mode = AuthMode::Basic;
         config.listeners[0].auth.username = "test".into();
-        config.listeners[0].auth.password_hash = "$argon2id$v=19$m=19456,t=2,p=1$1xNVXhqKU7jJ6cqTBJKphQ$GXXAINVTW1qhloFtN1IR8lSr7pI7QEY79fq4K6d8scQ".into();
+        config.listeners[0].auth.password_hash = support::fast_test_password_hash(b"test-password");
     }
     config.server.max_tunnels_per_connection = 1;
     config.tcp_proxy.enabled = true;

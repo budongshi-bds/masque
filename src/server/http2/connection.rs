@@ -206,20 +206,7 @@ pub(super) async fn serve(
                 // Keep polling below, but bound even a blocked transport flush.
                 connection.abrupt_shutdown(Reason::NO_ERROR);
             }
-            _ = poll_fn(|cx| {
-                if first_auth
-                    .as_deref()
-                    .is_none_or(|auth| auth.verified.load(Ordering::Acquire))
-                {
-                    first_auth_sleep = None;
-                    return Poll::Pending;
-                }
-                first_auth_sleep
-                    .as_mut()
-                    .expect("guarded by first_auth_sleep.is_some()")
-                    .as_mut()
-                    .poll(cx)
-            }), if !draining && first_auth_sleep.is_some() => {
+            _ = poll_fn(|cx| poll_first_auth(first_auth.as_deref(), &mut first_auth_sleep, cx)), if !draining && first_auth_sleep.is_some() => {
                 first_auth_sleep = None;
                 // A request task may have authenticated since the timer was armed.
                 if first_auth.as_deref().is_some_and(|auth| !auth.verified.load(Ordering::Acquire)) {
@@ -278,6 +265,22 @@ pub(super) async fn serve(
 struct FirstAuth {
     deadline: tokio::time::Instant,
     verified: AtomicBool,
+}
+
+fn poll_first_auth(
+    auth: Option<&FirstAuth>,
+    sleep: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<()> {
+    if auth.is_none_or(|auth| auth.verified.load(Ordering::Acquire)) {
+        *sleep = None;
+        return Poll::Pending;
+    }
+    sleep
+        .as_mut()
+        .expect("enabled first-auth timer")
+        .as_mut()
+        .poll(cx)
 }
 
 struct RequestAdmission {
@@ -368,5 +371,47 @@ async fn handle_request(
     };
     if let Err(error) = result {
         debug!(stream_id, %error, "HTTP/2 tunnel closed with an error");
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_auth_decision_observes_completion_between_wakeup_and_poll() {
+        for authenticated in [false, true] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let auth = FirstAuth {
+                deadline,
+                verified: AtomicBool::new(false),
+            };
+            let mut sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
+            let count = Arc::new(CountingWaker::default());
+            let waker = Waker::from(Arc::clone(&count));
+            let poll = |sleep: &mut _| {
+                poll_first_auth(Some(&auth), sleep, &mut Context::from_waker(&waker))
+            };
+            assert!(poll(&mut sleep).is_pending());
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert!(poll(&mut sleep).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(count.0.load(Ordering::Relaxed) > 0);
+            auth.verified.store(authenticated, Ordering::Release);
+            assert_eq!(poll(&mut sleep).is_pending(), authenticated);
+            assert_eq!(sleep.is_none(), authenticated);
+        }
     }
 }

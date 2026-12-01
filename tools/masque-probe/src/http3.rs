@@ -909,3 +909,30 @@ fn quic_close_detail(connection: &quiche::Connection) -> String {
     }
     "QUIC connection closed without an error reason".into()
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod interface_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires IPv4/IPv6 loopback and permission to bind the socket to an interface"]
+    fn binds_loopback_for_both_address_families() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(address).unwrap();
+            let peer = socket.local_addr().unwrap();
+            bind_socket_to_interface(&socket, peer, interface).unwrap();
+            socket.send_to(b"ok", peer).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut data = [0; 2];
+            assert_eq!(socket.recv(&mut data).unwrap(), 2);
+            assert_eq!(&data, b"ok");
+        }
+    }
+}

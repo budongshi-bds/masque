@@ -600,3 +600,19 @@ mod routing_tests {
         assert!(!has_safe_routing(&[]));
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(42)]
+fn production_ip_header_projection() {
+    let bytes: [u8; 40] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let packet = &bytes[..len];
+    if let Ok(info) = parse(packet) {
+        assert_eq!(src_addr(packet), Ok(info.src));
+        assert_eq!(dst_addr(packet), Ok(info.dst));
+        assert_eq!(info.version, bytes[0] >> 4);
+        assert!(len >= if info.version == 4 { 20 } else { 40 });
+    }
+}

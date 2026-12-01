@@ -68,11 +68,17 @@ async fn assert_reusable(addr: std::net::SocketAddr) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_ip_setup_expires_and_releases_lease_and_slot() {
     let files = TestFiles::new();
-    let mut config = basic_config(&files);
+    let mut config = http2_config(&files);
+    config.listeners[0].auth.enabled = true;
+    config.listeners[0].auth.users = vec![BasicUser {
+        username: "audit".into(),
+        password_hash: support::fast_test_password_hash(b"audit-test-secret"),
+    }];
     config.ip_proxy.enabled = true;
     config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
     config.ip_proxy.ipv6_pool.clear();
     config.server.idle_timeout_secs = 1;
+    config.server.http2_connection_idle_timeout_secs = Some(10);
     config.server.max_tunnels_per_connection = 1;
     let (addr, server_task) = spawn_http2_config(config).await;
     for window in [0, 1] {

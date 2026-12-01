@@ -1,0 +1,87 @@
+theory Authorization
+begin
+
+/* A symbolic token minted for a source/listener/CID tuple is reusable.
+   The listener-derived Initial registry slot is linear while reserved. */
+rule Request:
+  [ Fr(~source), Fr(~listener), Fr(~cid) ]
+  --[ Mint(~source,~listener,~cid) ]->
+  [ !Issued(~source,~listener,~cid), Slot(~listener,~cid) ]
+
+rule Present:
+  [ !Issued(source,listener,cid), Slot(listener,cid) ]
+  --[ Admit(source,listener,cid) ]-> [ Occupied(listener,cid) ]
+
+rule PresentAgain:
+  [ !Issued(source,listener,cid), Occupied(listener,cid) ]
+  --[ RepeatedPresentation(source,listener,cid) ]-> [ Occupied(listener,cid) ]
+
+/* Generation publication, observation and resource release are distinct. */
+rule Establish:
+  [ Fr(~conn), Fr(~gen) ] --[ Authenticated(~conn,~gen) ]->
+  [ Live(~conn,~gen) ]
+
+rule Publish:
+  [ Live(conn,gen), Fr(~fresh) ] --[ Published(conn,~fresh) ]->
+  [ PendingObservation(conn,gen,~fresh) ]
+
+rule Observe:
+  [ PendingObservation(conn,gen,fresh) ] --[ Observed(conn,fresh) ]->
+  [ Stopped(conn,fresh) ]
+
+rule Release:
+  [ Stopped(conn,fresh) ] --[ Released(conn,fresh) ]-> []
+
+/* Handshake completion, verification of CertificateVerify and the TLS
+   session namespace are trusted TLS events, not implementations of TLS. */
+rule StartTls:
+  [ Fr(~ctx), Fr(~cert), Fr(~key) ] --[ CurrentEch(~ctx,~key) ]->
+  [ Epoch(~ctx,~cert,~key), !ActiveEch(~ctx,~key), !Client(~cert) ]
+
+/* Abstract replacement of a TLS context at startup/restart. ECH keys are
+   retained on SIGHUP. Client membership is fixed in this rule set. */
+rule RotateTls:
+  [ Epoch(ctx,cert,key), Fr(~fresh), Fr(~newkey) ]
+  --[ Rotation(ctx,~fresh), CurrentEch(~fresh,~newkey) ]-> [ Epoch(~fresh,cert,~newkey), !ActiveEch(~fresh,~newkey), Previous(~fresh,key) ]
+
+rule FullHandshake:
+  [ Epoch(ctx,cert,key), !Client(cert), Fr(~conn) ]
+  --[ CertificateVerified(~conn,cert), IssuedTicket(~conn,ctx) ]->
+  [ Epoch(ctx,cert,key), !Ticket(~conn,ctx), Session(~conn,'complete') ]
+
+rule Resume:
+  [ Epoch(ctx,cert,key), !Ticket(original,ctx), Fr(~conn) ]
+  --[ Resumed(original,ctx) ]->
+  [ Epoch(ctx,cert,key), Session(~conn,'complete') ]
+
+rule Early:
+  [ Fr(~conn) ] --> [ Session(~conn,'early') ]
+
+rule Dispatch:
+  [ Session(conn,'complete') ] --[ Dispatch(conn,'complete') ]-> []
+
+rule RetryEch:
+  [ Epoch(ctx,cert,key), !ActiveEch(ctx,key) ] --[ RetryConfig(ctx,key) ]-> [ Epoch(ctx,cert,key) ]
+
+rule AcceptPreviousEch:
+  [ Epoch(ctx,cert,key), Previous(ctx,old) ] --[ GraceKey(ctx,old) ]->
+  [ Epoch(ctx,cert,key), Previous(ctx,old) ]
+
+lemma tls_reachable: exists-trace
+  "Ex c g #i #j #k. IssuedTicket(c,g)@i & Resumed(c,g)@j & Dispatch(c,'complete')@k"
+lemma tls_epoch: "All c g #i. Resumed(c,g)@i ==> Ex #j. IssuedTicket(c,g)@j & #j < #i"
+lemma no_early_dispatch: "All c phase #i. Dispatch(c,phase)@i ==> phase = 'complete'"
+lemma ech_reachable: exists-trace
+  "Ex g old fresh #i #j. GraceKey(g,old)@i & RetryConfig(g,fresh)@j & not (old = fresh)"
+lemma active_retry: "All g key #i. RetryConfig(g,key)@i ==> Ex #j. CurrentEch(g,key)@j"
+
+lemma admission_reachable: exists-trace
+  "Ex s l c #i. Admit(s,l,c)@i"
+lemma repeat_reachable: exists-trace
+  "Ex s l c #i #j. Admit(s,l,c)@i & RepeatedPresentation(s,l,c)@j & #i < #j"
+lemma binding: "All s l c #i. Admit(s,l,c)@i ==> Ex #j. Mint(s,l,c)@j & #j < #i"
+lemma unique_live_slot: "All s t l c #i #j. Admit(s,l,c)@i & Admit(t,l,c)@j ==> #i = #j"
+lemma release_reachable: exists-trace
+  "Ex c g #i. Released(c,g)@i"
+lemma observed_before_release: "All c g #i. Released(c,g)@i ==> Ex #j. Observed(c,g)@j & #j < #i"
+end

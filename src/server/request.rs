@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use quiche::h3::NameValue;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthPrecheck, BasicCredential, SharedBasicAuthenticator};
@@ -60,7 +59,7 @@ impl PendingConnectSetups {
 ///
 /// An empty `protocol` never matches, however the list is configured, because
 /// that is a standard CONNECT and belongs to the TCP path.
-fn accepts_connect_ip(configured: &[String], protocol: &[u8]) -> bool {
+pub(super) fn accepts_connect_ip(configured: &[String], protocol: &[u8]) -> bool {
     !protocol.is_empty()
         && configured
             .iter()
@@ -130,7 +129,6 @@ pub(super) fn prepare_connect_ip(
 /// Shared request dependencies passed together to keep dispatch APIs focused.
 pub(super) struct RequestContext<'a> {
     pub(super) metrics: &'a crate::metrics::ShardMetrics,
-    pub(super) config: &'a ServerConfig,
     pub(super) shared: &'a super::Shared,
     pub(super) auth: Option<&'a SharedBasicAuthenticator>,
     pub(super) first_auth_deadline: &'a mut Option<std::time::Instant>,
@@ -143,13 +141,11 @@ impl Shard {
         quic: &mut crate::connection::ServerQuic,
         pending_errors: &mut crate::connection::PendingErrorResponses,
         stream_id: u64,
-        headers: &[quiche::h3::Header],
+        headers: Option<(RequestHeaders<'_>, Option<ConnectRequest>)>,
         context: &mut RequestContext<'_>,
         pending: &mut PendingConnectSetups,
     ) -> Option<PendingAuth> {
-        let Some(headers) =
-            RequestHeaders::parse(headers.iter().map(|header| (header.name(), header.value())))
-        else {
+        let Some((headers, request)) = headers else {
             let code = quiche::h3::WireErrorCode::MessageError as u64;
             let _ = quic.stream_shutdown(stream_id, quiche::Shutdown::Read, code);
             let _ = quic.stream_shutdown(stream_id, quiche::Shutdown::Write, code);
@@ -157,7 +153,6 @@ impl Shard {
         };
         let method = headers.method.unwrap_or_default();
         let path = headers.path.unwrap_or_default();
-        let scheme = headers.scheme.unwrap_or_default();
         let protocol = headers.protocol.unwrap_or_default();
         let authority = headers.authority.unwrap_or_default();
 
@@ -173,9 +168,7 @@ impl Shard {
         // Authenticate supported proxy requests before parsing their target
         // or allocating any tunnel resources. Duplicate credentials are
         // rejected rather than choosing one ambiguously.
-        if let Some(request) =
-            classify_connect_request(method, protocol, authority, path, scheme, context.config)
-        {
+        if let Some(request) = request {
             let Some(auth) = context.auth else {
                 Self::dispatch_connect(
                     h3,
@@ -350,6 +343,39 @@ mod tests {
 
     fn defaults() -> Vec<String> {
         IpProxySection::default().connect_protocols
+    }
+
+    #[test]
+    fn datagram_requests_use_enabled_proxy_semantics() {
+        use super::{ConnectRequest, classify_connect_request};
+        use crate::config::ServerConfig;
+        let mut config = ServerConfig::default();
+        for udp in [false, true] {
+            for ip in [false, true] {
+                config.udp_proxy.enabled = udp;
+                config.ip_proxy.enabled = ip;
+                let classify = |token| {
+                    classify_connect_request(
+                        b"CONNECT",
+                        token,
+                        b"example.org",
+                        b"/",
+                        b"https",
+                        &config,
+                    )
+                };
+                assert_eq!(
+                    matches!(classify(b"connect-udp"), Some(ConnectRequest::Udp { .. })),
+                    udp
+                );
+                for token in [b"connect-ip".as_slice(), b"cf-connect-ip"] {
+                    assert_eq!(
+                        matches!(classify(token), Some(ConnectRequest::Ip { .. })),
+                        ip
+                    );
+                }
+            }
+        }
     }
 
     #[test]

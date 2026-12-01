@@ -55,8 +55,19 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
 
+      - name: Run Tier 1 quality gates
+        run: |
+          rustup component add clippy rustfmt
+          scripts/check.sh quality
+
       - name: Test
         run: cargo test --workspace --release --locked
+
+  formal:
+    needs: verify
+    uses: ./.github/workflows/formal-verification.yml
+    with:
+      revision: ${{ needs.verify.outputs.sha }}
 
   build:
     name: Build Linux ${{ matrix.arch }}
@@ -105,7 +116,8 @@ jobs:
           if [[ -n "$RELEASE_TAG" ]]; then
             export VERSION="${RELEASE_TAG#v}"
           else
-            export VERSION="$(git rev-parse --short=12 HEAD)"
+            VERSION="$(git rev-parse --short=12 HEAD)"
+            export VERSION
           fi
           scripts/package-linux.sh
           SKIP_BUILD=1 scripts/package-probe.sh
@@ -116,6 +128,42 @@ jobs:
           name: masque-server-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+
+  packaged-network:
+    name: Test packaged musl binaries on ${{ matrix.arch }}
+    needs: [verify, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: masque-server-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/archives
+      - name: Verify and exercise the packaged executables
+        run: |
+          cd "$RUNNER_TEMP/archives"
+          sha256sum --check ./*.sha256
+          mkdir "$RUNNER_TEMP/packaged"
+          for command in masque-server masque-probe; do
+            prefix="$command"
+            if [[ "$command" == masque-server ]]; then prefix=masque; fi
+            tar -xzf "$prefix"-v*.tar.gz --wildcards --strip-components=2 -C "$RUNNER_TEMP/packaged" "*/bin/$command"
+            readelf -l "$RUNNER_TEMP/packaged/$command" > program-headers
+            if grep -q INTERP program-headers; then exit 1; fi
+          done
+          cd "$GITHUB_WORKSPACE"
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          for offload in 0 1; do
+            sudo env MASQUE_IP_TEST_TUN_OFFLOAD="$offload" MASQUE_TEST_BIN_DIR="$RUNNER_TEMP/packaged" tests/connect-ip-policy.sh
+          done
 
   build-probe-macos:
     name: Build macOS probe ${{ matrix.arch }}
@@ -160,7 +208,8 @@ jobs:
           if [[ -n "$RELEASE_TAG" ]]; then
             export VERSION="${RELEASE_TAG#v}"
           else
-            export VERSION="$(git rev-parse --short=12 HEAD)"
+            VERSION="$(git rev-parse --short=12 HEAD)"
+            export VERSION
           fi
           scripts/package-probe.sh
           if [[ "$ARCH" == aarch64 ]]; then
@@ -201,7 +250,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: needs.verify.outputs.release_tag != ''
-    needs: [verify, build, build-probe-macos, build-ops]
+    needs: [verify, formal, build, packaged-network, build-probe-macos, build-ops]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

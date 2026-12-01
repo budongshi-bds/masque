@@ -1,5 +1,8 @@
 //! HTTP/3 packet ingress, connection IDs, and timer scheduling.
 
+use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::tcp::TcpTunnel;
+use crate::tunnel::udp::UdpTunnel;
 use std::sync::atomic::Ordering;
 
 use super::*;
@@ -649,7 +652,7 @@ impl Shard {
             loop {
                 match h3.poll(&mut client.quic) {
                     Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
-                        if client.request_headers_seen.contains(&stream_id) {
+                        if client.request_datagrams.contains_key(&stream_id) {
                             // Later HEADERS are trailers. Pseudo-headers here
                             // are malformed and must never start another CONNECT.
                             if list.iter().any(|header| header.name().starts_with(b":")) {
@@ -664,19 +667,17 @@ impl Shard {
                                     quiche::Shutdown::Write,
                                     code,
                                 );
-                                client
-                                    .pending_error_responses
-                                    .cancel(&mut client.quic, stream_id);
-                                client.awaiting_auth.remove(&stream_id);
-                                client.pending_tcp_tunnels.remove(&stream_id);
-                                client.tcp_tunnels.remove(&stream_id);
+                                client.pending_error_responses.remove(stream_id);
+                                client.streams.remove::<AwaitingAuth>(&stream_id);
+                                client.streams.remove::<PendingTcpTunnel>(&stream_id);
+                                client.streams.remove::<TcpTunnel>(&stream_id);
                                 client.tcp_read_resumes.remove(&stream_id);
-                                client.pending_udp_tunnels.remove(&stream_id);
-                                client.udp_tunnels.remove(&stream_id);
-                                client.pending_ip_responses.remove(&stream_id);
+                                client.streams.remove::<PendingUdpTunnel>(&stream_id);
+                                client.streams.remove::<UdpTunnel>(&stream_id);
+                                client.streams.remove::<Instant>(&stream_id);
                                 pending_setups.ip.retain(|id| *id != stream_id);
                                 closed_capsule_streams.push(stream_id);
-                                if client.ip_tunnels.contains_key(&stream_id) {
+                                if client.streams.get::<IpTunnel>(&stream_id).is_some() {
                                     closed_ip_streams.push(stream_id);
                                 }
                             }
@@ -687,11 +688,11 @@ impl Shard {
                         }
                         // QUIC bounds concurrent streams. Retire completed
                         // entries before enforcing the fixed upper bound.
-                        if client.request_headers_seen.len() >= MAX_QUIC_STREAMS_BIDI as usize {
+                        if client.request_datagrams.len() >= MAX_QUIC_STREAMS_BIDI as usize {
                             client
-                                .request_headers_seen
-                                .retain(|id| !client.quic.stream_closed(*id));
-                            if client.request_headers_seen.len() >= MAX_QUIC_STREAMS_BIDI as usize {
+                                .request_datagrams
+                                .retain(|id, _| !client.quic.stream_closed(*id));
+                            if client.request_datagrams.len() >= MAX_QUIC_STREAMS_BIDI as usize {
                                 let code = quiche::h3::WireErrorCode::ExcessiveLoad as u64;
                                 let _ = client.quic.stream_shutdown(
                                     stream_id,
@@ -706,13 +707,33 @@ impl Shard {
                                 continue;
                             }
                         }
-                        client.request_headers_seen.insert(stream_id);
+                        let headers = super::request_headers::RequestHeaders::parse(
+                            list.iter().map(|header| (header.name(), header.value())),
+                        );
+                        let headers = headers.map(|h| {
+                            let request = super::request::classify_connect_request(
+                                h.method.unwrap_or_default(),
+                                h.protocol.unwrap_or_default(),
+                                h.authority.unwrap_or_default(),
+                                h.path.unwrap_or_default(),
+                                h.scheme.unwrap_or_default(),
+                                &self.config,
+                            );
+                            (h, request)
+                        });
+                        let supports = matches!(
+                            &headers,
+                            Some((
+                                _,
+                                Some(ConnectRequest::Udp { .. } | ConnectRequest::Ip { .. })
+                            ))
+                        );
+                        client.request_datagrams.insert(stream_id, supports);
                         let tcp_setup_count = pending_setups.tcp.len();
                         let udp_setup_count = pending_setups.udp.len();
                         let mut request_context = RequestContext {
                             shared: &self.shared,
                             metrics: &self.metrics,
-                            config: &self.config,
                             auth: self.auth.as_deref(),
                             first_auth_deadline: &mut client.first_auth_deadline,
                         };
@@ -721,11 +742,13 @@ impl Shard {
                             &mut client.quic,
                             &mut client.pending_error_responses,
                             stream_id,
-                            &list,
+                            headers,
                             &mut request_context,
                             &mut pending_setups,
                         ) {
-                            if client.awaiting_auth.len() >= MAX_PENDING_AUTH_PER_CONNECTION {
+                            if client.streams.rows::<AwaitingAuth>().len()
+                                >= MAX_PENDING_AUTH_PER_CONNECTION
+                            {
                                 warn!(
                                     stream_id,
                                     "too many CONNECT requests awaiting authorization"
@@ -739,7 +762,7 @@ impl Shard {
                             } else {
                                 let connect_udp =
                                     matches!(&pending.request, ConnectRequest::Udp { .. });
-                                client.awaiting_auth.insert(
+                                client.streams.insert(
                                     stream_id,
                                     AwaitingAuth::new(connect_udp, client.early_udp_budget.clone()),
                                 );
@@ -750,7 +773,7 @@ impl Shard {
                             debug_assert_eq!(pending_setups.tcp.len(), tcp_setup_count + 1);
                             debug_assert_eq!(pending_setups.tcp.last().unwrap().0, stream_id);
                             client
-                                .pending_tcp_tunnels
+                                .streams
                                 .insert(stream_id, PendingTcpTunnel::staging(stream_id));
                         }
                         if pending_setups.udp.len() > udp_setup_count {
@@ -758,29 +781,28 @@ impl Shard {
                             let (pending_stream, _, header) =
                                 pending_setups.udp.last().expect("one UDP setup added");
                             debug_assert_eq!(*pending_stream, stream_id);
-                            client.pending_udp_tunnels.insert(
+                            client.streams.insert(
                                 stream_id,
                                 PendingUdpTunnel::new(*header, client.early_udp_budget.clone()),
                             );
                         }
                     }
                     Ok((stream_id, quiche::h3::Event::Data)) => {
-                        if !client.pending_tcp_tunnels.contains_key(&stream_id)
-                            && !client.tcp_tunnels.contains_key(&stream_id)
+                        if !client.streams.get::<PendingTcpTunnel>(&stream_id).is_some()
+                            && !client.streams.get::<TcpTunnel>(&stream_id).is_some()
                         {
                             client.capsule_readable.insert(stream_id);
                         }
                         // Unread until the CONNECT is authorized, so a caller
                         // that never authenticates buffers nothing here.
-                        if client.awaiting_auth.contains_key(&stream_id) {
+                        if client.streams.get::<AwaitingAuth>(&stream_id).is_some() {
                             continue;
                         }
                         if Self::relay_tcp_request_body(
                             h3,
                             &mut client.quic,
                             stream_id,
-                            &mut client.pending_tcp_tunnels,
-                            &mut client.tcp_tunnels,
+                            &mut client.streams,
                             &mut self.tcp_body_scratch,
                         )
                         .is_err()
@@ -788,25 +810,25 @@ impl Shard {
                             failed_tcp_streams.push(stream_id);
                         } else if client.quic.stream_readable(stream_id)
                             && (client
-                                .tcp_tunnels
-                                .get(&stream_id)
+                                .streams
+                                .get::<TcpTunnel>(&stream_id)
                                 .is_some_and(|t| t.client_capacity() > 0)
                                 || client
-                                    .pending_tcp_tunnels
-                                    .get(&stream_id)
+                                    .streams
+                                    .get::<PendingTcpTunnel>(&stream_id)
                                     .is_some_and(|t| t.client_capacity() > 0))
                         {
                             client.tcp_read_resumes.insert(stream_id);
                         }
                     }
                     Ok((stream_id, quiche::h3::Event::Finished)) => {
-                        client.request_headers_seen.remove(&stream_id);
+                        client.request_datagrams.remove(&stream_id);
                         client.tcp_read_resumes.remove(&stream_id);
                         if client.capsule_streams.contains_key(&stream_id) {
                             finished_capsule_streams.push(stream_id);
                             continue;
                         }
-                        if let Some(finished) = client.awaiting_auth.get_mut(&stream_id) {
+                        if let Some(finished) = client.streams.get_mut::<AwaitingAuth>(&stream_id) {
                             finished.client_finished = true;
                             continue;
                         }
@@ -814,51 +836,72 @@ impl Shard {
                         // setup, or a flow-control-blocked response. Setup
                         // schedules a body read even if no DATA event remains,
                         // and QUIC retains EOF until that read can run.
-                        if client.pending_udp_tunnels.contains_key(&stream_id)
-                            || client.pending_ip_responses.contains_key(&stream_id)
+                        if client.streams.get::<PendingUdpTunnel>(&stream_id).is_some()
+                            || client.streams.get::<Instant>(&stream_id).is_some()
                             || pending_setups.ip.contains(&stream_id)
                         {
                             continue;
                         }
                         closed_capsule_streams.push(stream_id);
-                        if let Some(tunnel) = client.pending_tcp_tunnels.get_mut(&stream_id) {
+                        if let Some(tunnel) = client.streams.get_mut::<PendingTcpTunnel>(&stream_id)
+                        {
                             tunnel.client_finished = true;
                             tunnel.last_activity = Instant::now();
                         }
-                        if let Some(tunnel) = client.tcp_tunnels.get_mut(&stream_id) {
+                        if let Some(tunnel) = client.streams.get_mut::<TcpTunnel>(&stream_id) {
                             tunnel.finish_client();
                         }
                         // Stream closed by client — remove tunnel if any.
-                        if client.udp_tunnels.remove(&stream_id).is_some() {
+                        if client.streams.remove::<UdpTunnel>(&stream_id).is_some() {
                             info!(stream_id, "UDP tunnel closed by client");
                         }
-                        if client.ip_tunnels.contains_key(&stream_id) {
+                        if client.streams.get::<IpTunnel>(&stream_id).is_some() {
                             closed_ip_streams.push(stream_id);
                         }
                     }
                     Ok((stream_id, quiche::h3::Event::Reset { .. })) => {
-                        client.request_headers_seen.remove(&stream_id);
-                        client
-                            .pending_error_responses
-                            .cancel(&mut client.quic, stream_id);
+                        client.request_datagrams.remove(&stream_id);
+                        pending_setups.ip.retain(|id| *id != stream_id);
+                        client.pending_error_responses.remove(stream_id);
+                        // A TCP response FIN already queued for transmission must
+                        // still be delivered, including retransmissions after loss.
+                        let finished = client
+                            .streams
+                            .get::<TcpTunnel>(&stream_id)
+                            .is_some_and(|tunnel| tunnel.response_finished);
+                        if !finished {
+                            let _ = client.quic.stream_shutdown(
+                                stream_id,
+                                quiche::Shutdown::Write,
+                                quiche::h3::WireErrorCode::RequestCancelled as u64,
+                            );
+                        }
                         client.tcp_read_resumes.remove(&stream_id);
-                        client.pending_ip_responses.remove(&stream_id);
+                        client.streams.remove::<Instant>(&stream_id);
                         closed_capsule_streams.push(stream_id);
                         // A late verification result for this stream is moot.
-                        client.awaiting_auth.remove(&stream_id);
-                        if client.pending_tcp_tunnels.remove(&stream_id).is_some() {
+                        client.streams.remove::<AwaitingAuth>(&stream_id);
+                        if client
+                            .streams
+                            .remove::<PendingTcpTunnel>(&stream_id)
+                            .is_some()
+                        {
                             info!(stream_id, "pending TCP tunnel reset by client");
                         }
-                        if client.tcp_tunnels.remove(&stream_id).is_some() {
+                        if client.streams.remove::<TcpTunnel>(&stream_id).is_some() {
                             info!(stream_id, "TCP tunnel reset by client");
                         }
-                        if client.pending_udp_tunnels.remove(&stream_id).is_some() {
+                        if client
+                            .streams
+                            .remove::<PendingUdpTunnel>(&stream_id)
+                            .is_some()
+                        {
                             info!(stream_id, "pending UDP tunnel reset by client");
                         }
-                        if client.udp_tunnels.remove(&stream_id).is_some() {
+                        if client.streams.remove::<UdpTunnel>(&stream_id).is_some() {
                             info!(stream_id, "UDP tunnel reset by client");
                         }
-                        if client.ip_tunnels.contains_key(&stream_id) {
+                        if client.streams.get::<IpTunnel>(&stream_id).is_some() {
                             closed_ip_streams.push(stream_id);
                         }
                     }

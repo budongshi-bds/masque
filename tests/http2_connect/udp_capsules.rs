@@ -265,7 +265,8 @@ async fn large_unknown_udp_capsules_are_skipped_across_flow_control_windows() {
         let wire = wire_fixtures::ignored_capsules_then_datagram(&payload);
         // Fragment the type/length header byte-by-byte, then split values and
         // capsule boundaries across DATA frames and many receive windows.
-        for chunk in wire[..16].chunks(1).chain(wire[16..].chunks(997)) {
+        let seed = (marker == 0x77).then_some(0x00a5_7e17);
+        for chunk in wire_fixtures::fragments(&wire, seed) {
             request_body
                 .send_data(Bytes::copy_from_slice(chunk), false)
                 .unwrap();

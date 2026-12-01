@@ -119,7 +119,7 @@ impl Shard {
             let Some(cancelled) = self
                 .connections
                 .get(&conn_idx)
-                .and_then(|client| client.awaiting_auth.get(&stream_id))
+                .and_then(|client| client.streams.get::<AwaitingAuth>(&stream_id))
                 .map(AwaitingAuth::cancellation_flag)
             else {
                 // The stream was reset later in the same H3 poll batch.
@@ -132,7 +132,7 @@ impl Shard {
                     self.metrics.record_auth_overloaded();
                     warn!(stream_id, %source_ip, "source credential verification limit reached");
                     if let Some(client) = self.connections.get_mut(&conn_idx) {
-                        client.awaiting_auth.remove(&stream_id);
+                        client.streams.remove::<AwaitingAuth>(&stream_id);
                         if let Some(h3) = &mut client.h3 {
                             Self::send_auth_rejection(
                                 h3,
@@ -151,7 +151,7 @@ impl Shard {
                     self.metrics.record_auth_overloaded();
                     warn!(stream_id, "credential verification queue is full");
                     if let Some(client) = self.connections.get_mut(&conn_idx) {
-                        client.awaiting_auth.remove(&stream_id);
+                        client.streams.remove::<AwaitingAuth>(&stream_id);
                         if let Some(h3) = &mut client.h3 {
                             Self::send_auth_rejection(
                                 h3,
@@ -200,7 +200,7 @@ impl Shard {
             if let Some(waiting) = self
                 .connections
                 .get_mut(&conn_idx)
-                .and_then(|client| client.awaiting_auth.get_mut(&stream_id))
+                .and_then(|client| client.streams.get_mut::<AwaitingAuth>(&stream_id))
             {
                 waiting.set_task(task.abort_handle());
             } else {
@@ -237,7 +237,7 @@ impl Shard {
                 return;
             };
 
-            let Some(mut awaiting) = client.awaiting_auth.remove(&stream_id) else {
+            let Some(mut awaiting) = client.streams.remove::<AwaitingAuth>(&stream_id) else {
                 // The stream was reset while the hash was running.
                 return;
             };
@@ -264,7 +264,6 @@ impl Shard {
             let request_context = RequestContext {
                 shared: &self.shared,
                 metrics: &self.metrics,
-                config: &self.config,
                 auth: self.auth.as_deref(),
                 first_auth_deadline: &mut client.first_auth_deadline,
             };
@@ -280,7 +279,7 @@ impl Shard {
 
             if !pending_setups.tcp.is_empty() {
                 client
-                    .pending_tcp_tunnels
+                    .streams
                     .insert(stream_id, PendingTcpTunnel::staging(stream_id));
 
                 // Body bytes stayed unread while the password verified; take
@@ -289,8 +288,7 @@ impl Shard {
                     h3,
                     &mut client.quic,
                     stream_id,
-                    &mut client.pending_tcp_tunnels,
-                    &mut client.tcp_tunnels,
+                    &mut client.streams,
                     &mut self.tcp_body_scratch,
                 )
                 .is_err()
@@ -300,14 +298,14 @@ impl Shard {
                     return;
                 }
                 if client_finished
-                    && let Some(pending) = client.pending_tcp_tunnels.get_mut(&stream_id)
+                    && let Some(pending) = client.streams.get_mut::<PendingTcpTunnel>(&stream_id)
                 {
                     pending.client_finished = true;
                 }
             }
             if let Some((pending_stream, _, header)) = pending_setups.udp.last() {
                 debug_assert_eq!(*pending_stream, stream_id);
-                client.pending_udp_tunnels.insert(
+                client.streams.insert(
                     stream_id,
                     crate::tunnel::udp::PendingUdpTunnel::with_early_datagrams(
                         *header,

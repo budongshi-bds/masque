@@ -1,5 +1,8 @@
 //! Bounded HTTP/3 capsule I/O for CONNECT-UDP and CONNECT-IP.
 
+use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::udp::PendingUdpTunnel;
+use crate::tunnel::udp::UdpTunnel;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -8,7 +11,7 @@ use crate::capsule::CapsuleFrame;
 use crate::capsule::datagram::DatagramCapsules;
 use crate::capsule::decoder::DecodeError;
 use crate::capsule::ip::{AddressRequests, IpCapsules};
-use crate::connection::ClientConnection;
+use crate::connection::{AwaitingAuth, ClientConnection};
 use crate::tunnel::udp::EarlyUdpDatagrams;
 use crate::{capsule, varint};
 
@@ -78,9 +81,9 @@ impl CapsuleStream {
     }
 
     /// None denotes an open request, whose ordinary activity timeout applies.
-    pub(super) fn drain_expired(&self, timeout: Duration) -> Option<bool> {
+    pub(super) fn drain_expired(&self, now: Instant, timeout: Duration) -> Option<bool> {
         self.finished_at
-            .map(|finished| finished.elapsed() > timeout)
+            .map(|finished| now.saturating_duration_since(finished) > timeout)
     }
 
     pub(super) fn has_partial_output(&self) -> bool {
@@ -283,8 +286,8 @@ impl Shard {
         self.stream_work.extend(client.capsule_readable.drain());
         for stream_id in self.stream_work.drain(..) {
             client.capsule_read_resumes.remove(&stream_id);
-            if client.awaiting_auth.contains_key(&stream_id)
-                || client.pending_udp_tunnels.contains_key(&stream_id)
+            if client.streams.get::<AwaitingAuth>(&stream_id).is_some()
+                || client.streams.get::<PendingUdpTunnel>(&stream_id).is_some()
             {
                 client.capsule_readable.insert(stream_id);
                 continue;
@@ -368,7 +371,7 @@ impl Shard {
                     let CapsuleFrame::AddressRequest(requests) = frame else {
                         continue;
                     };
-                    let Some(tunnel) = client.ip_tunnels.get_mut(&stream_id) else {
+                    let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) else {
                         failed = true;
                         break;
                     };
@@ -428,7 +431,7 @@ impl Shard {
                     && !client.quic.is_draining()
                     && !client.quic.is_closed()
                     && let Some(early_datagrams) = early_datagrams
-                    && let Some(tunnel) = client.udp_tunnels.get_mut(&stream_id)
+                    && let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id)
                 {
                     Self::relay_early_udp_datagrams(tunnel, early_datagrams, &self.metrics);
                 }
@@ -500,7 +503,7 @@ impl Shard {
             // UDP is lossy: discard whole unsent capsules on FIN, but never
             // send them after a retried FIN. IP control output has already
             // drained before reaching this path.
-            if !client.ip_tunnels.contains_key(&stream_id) {
+            if !client.streams.get::<IpTunnel>(&stream_id).is_some() {
                 client.discard_capsule_output(stream_id);
             }
             if let Some(h3) = &mut client.h3
@@ -518,8 +521,8 @@ impl Shard {
                 return;
             }
         }
-        client.udp_tunnels.remove(&stream_id);
-        client.pending_udp_tunnels.remove(&stream_id);
+        client.streams.remove::<UdpTunnel>(&stream_id);
+        client.streams.remove::<PendingUdpTunnel>(&stream_id);
         Self::teardown_ip_tunnel(shared, client, stream_id, client.index);
         client.remove_capsule_stream(stream_id);
     }
@@ -533,7 +536,7 @@ mod tests {
     use crate::metrics::Metrics;
     use crate::tunnel::resolver::ResolverBudget;
 
-    fn client() -> ClientConnection {
+    pub(super) fn client() -> ClientConnection {
         let local = "127.0.0.1:10000".parse().unwrap();
         let peer = "127.0.0.1:10001".parse().unwrap();
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
@@ -621,7 +624,7 @@ mod tests {
         client.mark_capsule_finished(0);
         assert_eq!(client.finished_capsules, [0]);
         assert_eq!(
-            client.capsule_streams[&0].drain_expired(Duration::from_secs(1)),
+            client.capsule_streams[&0].drain_expired(Instant::now(), Duration::from_secs(1)),
             Some(false)
         );
         assert!(!client.queue_capsule_bytes(0, vec![2; 64]));
@@ -631,12 +634,22 @@ mod tests {
 
         let expired = Instant::now() - Duration::from_secs(2);
         client.capsule_streams.get_mut(&0).unwrap().finished_at = Some(expired);
+        let at_limit = expired + Duration::from_secs(1);
+        assert_eq!(
+            client.capsule_streams[&0].drain_expired(at_limit, Duration::from_secs(1)),
+            Some(false)
+        );
+        assert_eq!(
+            client.capsule_streams[&0]
+                .drain_expired(at_limit + Duration::from_nanos(1), Duration::from_secs(1)),
+            Some(true)
+        );
         client.mark_capsule_finished(0);
         client.mark_capsule_finished(4); // Unknown streams allocate no state.
         assert_eq!(client.finished_capsules, [0]);
         assert_eq!(client.capsule_streams[&0].finished_at, Some(expired));
         assert_eq!(
-            client.capsule_streams[&0].drain_expired(Duration::from_secs(1)),
+            client.capsule_streams[&0].drain_expired(Instant::now(), Duration::from_secs(1)),
             Some(true)
         );
         client.discard_capsule_output(0);
@@ -672,3 +685,6 @@ mod tests {
         assert!(client.queue_datagram_capsule(16, &[]));
     }
 }
+
+#[cfg(test)]
+mod serialization_test;

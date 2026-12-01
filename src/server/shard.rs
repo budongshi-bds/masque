@@ -1,6 +1,7 @@
 //! Per-shard QUIC/HTTP3 event loop state and driver.
 
 use super::*;
+use crate::tunnel::ip::IpTunnel;
 
 /// One shard: an independent event loop over its own share of connections.
 pub(super) struct Shard {
@@ -505,17 +506,17 @@ impl Shard {
                 if let Some(client) = self.connections.remove(index) {
                     self.timers.cancel(client.index);
                     info!(connection_index = client.index, "connection closed");
-                    if !client.ip_tunnels.is_empty() {
+                    if !client.streams.rows::<IpTunnel>().is_empty() {
                         let mut pool = self
                             .shared
                             .address_pool
                             .lock()
                             .expect("address pool poisoned");
-                        for tunnel in client.ip_tunnels.values() {
+                        for tunnel in client.streams.values::<IpTunnel>() {
                             pool.release_all(&tunnel.assigned_addrs);
                         }
                         self.shared.routing_table.remove_owned_batch(
-                            client.ip_tunnels.values().map(|tunnel| {
+                            client.streams.values::<IpTunnel>().map(|tunnel| {
                                 (
                                     tunnel.assigned_addrs.as_slice(),
                                     TunnelOwner {
@@ -553,7 +554,7 @@ impl Shard {
                     );
                     self.shared.metrics.record_forced_shutdown();
                     for client in self.connections.values() {
-                        for tunnel in client.ip_tunnels.values() {
+                        for tunnel in client.streams.values::<IpTunnel>() {
                             self.shared
                                 .address_pool
                                 .lock()

@@ -138,7 +138,7 @@ can require TUN creation at startup with `ip_proxy.require_tun = true`.
 | `src/server/authentication.rs` | Bounded Argon2 scheduling, cancellation, and request resumption |
 | `src/server/retry.rs` | Encrypted, authenticated QUIC Retry tokens and admission policy |
 | `src/admission.rs` | Process-wide per-source connection and authentication guards |
-| `src/connection.rs` | Per-client QUIC/H3 state and deferred sends |
+| `src/connection.rs` and `src/connection/streams.rs` | Per-client QUIC/H3 state, deferred sends and one owner per request stream. A stream-ID index points into dense phase-specific storage. Transitions take the old owner before publishing the new one. |
 | `src/metrics.rs` | Low-cardinality atomic counters and Prometheus rendering |
 | `src/observability.rs` | Bounded loopback health/readiness/metrics HTTP endpoint |
 | `src/systemd.rs` | Dependency-free systemd readiness and watchdog notification |
