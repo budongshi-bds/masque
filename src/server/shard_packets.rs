@@ -803,7 +803,7 @@ impl Shard {
                             &mut client.quic,
                             stream_id,
                             &mut client.streams,
-                            &mut self.tcp_body_scratch,
+                            &mut self.tcp_body_pool,
                         )
                         .is_err()
                         {

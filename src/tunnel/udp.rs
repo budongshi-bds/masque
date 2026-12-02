@@ -380,6 +380,7 @@ pub struct UdpTunnel {
     /// A client burst arrives as several datagrams in one event-loop round;
     /// staging them turns what was a syscall per datagram into one per burst.
     send_stage: Vec<Bytes>,
+    pub(crate) in_flush_list: bool,
     /// Whether target-side UDP segmentation offload is active on Linux.
     #[cfg(target_os = "linux")]
     udp_gso: bool,
@@ -411,6 +412,7 @@ impl UdpTunnel {
             last_activity: Instant::now(),
             recv_task: None,
             send_stage: Vec::new(),
+            in_flush_list: false,
             #[cfg(target_os = "linux")]
             udp_gso: false,
         })
@@ -435,6 +437,7 @@ impl UdpTunnel {
             last_activity: Instant::now(),
             recv_task: Some(recv_task),
             send_stage: Vec::new(),
+            in_flush_list: false,
             #[cfg(target_os = "linux")]
             udp_gso,
         }
@@ -481,24 +484,36 @@ impl UdpTunnel {
     /// A datagram the socket refuses is dropped rather than retried: UDP has no
     /// delivery guarantee and the client will retransmit if it cares.
     pub fn flush_to_target(&mut self) -> std::io::Result<()> {
-        self.flush_counting_oversize(&mut 0)
+        self.flush_counting_oversize(Instant::now(), &mut 0)
     }
 
     pub(crate) fn flush_to_target_with_metrics(
         &mut self,
         metrics: &ShardMetrics,
     ) -> std::io::Result<()> {
+        self.flush_to_target_with_metrics_at(metrics, Instant::now())
+    }
+
+    pub(crate) fn flush_to_target_with_metrics_at(
+        &mut self,
+        metrics: &ShardMetrics,
+        now: Instant,
+    ) -> std::io::Result<()> {
         let mut oversize = 0;
-        let result = self.flush_counting_oversize(&mut oversize);
+        let result = self.flush_counting_oversize(now, &mut oversize);
         metrics.record_udp_target_send_oversize(oversize);
         result
     }
 
-    fn flush_counting_oversize(&mut self, oversize: &mut usize) -> std::io::Result<()> {
+    fn flush_counting_oversize(
+        &mut self,
+        now: Instant,
+        oversize: &mut usize,
+    ) -> std::io::Result<()> {
         if self.send_stage.is_empty() {
             return Ok(());
         }
-        self.last_activity = Instant::now();
+        self.last_activity = now;
 
         let result = self.send_staged_datagrams(oversize);
         self.send_stage.clear();
@@ -611,7 +626,9 @@ mod tests {
         tunnel.stage_to_target(Bytes::from(vec![0; 65_508]));
         tunnel.stage_to_target(Bytes::from_static(b"after"));
         let mut oversize = 0;
-        tunnel.flush_counting_oversize(&mut oversize).unwrap();
+        tunnel
+            .flush_counting_oversize(Instant::now(), &mut oversize)
+            .unwrap();
         assert_eq!(oversize, 1);
 
         let mut recv = [0; 64];

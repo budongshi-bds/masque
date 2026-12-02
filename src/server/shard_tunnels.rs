@@ -9,18 +9,93 @@ use crate::tunnel::udp::PendingUdpTunnel;
 use crate::tunnel::udp::{UdpTunnel, spawn_udp_setup};
 
 const TCP_UPLOAD_SCRATCH_SIZE: usize = 16 * 1024;
+const TCP_UPLOAD_POOL_SLOTS: usize = 32;
 
-#[inline]
-fn take_tcp_upload_chunk(scratch: &mut bytes::BytesMut, len: usize) -> bytes::Bytes {
-    // Queue accounting charges only `len` bytes. Hand off the unsplit 16 KiB
-    // Vec slab only when at least half full; compact shorter reads so backpressure
-    // never pins a large backing buffer behind a tiny payload.
-    if len >= TCP_UPLOAD_SCRATCH_SIZE / 2 {
-        let mut full = std::mem::take(scratch);
-        full.truncate(len);
-        full.freeze()
-    } else {
-        bytes::Bytes::copy_from_slice(&scratch[..len])
+struct UploadReturnPool {
+    returned: mpsc::Sender<Vec<u8>>,
+}
+
+struct TcpUploadChunk {
+    buffer: Vec<u8>,
+    len: usize,
+    pool: Arc<UploadReturnPool>,
+}
+
+impl AsRef<[u8]> for TcpUploadChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer[..self.len]
+    }
+}
+
+impl Drop for TcpUploadChunk {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.buffer);
+        if buffer.len() == TCP_UPLOAD_SCRATCH_SIZE {
+            let _ = self.pool.returned.try_send(buffer);
+        }
+    }
+}
+
+/// Bounded shard-local pool for HTTP/3 TCP request body reads.
+///
+/// Full-sized slabs travel to the target writer and return without
+/// reallocating or re-zeroing; short reads copy out so slow writers cannot pin
+/// a 16 KiB slab behind a tiny payload.
+pub(super) struct TcpUploadPool {
+    current: Option<Vec<u8>>,
+    available: mpsc::Receiver<Vec<u8>>,
+    pool: Arc<UploadReturnPool>,
+}
+
+impl Default for TcpUploadPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TcpUploadPool {
+    pub(super) fn new() -> Self {
+        let (returned, available) = mpsc::channel(TCP_UPLOAD_POOL_SLOTS);
+        Self {
+            current: None,
+            available,
+            pool: Arc::new(UploadReturnPool { returned }),
+        }
+    }
+
+    pub(super) fn acquire_mut(&mut self) -> &mut [u8] {
+        if self.current.is_none() {
+            let recycled = self
+                .available
+                .try_recv()
+                .ok()
+                .filter(|buf| buf.len() == TCP_UPLOAD_SCRATCH_SIZE);
+            self.current = Some(recycled.unwrap_or_else(|| vec![0u8; TCP_UPLOAD_SCRATCH_SIZE]));
+        }
+        self.current
+            .as_mut()
+            .expect("upload scratch buffer")
+            .as_mut_slice()
+    }
+
+    pub(super) fn take_chunk(&mut self, len: usize) -> bytes::Bytes {
+        if len >= TCP_UPLOAD_SCRATCH_SIZE / 2 {
+            let buffer = self
+                .current
+                .take()
+                .expect("upload scratch acquired before take_chunk");
+            bytes::Bytes::from_owner(TcpUploadChunk {
+                buffer,
+                len,
+                pool: Arc::clone(&self.pool),
+            })
+        } else {
+            let buffer = self
+                .current
+                .as_ref()
+                .expect("upload scratch acquired before take_chunk");
+            bytes::Bytes::copy_from_slice(&buffer[..len])
+        }
     }
 }
 
@@ -366,7 +441,7 @@ impl Shard {
         quic: &mut crate::connection::ServerQuic,
         stream_id: u64,
         streams: &mut crate::connection::streams::Streams,
-        scratch: &mut bytes::BytesMut,
+        upload_pool: &mut TcpUploadPool,
     ) -> Result<bool, ()> {
         if !streams.get::<PendingTcpTunnel>(&stream_id).is_some()
             && !streams.get::<TcpTunnel>(&stream_id).is_some()
@@ -401,22 +476,22 @@ impl Shard {
                 // explicitly retries this edge-triggered HTTP/3 Data event.
                 return Ok(false);
             }
-            if scratch.len() < TCP_UPLOAD_SCRATCH_SIZE {
-                scratch.resize(TCP_UPLOAD_SCRATCH_SIZE, 0);
-            }
             let read_limit = TCP_UPLOAD_SCRATCH_SIZE.min(capacity);
-            let len = match h3.recv_body(quic, stream_id, &mut scratch[..read_limit]) {
-                Ok(len) => len,
-                Err(quiche::h3::Error::Done) => return Ok(quic.stream_readable(stream_id)),
-                Err(error) => {
-                    warn!(stream_id, %error, "failed to receive CONNECT body");
-                    return Err(());
+            let len = {
+                let scratch = upload_pool.acquire_mut();
+                match h3.recv_body(quic, stream_id, &mut scratch[..read_limit]) {
+                    Ok(len) => len,
+                    Err(quiche::h3::Error::Done) => return Ok(quic.stream_readable(stream_id)),
+                    Err(error) => {
+                        warn!(stream_id, %error, "failed to receive CONNECT body");
+                        return Err(());
+                    }
                 }
             };
             if len == 0 {
                 continue;
             }
-            let chunk = take_tcp_upload_chunk(scratch, len);
+            let chunk = upload_pool.take_chunk(len);
 
             if let Some(tunnel) = streams.get_mut::<TcpTunnel>(&stream_id) {
                 if !tunnel.queue_client_data(chunk) {
@@ -843,7 +918,7 @@ impl Shard {
                 &mut client.quic,
                 stream_id,
                 &mut client.streams,
-                &mut self.tcp_body_scratch,
+                &mut self.tcp_body_pool,
             ) {
                 Ok(needs_poll) => needs_poll,
                 Err(()) => {
@@ -1208,22 +1283,27 @@ mod udp_receive_tests {
     }
 
     #[test]
-    fn tcp_upload_chunks_compact_short_reads_and_move_large_slabs_without_copy() {
-        let mut scratch = bytes::BytesMut::zeroed(TCP_UPLOAD_SCRATCH_SIZE);
-        let slab_ptr = scratch.as_ptr();
-        scratch[..128].fill(0x11);
-        let short = take_tcp_upload_chunk(&mut scratch, 128);
+    fn tcp_upload_chunks_compact_short_reads_and_recycle_large_slabs() {
+        let mut pool = TcpUploadPool::new();
+        let slab_ptr = {
+            let scratch = pool.acquire_mut();
+            let ptr = scratch.as_ptr();
+            scratch[..128].fill(0x11);
+            ptr
+        };
+        let short = pool.take_chunk(128);
         assert_eq!(short.len(), 128);
         assert_ne!(short.as_ptr(), slab_ptr);
-        assert_eq!(scratch.len(), TCP_UPLOAD_SCRATCH_SIZE);
-        assert_eq!(scratch.as_ptr(), slab_ptr);
+        assert_eq!(pool.acquire_mut().as_ptr(), slab_ptr);
 
-        scratch.resize(TCP_UPLOAD_SCRATCH_SIZE, 0);
         let bulk_len = TCP_UPLOAD_SCRATCH_SIZE / 2;
-        scratch[..bulk_len].fill(0x22);
-        let bulk = take_tcp_upload_chunk(&mut scratch, bulk_len);
+        pool.acquire_mut()[..bulk_len].fill(0x22);
+        let bulk = pool.take_chunk(bulk_len);
         assert_eq!(bulk.len(), bulk_len);
         assert_eq!(bulk.as_ptr(), slab_ptr);
-        assert!(scratch.is_empty());
+        assert!(pool.current.is_none());
+
+        drop(bulk);
+        assert_eq!(pool.acquire_mut().as_ptr(), slab_ptr);
     }
 }

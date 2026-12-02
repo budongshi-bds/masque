@@ -46,8 +46,8 @@ pub(super) struct Shard {
     pub(super) timers: TimerQueue,
     /// Reused snapshots of bounded, per-connection stream worklists.
     pub(super) stream_work: Vec<u64>,
-    /// Reusable slab for zero-copy HTTP/3 CONNECT TCP request body reads.
-    pub(super) tcp_body_scratch: bytes::BytesMut,
+    /// Reusable bounded pool for zero-copy HTTP/3 CONNECT TCP request body reads.
+    pub(super) tcp_body_pool: shard_tunnels::TcpUploadPool,
     /// Local generation-tracked routing view used by shard 0 when reading TUN.
     pub(super) routing_snapshot: RoutingSnapshot,
 }
@@ -199,7 +199,7 @@ impl Shard {
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
-            tcp_body_scratch: bytes::BytesMut::new(),
+            tcp_body_pool: shard_tunnels::TcpUploadPool::new(),
             routing_snapshot: RoutingSnapshot::default(),
         })
     }
