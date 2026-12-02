@@ -292,7 +292,7 @@ impl SendPacketBatch {
         accept: impl FnOnce(&[u8], quiche::SendInfo) -> bool,
     ) -> Result<(usize, bool), E> {
         let write_cap = write_cap.clamp(1, MAX_DATAGRAM_SIZE);
-        let aggregate_limit = aggregate_limit.max(write_cap).min(udp_max_gso_payload());
+        let max_aggregate = aggregate_limit.min(udp_max_gso_payload());
 
         if enable_gso && self.used > self.group_start {
             let last_idx = self.used - 1;
@@ -301,7 +301,7 @@ impl SendPacketBatch {
                 last.segment_size > 0
                     && last.segments < MAX_BATCH_PACKETS
                     && last.len.is_multiple_of(last.segment_size)
-                    && last.len + write_cap <= aggregate_limit
+                    && last.len < max_aggregate
             };
             if can_try_append {
                 let start = self.messages[last_idx].len;
@@ -311,9 +311,10 @@ impl SendPacketBatch {
                 if !accept(&self.messages[last_idx].data[start..start + write], info) {
                     return Ok((write, false));
                 }
+                let effective_limit = aggregate_limit.max(write).min(udp_max_gso_payload());
                 let can_commit = {
                     let last = &mut self.messages[last_idx];
-                    if last.from == info.from && last.to == info.to && write <= last.segment_size {
+                    if last.can_append(write, info, effective_limit) {
                         last.len = start + write;
                         last.segments += 1;
                         true
@@ -1296,6 +1297,90 @@ mod tests {
         assert_eq!(batch.active().len(), 3);
         assert_eq!(batch.active()[1].segments, 2);
         assert_eq!(batch.active()[2].bytes(), &[5; 900]);
+    }
+
+    #[test]
+    fn try_write_in_place_coalesces_by_actual_written_length_under_large_write_cap() {
+        let target = "127.0.0.1:4433".parse().unwrap();
+        let write_pkt = |byte: u8, len: usize| {
+            move |buf: &mut [u8]| -> Result<(usize, quiche::SendInfo), ()> {
+                buf[..len].fill(byte);
+                Ok((len, send_info(target)))
+            }
+        };
+
+        // Case A: 10 x 1,200 B packets fit in one 12,000 B GSO message even when write_cap is 9,000 B.
+        let mut batch = SendPacketBatch::new();
+        let mut reference = SendPacketBatch::new();
+        for idx in 0..10u8 {
+            assert_eq!(
+                batch.try_write_in_place(9_000, true, 12_000, write_pkt(idx + 1, 1_200), |_, _| {
+                    true
+                }),
+                Ok((1_200, true))
+            );
+            reference.push(&[idx + 1; 1_200], send_info(target), true, 12_000);
+        }
+        assert_eq!(batch.active().len(), 1);
+        assert_eq!(batch.active()[0].segments, 10);
+        assert_eq!(batch.active()[0].bytes().len(), 12_000);
+        assert_eq!(batch.active()[0].bytes(), reference.active()[0].bytes());
+
+        // Case B: 11th 1,200 B packet spills cleanly to a second message under a 12,500 B budget.
+        let mut split_batch = SendPacketBatch::new();
+        let mut split_ref = SendPacketBatch::new();
+        for idx in 0..11u8 {
+            assert_eq!(
+                split_batch.try_write_in_place(
+                    9_000,
+                    true,
+                    12_500,
+                    write_pkt(idx + 1, 1_200),
+                    |_, _| true,
+                ),
+                Ok((1_200, true))
+            );
+            split_ref.push(&[idx + 1; 1_200], send_info(target), true, 12_500);
+        }
+        assert_eq!(split_batch.active().len(), 2);
+        assert_eq!(
+            split_batch
+                .active()
+                .iter()
+                .map(|m| m.segments)
+                .collect::<Vec<_>>(),
+            vec![10, 1]
+        );
+        assert_eq!(
+            split_batch.active()[0].bytes(),
+            split_ref.active()[0].bytes()
+        );
+        assert_eq!(
+            split_batch.active()[1].bytes(),
+            split_ref.active()[1].bytes()
+        );
+
+        // Case C: a 500 B short tail fills the remaining 500 B of the 12,500 B aggregate in place.
+        let mut tail_batch = SendPacketBatch::new();
+        for idx in 0..10u8 {
+            assert_eq!(
+                tail_batch.try_write_in_place(
+                    9_000,
+                    true,
+                    12_500,
+                    write_pkt(idx + 1, 1_200),
+                    |_, _| true,
+                ),
+                Ok((1_200, true))
+            );
+        }
+        assert_eq!(
+            tail_batch.try_write_in_place(9_000, true, 12_500, write_pkt(99, 500), |_, _| true),
+            Ok((500, true))
+        );
+        assert_eq!(tail_batch.active().len(), 1);
+        assert_eq!(tail_batch.active()[0].segments, 11);
+        assert_eq!(tail_batch.active()[0].bytes().len(), 12_500);
     }
 
     #[test]
