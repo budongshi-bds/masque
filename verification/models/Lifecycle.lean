@@ -11,7 +11,7 @@ structure Stream where
 deriving DecidableEq
 
 inductive Action where
-  | requestFin | requestReset | stopReceived | closeResponse
+  | requestFin | requestReset | stopReceived | closeResponse | idleTimeout
   | enqueue | serialize | accept
 deriving DecidableEq
 
@@ -19,6 +19,7 @@ def step (s : Stream) : Action → Stream
   | .requestFin | .requestReset => { s with requestOpen := false }
   | .stopReceived => s
   | .closeResponse => { s with responseOpen := false, queued := 0 }
+  | .idleTimeout => { s with queued := 0, requestOpen := false, responseOpen := false }
   | .enqueue => if s.responseOpen then { s with queued := s.queued + 1 } else s
   | .serialize => if s.queued > 0 then
       { s with queued := s.queued - 1, serialized := s.serialized + 1 } else s
@@ -123,10 +124,14 @@ theorem stop_independent_of_cleanup (s : Stream) : step s .stopReceived = s := r
 theorem close_keeps_serialized (s : Stream) :
     (step s .closeResponse).serialized = s.serialized := rfl
 
+theorem idle_timeout_keeps_serialized (s : Stream) :
+    (step s .idleTimeout).serialized = s.serialized := rfl
+
 #print axioms stop_before_fin
 #print axioms stop_after_fin
 #print axioms stop_independent_of_cleanup
 #print axioms close_keeps_serialized
+#print axioms idle_timeout_keeps_serialized
 end Masque
 
 /-- Finite projection consumed by the Rust BFS correspondence check.
@@ -139,7 +144,7 @@ def main : IO Unit := do
           for k in [:3] do
             let before : Masque.Stream := ⟨request, response, q, s, k⟩
             for a in [Masque.Action.requestFin, .requestReset, .stopReceived, .closeResponse,
-                      .enqueue, .serialize, .accept] do
+                      .idleTimeout, .enqueue, .serialize, .accept] do
               let after := Masque.step before a
               if after != before && after.queued + after.serialized + after.accepted ≤ 2 then
                 IO.println s!"edge {request} {response} {q} {s} {k} {after.requestOpen} {after.responseOpen} {after.queued} {after.serialized} {after.accepted}"
@@ -169,6 +174,7 @@ theorem cleanup_nonincreasing (s : Stream) (a : Action) (h : a ≠ .enqueue) :
 def Services (s : Stream) : Action → Prop
   | .requestFin | .requestReset => s.requestOpen = true
   | .closeResponse => s.responseOpen = true ∨ s.queued > 0
+  | .idleTimeout => s.requestOpen = true ∨ s.responseOpen = true ∨ s.queued > 0
   | .serialize => s.queued > 0
   | .accept => s.serialized > 0
   | _ => False
@@ -202,8 +208,39 @@ theorem cleanup_eventually_releases (s : Nat → Stream) (action : Nat → Actio
   obtain ⟨j, hij, zero⟩ := eventually_released _ progress i
   exact ⟨j, hij, (zero_iff_released _).mp zero⟩
 
+/-- Actions under local shard or kernel control; none wait on peer frames. -/
+def LocalAction : Action → Prop
+  | .closeResponse | .idleTimeout | .serialize | .accept => True
+  | _ => False
+
+theorem local_service_exists (s : Stream) (h : 0 < drainRank s) :
+    ∃ a, LocalAction a ∧ Services s a := by
+  rcases s with ⟨r, w, q, p, k⟩
+  by_cases hq : r = true ∨ w = true ∨ q > 0
+  · exact ⟨.idleTimeout, trivial, by simp [Services, hq]⟩
+  · refine ⟨.accept, trivial, ?_⟩
+    simp only [not_or, Bool.not_eq_true, Nat.not_lt, Nat.le_zero] at hq
+    rcases hq with ⟨rfl, rfl, rfl⟩
+    simp only [drainRank] at h
+    simp only [Services]
+    simp at h
+    omega
+
+/-- Even if the peer never sends FIN, RESET, or STOP_SENDING, local idle
+    timeout and kernel drain eventually release every stream once admission stops. -/
+theorem silent_peer_eventually_releases (s : Nat → Stream) (action : Nat → Action)
+    (trace : ∀ k, s (k+1) = step (s k) (action k))
+    (closedAdmission : ∀ k, action k ≠ .enqueue)
+    (localFair : ∀ k, 0 < drainRank (s k) →
+        ∃ j, k ≤ j ∧ LocalAction (action j) ∧ Services (s j) (action j))
+    (i : Nat) : ∃ j, i ≤ j ∧ Released (s j) :=
+  cleanup_eventually_releases s action trace closedAdmission
+    (fun k pos => let ⟨j, hkj, _, served⟩ := localFair k pos; ⟨j, hkj, served⟩) i
+
 #print axioms zero_iff_released
 #print axioms cleanup_nonincreasing
 #print axioms service_decreases
 #print axioms cleanup_eventually_releases
+#print axioms local_service_exists
+#print axioms silent_peer_eventually_releases
 end Masque

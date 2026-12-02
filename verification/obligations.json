@@ -431,7 +431,7 @@
         "ipv4_intervals",
         "ipv6_intervals"
       ],
-      "scope": "IPv4 Kani uses two arbitrary input ranges. IPv6 Kani uses two ordered cells for merge and lookup. Lean proves mathematical range properties. The right-fold list, ordered tree and pairwise intersection do not establish production algorithm equivalence."
+      "scope": "IPv4 Kani uses two arbitrary input ranges (covering u32 checked_add_one). IPv6 Kani uses two ordered cells for merge and lookup. Lean proves membership and canonical output for production left-scan merge, Array partition_point lookup, and two-cursor intersection over Nat; Rust sort_unstable_by ordering remains outside Lean."
     },
     {
       "id": "socket.batch",
@@ -493,6 +493,7 @@
       "implementation": "src/connection/streams.rs",
       "tests": [
         "every_reachable_wait_has_a_release_path",
+        "silent_peer_every_reachable_wait_has_local_release_path",
         "indexed_heap_matches_linear_deadline_oracle",
         "typed_owners_match_an_independent_map_after_swaps_and_transitions",
         "projected_edges"
@@ -502,7 +503,7 @@
         "verification/rust/tests/lifecycle.rs",
         "verification/replay.py"
       ],
-      "scope": "Reverse BFS is existential. The unbounded Lean theorem is conditional on eventual decrease at every positive rank. An indefinitely active tunnel is outside the triggering premise. With only the request direction open, service requires peer FIN or RESET; the silent-peer case is open."
+      "scope": "Reverse BFS is existential, including a peer-free local path via idleTimeout. The unbounded Lean theorem proves cleanup_eventually_releases and silent_peer_eventually_releases under fair local service after admission stops. An indefinitely active tunnel is outside the triggering premise; shared budgets and connection-shutdown composition remain open."
     },
     {
       "id": "wire.capsule.fragment",

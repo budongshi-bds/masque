@@ -34,8 +34,23 @@ impl Stream {
                 ..self
             });
         }
+        self.next_local(true, visit);
+    }
+
+    fn next_local(self, allow_enqueue: bool, mut visit: impl FnMut(Self)) {
         if !self.response_closed {
             let mut next = self;
+            next.response_closed = true;
+            for packet in &mut next.packets {
+                if *packet == Packet::Queued {
+                    *packet = Packet::Purged;
+                }
+            }
+            visit(next);
+        }
+        if !self.request_closed || !self.response_closed || self.packets.contains(&Packet::Queued) {
+            let mut next = self;
+            next.request_closed = true;
             next.response_closed = true;
             for packet in &mut next.packets {
                 if *packet == Packet::Queued {
@@ -47,7 +62,7 @@ impl Stream {
         for (i, packet) in self.packets.into_iter().enumerate() {
             let mut next = self;
             next.packets[i] = match packet {
-                Packet::Fresh if !self.response_closed => Packet::Queued,
+                Packet::Fresh if allow_enqueue && !self.response_closed => Packet::Queued,
                 Packet::Queued => Packet::Serialized,
                 Packet::Serialized => Packet::Accepted,
                 _ => continue,
@@ -104,6 +119,51 @@ fn every_reachable_wait_has_a_release_path() {
         parents.len(),
         parents.iter().map(Vec::len).sum::<usize>()
     );
+}
+
+#[test]
+fn silent_peer_every_reachable_wait_has_local_release_path() {
+    let initial = [Stream::default(); 2];
+    let mut indices = HashMap::from([(initial, 0)]);
+    let mut pending = VecDeque::from([(initial, 0)]);
+    let mut local_parents = vec![Vec::new()];
+    let mut released = VecDeque::new();
+    while let Some((state, index)) = pending.pop_front() {
+        if state.iter().all(|s| s.released()) {
+            released.push_back(index);
+        }
+        for i in 0..2 {
+            state[i].next(|stream| {
+                let mut next = state;
+                next[i] = stream;
+                if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(next) {
+                    let j = local_parents.len();
+                    entry.insert(j);
+                    local_parents.push(Vec::new());
+                    pending.push_back((next, j));
+                }
+            });
+        }
+    }
+    let all_states: Vec<([Stream; 2], usize)> = indices.iter().map(|(&s, &idx)| (s, idx)).collect();
+    for (state, index) in all_states {
+        for i in 0..2 {
+            state[i].next_local(false, |stream| {
+                let mut next = state;
+                next[i] = stream;
+                if let Some(&j) = indices.get(&next) {
+                    local_parents[j].push(index);
+                }
+            });
+        }
+    }
+    let mut visited = vec![false; local_parents.len()];
+    while let Some(j) = released.pop_front() {
+        if !std::mem::replace(&mut visited[j], true) {
+            released.extend(&local_parents[j]);
+        }
+    }
+    assert!(visited.iter().all(|reached| *reached));
 }
 
 fn projection(s: Stream) -> String {

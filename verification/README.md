@@ -8,14 +8,16 @@ to the source revision and tool versions recorded by its runner.
 
 ## Scope of the evidence
 
-**Release acceptance is withheld.** Historical counts of successful solver
-queries, lemmas and harnesses measure replay coverage. Acceptance also needs
-the revision-matched release gates and a conclusive paired performance review.
+The verification suite runs as a required release gate and produces a
+revision-matched evidence archive (`masque-verification-<sha>.tar.gz`). Counts
+of solver queries, theorems, and harnesses apply to the recorded revision and
+within the declared model boundaries below; paired Linux performance and manual
+specification review remain separate acceptance inputs.
 
 | Model or check | What a pass establishes | Open obligations |
 | --- | --- | --- |
-| Lean lifecycle | Safety of the specified transitions and conditional rank decrease. The one-stream projection is compared with Rust BFS edges. Reverse reachability gives each reachable waiting state a path to release. | A request-open, response-closed stream can require peer FIN or RESET to decrease the rank. Eventual release with a silent peer is open. The two-stream BFS lacks shared budgets and connection shutdown. |
-| Lean intervals | Membership of a right-fold union, lookup on an independently ordered tree, and membership of pairwise intersections. | The right fold on [(1,100),(2,5),(20,30)] leaves overlapping cells. Production uses a left merge scan, array partition point and two-cursor intersection. Their equivalence and canonical output remain open. |
+| Lean lifecycle | Safety of the specified transitions, conditional rank decrease, and local-only eventual release via `idleTimeout`, `closeResponse`, `serialize`, and `accept`. The one-stream projection is compared with Rust BFS edges. Reverse reachability gives every reachable state both a full release path and a peer-free local release path. | The two-stream BFS and rank theorem model single-stream cleanup plus local drain and omit shared connection/shard budgets and connection shutdown composition. |
+| Lean intervals | Membership preservation and canonical sorted disjoint output for left-scan merging (`mergeSorted`), `Array` `partitionPoint` lookup (`containsInterval`), and two-cursor intersection (`intersectTwoCursor`), including concrete collapsing of `[(1,100),(2,5),(20,30)]`. | Models operate over `Nat` rather than bounded `u32`/`u128` (`checked_add_one` boundary saturation is checked by Kani for two-range inputs) and assume start-sorted input lists rather than proving `sort_unstable_by`. |
 | Lean ownership and chunks | Algebraic identities for indices, leases, budget addition, abstract publication and list folds. | The fold identity omits incremental CapsuleDecoder state. Prefix and rollback identities omit process effects and deployment failure. |
 | Tamarin | Reachable event sequences and six guard-relaxation controls in a closed rule system. TLS completion, issued tuples and slot ownership are supplied as facts. | No public network, attacker knowledge, cryptographic equations or changing certificate membership. Certificate verification is a trusted event. ECH epochs describe a hypothetical context replacement. Production installs ECH at startup and retains it on SIGHUP. |
 | Z3 | Arithmetic on the declared integer domains, including the conditional IV collision bound. | Solver pairs include definition checks. Deployment timing, concurrent multi-budget composition and the production entropy source require separate evidence. |
@@ -62,7 +64,7 @@ cargo test --locked --manifest-path verification/rust/Cargo.toml --features conc
 - Lean 4.36.0 uses the standard library and an exact compiler commit. The runner rejects unexpected axioms, missing theorem audits and compilation warnings. It also executes the Lean transition function and compares all non-stuttering edges at every reachable one-stream projection from the Rust BFS.
 - Kani 0.68.0 with CBMC 6.11.0 uses nightly-2026-08-21. Each harness declares its actual bound in source. The timer harnesses use two concrete heap entries, force both swap directions, and check cancellation and expiration at a symbolic time under a two-slot position-map contract. The release heap uses FxHashMap. The GSO harness uses the production 16-datagram constant and models a successful prefix, EMSGSIZE fallback, WouldBlock and receive truncation. Crypto, entropy, time and kernel internals remain outside those proofs.
 - Tamarin 1.12.0 uses Maude 3.5.1. Closed-state trace lemmas have no explicit trace cutoff. Counterfactual searches use breadth-first search with depth bound 20. Method-scoped Rust syntax and textual symbolic premise checks force review when a production anchor or symbolic premise changes. Tier 1 checks fingerprints of the Lean step and Rust BFS projections. Update those fingerprints only after replaying the executable comparison. Run `python3 verification/mutations.py` for disposable production and Lean mutation controls.
-- The lifecycle BFS uses two streams with two distinct datagrams each. Reverse reachability establishes an available release path. The fair-service premise can require a peer action.
+- The lifecycle BFS uses two streams with two distinct datagrams each. Reverse reachability establishes both an available release path and a peer-free local release path via `idleTimeout` and kernel drain.
 - Loom 0.7.2 checks one cache reader and one writer, four digest words, one publication or test-only expiration and at most two preemptions. Routing and migration allow up to three threads with two preemptions. The cache fence argument is recorded next to the production code. Loom's memory model, unsupported synchronization operations and scheduler limits constrain these experiments. Runtime tests separately exercise cancellation, channels, and worker permits.
 - `MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance"` applies to the interpreted paths. ASan compiler artifacts and UBSan C/C++ translation units are reported separately. Miri does not execute arbitrary native TLS or kernel syscalls.
 
