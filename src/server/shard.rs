@@ -209,7 +209,11 @@ impl Shard {
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut tun_recv = TunRecvBatch::new(self.config.ip_proxy.tun_mtu);
         let mut tun_send = TunSendBatch::new();
-        let mut recv_batch = RecvPacketBatch::new(MAX_QUIC_RECV_BATCH);
+        let mut recv_batch = RecvPacketBatch::for_socket(
+            MAX_QUIC_RECV_BATCH,
+            self.max_datagram_size,
+            self.socket.udp_gro_enabled(),
+        );
         let mut send_batch = SendPacketBatch::new();
         let mut stateless_out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut stateless_batch = SendPacketBatch::new();
