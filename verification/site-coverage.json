@@ -16,8 +16,8 @@
     "Kernel UDP loopback, partial shared send, Miri control-buffer cases and ABI layout checks. The kernel writes only the reported initialized prefix."
   ],
   "src/net/quic_uring.rs": [
-    "src/net/quic_uring.rs",
-    "Linux io_uring provided buffer ring, pinned slot pools, eventfd wakeups, and loopback unit tests. Teardown cancels active SQEs before unmapping."
+    "verification/rust/src/proofs.rs",
+    "Kani bounds on ProvidedBufRing layout/indexing, SendPoolBookkeeping, TargetRecvTable generations, and user_data encoding; Loom checks WakeState Dekker fences; Linux loopback unit tests exercise live kernel io_uring rings and teardown SQE cancellation. Kernel io_uring syscall semantics remain trusted."
   ],
   "src/net/target_udp.rs": [
     "verification/rust/src/proofs.rs",

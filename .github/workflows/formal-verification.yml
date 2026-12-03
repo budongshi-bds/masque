@@ -54,6 +54,7 @@ jobs:
           - {group: policy, manifest: core}
           - {group: batch, manifest: core}
           - {group: timer, manifest: core}
+          - {group: uring, manifest: core}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

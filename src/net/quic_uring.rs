@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{self as atomics, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,19 @@ use super::quic::{self, ControlBuffer, MAX_BATCH_PACKETS, MAX_DATAGRAM_SIZE, UDP
 use super::target_udp::{self, TARGET_BATCH_SIZE, UDP_MIN_GSO_SEGMENT_SIZE};
 use crate::metrics::ShardMetrics;
 
+mod state;
+mod wake_state;
+
+use state::{
+    SendPoolBookkeeping, TAG_CANCEL, TAG_MASK, TAG_QUIC_RECV, TAG_QUIC_SEND, TAG_QUIC_WRITABLE,
+    TAG_TARGET_RECV, TAG_TARGET_SEND, TAG_WAKE_POLL, TargetCancelAction, TargetCqeAction,
+    TargetCqeKind, TargetRecvTable, TargetRecvToken, buf_ring_layout, buf_ring_recycle_index,
+    buf_ring_slot_range, decode_slot_user_data, decode_target_recv_user_data,
+    encode_slot_user_data, encode_target_recv_user_data, quic_recv_ring_params,
+    target_recv_slot_stride,
+};
+use wake_state::WakeState;
+
 const URING_SQ_ENTRIES: u32 = 1024;
 const URING_CQ_ENTRIES: u32 = 2048;
 const QUIC_RECV_BGID: u16 = 0;
@@ -36,20 +49,11 @@ const TARGET_SEND_SLOTS: usize = 512;
 const QUIC_FIXED_FD: u32 = 0;
 const WAKE_FIXED_FD: u32 = 1;
 
-const TAG_MASK: u64 = 0xff << 56;
-const TAG_QUIC_RECV: u64 = 1 << 56;
-const TAG_QUIC_SEND: u64 = 2 << 56;
-const TAG_TARGET_SEND: u64 = 3 << 56;
-const TAG_WAKE_POLL: u64 = 4 << 56;
-const TAG_QUIC_WRITABLE: u64 = 5 << 56;
-const TAG_CANCEL: u64 = 6 << 56;
-const TAG_TARGET_RECV: u64 = 7 << 56;
-
 /// Lock-free `eventfd` wakeup bridge pairing a Tokio worker/channel producer
 /// with a blocking `io_uring` shard event loop via Dekker synchronization.
 pub(crate) struct ShardWake {
     fd: OwnedFd,
-    sleeping: AtomicBool,
+    state: WakeState,
 }
 
 impl ShardWake {
@@ -64,7 +68,7 @@ impl ShardWake {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         Ok(Self {
             fd,
-            sleeping: AtomicBool::new(false),
+            state: WakeState::new(),
         })
     }
 
@@ -76,27 +80,26 @@ impl ShardWake {
     /// Arm the sleeping bit before the shard re-checks cross-thread queues.
     #[inline]
     pub(crate) fn enter_sleep(&self) {
-        self.sleeping.store(true, Ordering::SeqCst);
+        self.state.enter_sleep();
     }
 
     /// Clear the sleeping bit after waking or aborting sleep before wait.
     #[inline]
     pub(crate) fn leave_sleep(&self) {
-        self.sleeping.store(false, Ordering::Relaxed);
+        self.state.leave_sleep();
     }
 
     /// Notify the shard thread if it is entering or inside `submit_and_wait`.
     #[inline]
     pub(crate) fn notify(&self) {
-        fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::AcqRel) {
+        if self.state.should_notify() {
             self.write_eventfd();
         }
     }
 
     /// Unconditionally wake the shard (used during shutdown or cancellation).
     pub(crate) fn wake_always(&self) {
-        self.sleeping.store(false, Ordering::SeqCst);
+        self.state.mark_awake();
         self.write_eventfd();
     }
 
@@ -163,16 +166,21 @@ impl ProvidedBufRing {
         debug_assert!(ring_entries.is_power_of_two());
         debug_assert!(slot_stride > 0);
 
-        let total_bytes = (ring_entries as usize)
-            .checked_mul(slot_stride)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "buf ring size overflow"))?;
-        let mut storage = vec![0u8; total_bytes].into_boxed_slice();
-
         // SAFETY: `_SC_PAGESIZE` is a read-only POSIX query.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page_size = usize::try_from(page_size).unwrap_or(4096).max(4096);
-        let ring_bytes = (ring_entries as usize) * size_of::<BufRingEntry>();
-        let ring_mmap_len = ring_bytes.div_ceil(page_size) * page_size;
+        let page_size = usize::try_from(page_size)
+            .ok()
+            .filter(|p| p.is_power_of_two() && *p >= 4096)
+            .unwrap_or(4096);
+        let layout = buf_ring_layout(
+            ring_entries,
+            slot_stride,
+            page_size,
+            size_of::<BufRingEntry>(),
+        )
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "buf ring size overflow"))?;
+        let mut storage = vec![0u8; layout.total_bytes].into_boxed_slice();
+        let ring_mmap_len = layout.ring_mmap_len;
 
         // SAFETY: Anonymous private mapping with zeroed readable/writable memory;
         // checked for `MAP_FAILED` immediately below and unmapped in `Drop`.
@@ -193,15 +201,18 @@ impl ProvidedBufRing {
             return Err(io::Error::other("mmap returned null for buf ring"));
         };
 
-        let mask = (ring_entries - 1) as usize;
         for bid in 0..ring_entries {
-            let offset = (bid as usize) * slot_stride;
+            let (offset, _) =
+                buf_ring_slot_range(ring_entries, slot_stride, bid).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "buf ring slot overflow")
+                })?;
+            let (idx, _) = buf_ring_recycle_index(ring_entries, bid);
             let addr = storage[offset..].as_mut_ptr() as u64;
-            // SAFETY: `bid <= mask < ring_entries` is inside the mapped
-            // `BufRingEntry` array, and `addr` points inside the pinned
-            // heap-allocated `storage` for `slot_stride` bytes.
+            // SAFETY: `idx < ring_entries` is inside the mapped `BufRingEntry`
+            // array, and `addr` points inside the pinned heap-allocated `storage`
+            // for `slot_stride` bytes.
             unsafe {
-                let entry = &mut *ring_ptr.as_ptr().add((bid as usize) & mask);
+                let entry = &mut *ring_ptr.as_ptr().add(idx);
                 entry.set_addr(addr);
                 entry.set_len(slot_stride as u32);
                 entry.set_bid(bid);
@@ -224,21 +235,17 @@ impl ProvidedBufRing {
 
     #[inline]
     fn slot_mut(&mut self, bid: u16) -> Option<&mut [u8]> {
-        if bid >= self.ring_entries {
-            return None;
-        }
-        let start = (bid as usize) * self.slot_stride;
-        Some(&mut self.storage[start..start + self.slot_stride])
+        let (start, end) = buf_ring_slot_range(self.ring_entries, self.slot_stride, bid)?;
+        Some(&mut self.storage[start..end])
     }
 
     #[inline]
     fn recycle(&mut self, bid: u16) {
-        if bid >= self.ring_entries {
+        let Some((offset, _)) = buf_ring_slot_range(self.ring_entries, self.slot_stride, bid)
+        else {
             return;
-        }
-        let mask = (self.ring_entries - 1) as usize;
-        let idx = (self.local_tail as usize) & mask;
-        let offset = (bid as usize) * self.slot_stride;
+        };
+        let (idx, next_tail) = buf_ring_recycle_index(self.ring_entries, self.local_tail);
         let addr = self.storage[offset..].as_mut_ptr() as u64;
         // SAFETY: `idx < self.ring_entries` is within the mapped ring array and
         // `addr` points into `self.storage` after the slot has finished processing.
@@ -248,7 +255,7 @@ impl ProvidedBufRing {
             entry.set_len(self.slot_stride as u32);
             entry.set_bid(bid);
         }
-        self.local_tail = self.local_tail.wrapping_add(1);
+        self.local_tail = next_tail;
         self.dirty = true;
     }
 
@@ -286,7 +293,6 @@ struct QuicSendSlot {
     iov: libc::iovec,
     control: ControlBuffer,
     hdr: libc::msghdr,
-    in_flight: bool,
 }
 
 impl QuicSendSlot {
@@ -306,7 +312,6 @@ impl QuicSendSlot {
                 iov: std::mem::zeroed(),
                 control: ControlBuffer::default(),
                 hdr: std::mem::zeroed(),
-                in_flight: false,
             }
         }
     }
@@ -409,17 +414,15 @@ impl QuicSendSlot {
         };
         sqe.flags(libc::MSG_DONTWAIT as u32)
             .build()
-            .user_data(TAG_QUIC_SEND | u64::from(slot_id))
+            .user_data(encode_slot_user_data(TAG_QUIC_SEND, slot_id))
     }
 }
 
 struct QuicSendPool {
     slots: Box<[QuicSendSlot]>,
-    free: Vec<u16>,
-    active: Option<u16>,
+    bookkeeping: SendPoolBookkeeping,
     active_group_locked: bool,
-    in_flight: usize,
-    pending_retries: Vec<u16>,
+    retry_scratch: Box<[u16]>,
     writable_armed: bool,
 }
 
@@ -434,14 +437,11 @@ impl QuicSendPool {
             .map(|_| QuicSendSlot::empty())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let free = (0..slot_count as u16).rev().collect();
         Self {
             slots,
-            free,
-            active: None,
+            bookkeeping: SendPoolBookkeeping::new(slot_count),
             active_group_locked: false,
-            in_flight: 0,
-            pending_retries: Vec::new(),
+            retry_scratch: vec![0u16; slot_count].into_boxed_slice(),
             writable_armed: false,
         }
     }
@@ -458,7 +458,6 @@ struct TargetSendSlot {
     used_len: usize,
     segments: usize,
     segment_size: usize,
-    in_flight: bool,
 }
 
 impl TargetSendSlot {
@@ -477,7 +476,6 @@ impl TargetSendSlot {
                 used_len: 0,
                 segments: 0,
                 segment_size: 0,
-                in_flight: false,
             }
         }
     }
@@ -490,14 +488,12 @@ impl TargetSendSlot {
         self.segments = 0;
         self.used_len = 0;
         self.segment_size = 0;
-        self.in_flight = false;
     }
 }
 
 struct TargetSendPool {
     slots: Box<[TargetSendSlot]>,
-    free: Vec<u16>,
-    in_flight: usize,
+    bookkeeping: SendPoolBookkeeping,
 }
 
 impl TargetSendPool {
@@ -506,11 +502,9 @@ impl TargetSendPool {
             .map(|_| TargetSendSlot::empty())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let free = (0..TARGET_SEND_SLOTS as u16).rev().collect();
         Self {
             slots,
-            free,
-            in_flight: 0,
+            bookkeeping: SendPoolBookkeeping::new(TARGET_SEND_SLOTS),
         }
     }
 }
@@ -561,32 +555,32 @@ pub(crate) enum ShardUringEvent<'a> {
 
 struct TargetRecvCancelQueue {
     has_pending: AtomicBool,
-    slots: Mutex<Vec<u32>>,
+    tokens: Mutex<Vec<TargetRecvToken>>,
 }
 
 impl TargetRecvCancelQueue {
     fn new() -> Self {
         Self {
             has_pending: AtomicBool::new(false),
-            slots: Mutex::new(Vec::new()),
+            tokens: Mutex::new(Vec::new()),
         }
     }
 
-    fn push(&self, slot_id: u32) {
+    fn push(&self, token: TargetRecvToken) {
         let mut guard = self
-            .slots
+            .tokens
             .lock()
             .expect("target recv cancel queue poisoned");
-        guard.push(slot_id);
+        guard.push(token);
         self.has_pending.store(true, Ordering::Release);
     }
 
-    fn drain_into(&self, out: &mut Vec<u32>) {
+    fn drain_into(&self, out: &mut Vec<TargetRecvToken>) {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self
-            .slots
+            .tokens
             .lock()
             .expect("target recv cancel queue poisoned");
         out.append(&mut *guard);
@@ -596,23 +590,21 @@ impl TargetRecvCancelQueue {
 
 /// Releases a target UDP socket's `io_uring` receive registration on drop.
 pub(crate) struct TargetRecvCancelGuard {
-    slot_id: u32,
+    token: TargetRecvToken,
     queue: Arc<TargetRecvCancelQueue>,
 }
 
 impl Drop for TargetRecvCancelGuard {
     fn drop(&mut self) {
-        self.queue.push(self.slot_id);
+        self.queue.push(self.token);
     }
 }
 
-struct TargetRecvSlot {
-    socket: Option<Arc<std::net::UdpSocket>>,
+struct TargetRecvMeta {
+    socket: Arc<std::net::UdpSocket>,
     conn_index: u64,
     stream_id: u64,
     header: crate::datagram::DatagramHeader,
-    armed: bool,
-    closing: bool,
 }
 
 /// Owns the per-shard `io_uring` instance and all kernel-referenced pinned
@@ -625,11 +617,10 @@ pub(crate) struct ShardUring {
     target_recv_ring: ProvidedBufRing,
     target_recv_hdr: Box<libc::msghdr>,
     target_max_datagram_size: usize,
-    target_recvs: Vec<TargetRecvSlot>,
-    target_recv_free: Vec<u32>,
-    target_recv_rearm: Vec<u32>,
+    target_recvs: TargetRecvTable<TargetRecvMeta>,
+    target_recv_rearm: Vec<TargetRecvToken>,
     target_recv_cancel_queue: Arc<TargetRecvCancelQueue>,
-    target_recv_cancel_scratch: Vec<u32>,
+    target_recv_cancel_scratch: Vec<TargetRecvToken>,
     quic_send: QuicSendPool,
     target_send: TargetSendPool,
     deferred_cqes: Vec<cqueue::Entry>,
@@ -681,13 +672,12 @@ impl ShardUring {
             0
         };
         let header_overhead = 16 + size_of::<libc::sockaddr_storage>() + control_len;
-        let payload_cap = if udp_gro {
-            MAX_DATAGRAM_SIZE
-        } else {
-            ((max_datagram_size.max(2048) + 63) & !63).min(MAX_DATAGRAM_SIZE)
-        };
-        let slot_stride = (header_overhead + payload_cap + 63) & !63;
-        let ring_entries = if udp_gro { 64 } else { 128 };
+        let (ring_entries, slot_stride) = quic_recv_ring_params(
+            max_datagram_size,
+            udp_gro,
+            header_overhead,
+            MAX_DATAGRAM_SIZE,
+        );
         let recv_ring = ProvidedBufRing::new(ring_entries, slot_stride)?;
 
         // SAFETY: `ring_ptr` is page-aligned and stays mapped until after
@@ -714,8 +704,8 @@ impl ShardUring {
             recv_hdr.msg_controllen = control_len;
         }
 
-        let target_max_datagram_size = max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
-        let target_slot_stride = (16 + target_max_datagram_size + 1 + 63) & !63;
+        let (target_max_datagram_size, target_slot_stride) =
+            target_recv_slot_stride(max_datagram_size, MAX_DATAGRAM_SIZE);
         let target_recv_ring =
             match ProvidedBufRing::new(TARGET_RECV_RING_ENTRIES, target_slot_stride) {
                 Ok(ring) => ring,
@@ -753,8 +743,7 @@ impl ShardUring {
             target_recv_ring,
             target_recv_hdr,
             target_max_datagram_size,
-            target_recvs: Vec::with_capacity(16),
-            target_recv_free: Vec::new(),
+            target_recvs: TargetRecvTable::with_capacity(16),
             target_recv_rearm: Vec::with_capacity(16),
             target_recv_cancel_queue: Arc::new(TargetRecvCancelQueue::new()),
             target_recv_cancel_scratch: Vec::with_capacity(16),
@@ -834,9 +823,7 @@ impl ShardUring {
 
     #[inline]
     pub(crate) fn has_in_flight_quic_sends(&self) -> bool {
-        self.quic_send.in_flight > 0
-            || self.quic_send.active.is_some()
-            || !self.quic_send.pending_retries.is_empty()
+        self.quic_send.bookkeeping.has_busy_slots()
     }
 
     pub(crate) fn ensure_armed(&mut self) {
@@ -876,7 +863,7 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) {
-        if let Some(slot_id) = self.quic_send.active.take() {
+        if let Some(slot_id) = self.quic_send.bookkeeping.take_active() {
             self.enqueue_quic_slot(slot_id, std_socket, metrics);
         }
         self.quic_send.active_group_locked = false;
@@ -888,7 +875,7 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) {
-        if let Some(slot_id) = self.quic_send.active.take() {
+        if let Some(slot_id) = self.quic_send.bookkeeping.take_active() {
             self.enqueue_quic_slot(slot_id, std_socket, metrics);
         }
         self.quic_send.active_group_locked = false;
@@ -913,7 +900,7 @@ impl ShardUring {
             0
         };
 
-        let existing_active = self.quic_send.active;
+        let existing_active = self.quic_send.bookkeeping.active();
         let can_probe_existing = existing_active.is_some_and(|slot_id| {
             let slot = &self.quic_send.slots[slot_id as usize];
             !self.quic_send.active_group_locked
@@ -929,7 +916,7 @@ impl ShardUring {
             (existing_active.expect("checked above"), true)
         } else {
             let new_slot = self.acquire_quic_slot(std_socket, metrics);
-            if let Some(prev) = self.quic_send.active.replace(new_slot) {
+            if let Some(prev) = self.quic_send.bookkeeping.replace_active(Some(new_slot)) {
                 self.enqueue_quic_slot(prev, std_socket, metrics);
             }
             self.quic_send.active_group_locked = false;
@@ -949,17 +936,17 @@ impl ShardUring {
                 Ok(result) => result,
                 Err(quiche::Error::Done) => {
                     if !appending {
-                        let prev = self.quic_send.active.take();
+                        let prev = self.quic_send.bookkeeping.take_active();
                         debug_assert_eq!(prev, Some(slot_id));
-                        self.quic_send.free.push(slot_id);
+                        self.quic_send.bookkeeping.release_staged(slot_id);
                     }
                     return Err(quiche::Error::Done);
                 }
                 Err(err) => {
                     if !appending {
-                        let prev = self.quic_send.active.take();
+                        let prev = self.quic_send.bookkeeping.take_active();
                         debug_assert_eq!(prev, Some(slot_id));
-                        self.quic_send.free.push(slot_id);
+                        self.quic_send.bookkeeping.release_staged(slot_id);
                     }
                     return Err(err);
                 }
@@ -969,9 +956,9 @@ impl ShardUring {
         let accepted = accept(&slot.data[start..start + written], info);
         if !accepted {
             if !appending {
-                let prev = self.quic_send.active.take();
+                let prev = self.quic_send.bookkeeping.take_active();
                 debug_assert_eq!(prev, Some(slot_id));
-                self.quic_send.free.push(slot_id);
+                self.quic_send.bookkeeping.release_staged(slot_id);
             }
             return Ok((written, false));
         }
@@ -996,12 +983,12 @@ impl ShardUring {
                 .get_disjoint_mut([slot_id as usize, next_slot as usize])
                 .expect("distinct active send slots");
             dst.reset(&src.data[start..start + written], info, shared);
+            let next_active = (self.udp_gso && written > 0).then_some(next_slot);
+            let prev = self.quic_send.bookkeeping.replace_active(next_active);
+            debug_assert_eq!(prev, Some(slot_id));
             self.enqueue_quic_slot(slot_id, std_socket, metrics);
             self.quic_send.active_group_locked = false;
-            if self.udp_gso && written > 0 {
-                self.quic_send.active = Some(next_slot);
-            } else {
-                self.quic_send.active = None;
+            if next_active.is_none() {
                 self.enqueue_quic_slot(next_slot, std_socket, metrics);
             }
             return Ok((written, true));
@@ -1014,7 +1001,7 @@ impl ShardUring {
         slot.from = info.from;
         slot.to = info.to;
         if !self.udp_gso || written == 0 {
-            let finished = self.quic_send.active.take().expect("just set");
+            let finished = self.quic_send.bookkeeping.take_active().expect("just set");
             self.enqueue_quic_slot(finished, std_socket, metrics);
         }
         Ok((written, true))
@@ -1036,7 +1023,7 @@ impl ShardUring {
         } else {
             0
         };
-        if let Some(slot_id) = self.quic_send.active {
+        if let Some(slot_id) = self.quic_send.bookkeeping.active() {
             let slot = &mut self.quic_send.slots[slot_id as usize];
             if !self.quic_send.active_group_locked
                 && self.udp_gso
@@ -1053,7 +1040,8 @@ impl ShardUring {
                 }
                 return;
             }
-            self.quic_send.active = None;
+            let taken = self.quic_send.bookkeeping.take_active();
+            debug_assert_eq!(taken, Some(slot_id));
             self.enqueue_quic_slot(slot_id, std_socket, metrics);
         }
 
@@ -1061,7 +1049,8 @@ impl ShardUring {
         self.quic_send.slots[slot_id as usize].reset(packet, info, shared);
         self.quic_send.active_group_locked = false;
         if self.udp_gso && !packet.is_empty() {
-            self.quic_send.active = Some(slot_id);
+            let prev = self.quic_send.bookkeeping.replace_active(Some(slot_id));
+            debug_assert!(prev.is_none());
         } else {
             self.enqueue_quic_slot(slot_id, std_socket, metrics);
         }
@@ -1112,8 +1101,8 @@ impl ShardUring {
                     };
                 }
                 slot.used_len = total;
-                slot.in_flight = true;
-                self.target_send.in_flight += 1;
+                self.target_send.bookkeeping.submit_staged(slot_id);
+                let user_data = encode_slot_user_data(TAG_TARGET_SEND, slot_id);
 
                 let sqe = if group.segments == 1 {
                     let bytes = slot.payloads[0].as_ref().expect("stored above");
@@ -1124,7 +1113,7 @@ impl ShardUring {
                     )
                     .flags(libc::MSG_DONTWAIT)
                     .build()
-                    .user_data(TAG_TARGET_SEND | u64::from(slot_id))
+                    .user_data(user_data)
                 } else {
                     let ctrl_len = slot.control.set_udp_segment(group.segment_size as u16);
                     // SAFETY: Zero initializes private/padding fields; `iovecs` and
@@ -1148,7 +1137,7 @@ impl ShardUring {
                     opcode::SendMsg::new(types::Fd(fd), &slot.hdr)
                         .flags(libc::MSG_DONTWAIT as u32)
                         .build()
-                        .user_data(TAG_TARGET_SEND | u64::from(slot_id))
+                        .user_data(user_data)
                 };
 
                 self.push_sqe(sqe);
@@ -1166,31 +1155,15 @@ impl ShardUring {
         header: crate::datagram::DatagramHeader,
         socket: Arc<std::net::UdpSocket>,
     ) -> TargetRecvCancelGuard {
-        let slot_id = if let Some(free_id) = self.target_recv_free.pop() {
-            let slot = &mut self.target_recvs[free_id as usize];
-            slot.socket = Some(socket);
-            slot.conn_index = conn_index;
-            slot.stream_id = stream_id;
-            slot.header = header;
-            slot.armed = false;
-            slot.closing = false;
-            free_id
-        } else {
-            let slot_id = u32::try_from(self.target_recvs.len())
-                .expect("target UDP recv slot index fits u32");
-            self.target_recvs.push(TargetRecvSlot {
-                socket: Some(socket),
-                conn_index,
-                stream_id,
-                header,
-                armed: false,
-                closing: false,
-            });
-            slot_id
-        };
-        self.arm_target_recv(slot_id);
+        let token = self.target_recvs.allocate(TargetRecvMeta {
+            socket,
+            conn_index,
+            stream_id,
+            header,
+        });
+        self.submit_target_recv_sqe(token, encode_target_recv_user_data(token));
         TargetRecvCancelGuard {
-            slot_id,
+            token,
             queue: Arc::clone(&self.target_recv_cancel_queue),
         }
     }
@@ -1200,18 +1173,14 @@ impl ShardUring {
         self.target_recv_cancel_queue
             .drain_into(&mut self.target_recv_cancel_scratch);
         for index in 0..self.target_recv_cancel_scratch.len() {
-            let slot_id = self.target_recv_cancel_scratch[index];
-            let Some(slot) = self.target_recvs.get_mut(slot_id as usize) else {
-                continue;
-            };
-            slot.closing = true;
-            if slot.armed {
-                let cancel = opcode::AsyncCancel::new(TAG_TARGET_RECV | u64::from(slot_id))
+            let token = self.target_recv_cancel_scratch[index];
+            if let TargetCancelAction::SubmitCancel(cancel_ud) =
+                self.target_recvs.request_cancel(token)
+            {
+                let cancel = opcode::AsyncCancel::new(cancel_ud)
                     .build()
                     .user_data(TAG_CANCEL);
                 self.push_sqe(cancel);
-            } else {
-                self.release_target_recv_slot(slot_id);
             }
         }
         self.target_recv_cancel_scratch.clear();
@@ -1295,127 +1264,152 @@ impl ShardUring {
                     }
                 }
                 TAG_TARGET_RECV => {
-                    let slot_id = (cqe.user_data() & !TAG_MASK) as u32;
-                    let more = cqueue::more(cqe.flags());
-                    let Some((conn_index, stream_id, header, closing)) =
-                        self.target_recvs.get_mut(slot_id as usize).map(|slot| {
-                            if slot.closing || target_recv_packets < max_target_recv {
-                                slot.armed = more;
-                            }
-                            (slot.conn_index, slot.stream_id, slot.header, slot.closing)
-                        })
+                    let Some(token) = decode_target_recv_user_data(cqe.user_data()) else {
+                        if let Some(bid) = cqueue::buffer_select(cqe.flags()) {
+                            self.target_recv_ring.recycle(bid);
+                        }
+                        continue;
+                    };
+                    let Some((conn_index, stream_id, header)) = self
+                        .target_recvs
+                        .get_meta(token)
+                        .map(|meta| (meta.conn_index, meta.stream_id, meta.header))
                     else {
                         if let Some(bid) = cqueue::buffer_select(cqe.flags()) {
                             self.target_recv_ring.recycle(bid);
                         }
                         continue;
                     };
-
-                    if closing {
-                        if let Some(bid) = cqueue::buffer_select(cqe.flags()) {
-                            self.target_recv_ring.recycle(bid);
-                        }
-                        if !more {
-                            self.release_target_recv_slot(slot_id);
-                        }
-                        continue;
-                    }
-
-                    if target_recv_packets >= max_target_recv {
-                        self.deferred_cqes.push(cqe);
-                        continue;
-                    }
-
+                    let more = cqueue::more(cqe.flags());
+                    let bid = cqueue::buffer_select(cqe.flags());
                     let res = cqe.result();
-                    if let Some(bid) = cqueue::buffer_select(cqe.flags()) {
-                        if res >= 0 {
-                            let valid_len = (res as usize).min(self.target_recv_ring.slot_stride);
-                            let parsed = if let Some(slot_buf) = self.target_recv_ring.slot_mut(bid)
-                            {
-                                let buf = &slot_buf[..valid_len];
-                                types::RecvMsgOut::parse(buf, &self.target_recv_hdr)
-                                    .ok()
-                                    .map(|msg_out| {
-                                        if msg_out.is_payload_truncated()
-                                            || msg_out.payload_data().len()
-                                                > self.target_max_datagram_size
-                                        {
-                                            None
-                                        } else {
-                                            let payload = msg_out.payload_data();
-                                            let start =
-                                                payload.as_ptr() as usize - buf.as_ptr() as usize;
-                                            Some((start, start + payload.len()))
-                                        }
-                                    })
-                            } else {
-                                None
-                            };
-                            match parsed {
-                                Some(Some((start, end))) => {
-                                    if let Some(slot_buf) = self.target_recv_ring.slot_mut(bid) {
-                                        target_recv_packets += 1;
-                                        on_event(ShardUringEvent::TargetRecv {
-                                            conn_index,
-                                            stream_id,
-                                            header,
-                                            event: TargetRecvEvent::Payload(&slot_buf[start..end]),
-                                        });
-                                    }
-                                }
-                                Some(None) => {
-                                    on_event(ShardUringEvent::TargetRecv {
-                                        conn_index,
-                                        stream_id,
-                                        header,
-                                        event: TargetRecvEvent::Oversize,
-                                    });
-                                }
-                                None => {}
-                            }
-                        }
-                        self.target_recv_ring.recycle(bid);
-                        if !more {
-                            self.target_recv_rearm.push(slot_id);
-                        }
-                    } else if res == -libc::ENOBUFS {
-                        if !more {
-                            self.target_recv_rearm.push(slot_id);
-                        }
+                    let (kind, fatal_err) = if bid.is_some() || res >= 0 || res == -libc::ENOBUFS {
+                        (TargetCqeKind::Normal, None)
                     } else if res == -libc::ECANCELED {
-                        if !more {
-                            self.release_target_recv_slot(slot_id);
-                        }
-                    } else if res < 0 {
+                        (TargetCqeKind::Canceled, None)
+                    } else {
                         let err = io::Error::from_raw_os_error(-res);
                         if target_udp::is_message_too_large(&err) {
-                            if !more {
-                                self.target_recv_rearm.push(slot_id);
-                            }
+                            (TargetCqeKind::Normal, None)
                         } else {
-                            if let Some(slot) = self.target_recvs.get_mut(slot_id as usize) {
-                                slot.closing = true;
-                            }
-                            if !more {
-                                self.release_target_recv_slot(slot_id);
-                            }
-                            on_event(ShardUringEvent::TargetRecv {
-                                conn_index,
-                                stream_id,
-                                header,
-                                event: TargetRecvEvent::Error(err),
-                            });
+                            (TargetCqeKind::FatalError, Some(err))
                         }
-                    } else if !more {
-                        self.target_recv_rearm.push(slot_id);
+                    };
+                    let budget_exceeded = target_recv_packets >= max_target_recv;
+                    match self
+                        .target_recvs
+                        .on_cqe(cqe.user_data(), more, kind, budget_exceeded)
+                    {
+                        TargetCqeAction::IgnoreStale
+                        | TargetCqeAction::DropClosing
+                        | TargetCqeAction::Released => {
+                            if let Some(bid) = bid {
+                                self.target_recv_ring.recycle(bid);
+                            }
+                        }
+                        TargetCqeAction::Defer => {
+                            self.deferred_cqes.push(cqe);
+                        }
+                        TargetCqeAction::DeliverFatalAndReleased
+                        | TargetCqeAction::DeliverFatalKeepWaiting => {
+                            if let Some(bid) = bid {
+                                self.target_recv_ring.recycle(bid);
+                            }
+                            if let Some(error) = fatal_err {
+                                on_event(ShardUringEvent::TargetRecv {
+                                    conn_index,
+                                    stream_id,
+                                    header,
+                                    event: TargetRecvEvent::Error(error),
+                                });
+                            }
+                        }
+                        TargetCqeAction::DeliverFatalAndCancel(cancel_ud) => {
+                            if let Some(bid) = bid {
+                                self.target_recv_ring.recycle(bid);
+                            }
+                            let cancel = opcode::AsyncCancel::new(cancel_ud)
+                                .build()
+                                .user_data(TAG_CANCEL);
+                            self.push_sqe(cancel);
+                            if let Some(error) = fatal_err {
+                                on_event(ShardUringEvent::TargetRecv {
+                                    conn_index,
+                                    stream_id,
+                                    header,
+                                    event: TargetRecvEvent::Error(error),
+                                });
+                            }
+                        }
+                        action @ (TargetCqeAction::Deliver
+                        | TargetCqeAction::DeliverAndRearm(_)) => {
+                            if let Some(bid) = bid {
+                                if res >= 0 {
+                                    let valid_len =
+                                        (res as usize).min(self.target_recv_ring.slot_stride);
+                                    let parsed = if let Some(slot_buf) =
+                                        self.target_recv_ring.slot_mut(bid)
+                                    {
+                                        let buf = &slot_buf[..valid_len];
+                                        types::RecvMsgOut::parse(buf, &self.target_recv_hdr)
+                                            .ok()
+                                            .map(|msg_out| {
+                                                if msg_out.is_payload_truncated()
+                                                    || msg_out.payload_data().len()
+                                                        > self.target_max_datagram_size
+                                                {
+                                                    None
+                                                } else {
+                                                    let payload = msg_out.payload_data();
+                                                    let start = payload.as_ptr() as usize
+                                                        - buf.as_ptr() as usize;
+                                                    Some((start, start + payload.len()))
+                                                }
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    match parsed {
+                                        Some(Some((start, end))) => {
+                                            if let Some(slot_buf) =
+                                                self.target_recv_ring.slot_mut(bid)
+                                            {
+                                                target_recv_packets += 1;
+                                                on_event(ShardUringEvent::TargetRecv {
+                                                    conn_index,
+                                                    stream_id,
+                                                    header,
+                                                    event: TargetRecvEvent::Payload(
+                                                        &slot_buf[start..end],
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                        Some(None) => {
+                                            on_event(ShardUringEvent::TargetRecv {
+                                                conn_index,
+                                                stream_id,
+                                                header,
+                                                event: TargetRecvEvent::Oversize,
+                                            });
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                self.target_recv_ring.recycle(bid);
+                            }
+                            if let TargetCqeAction::DeliverAndRearm(rearm_token) = action {
+                                self.target_recv_rearm.push(rearm_token);
+                            }
+                        }
                     }
                 }
                 TAG_QUIC_SEND => {
-                    let slot_id = (cqe.user_data() & !TAG_MASK) as u16;
+                    let (_, slot_id) = decode_slot_user_data(cqe.user_data());
                     self.finish_quic_send_cqe(slot_id, cqe.result(), std_socket, metrics);
                 }
                 TAG_TARGET_SEND => {
-                    let slot_id = (cqe.user_data() & !TAG_MASK) as u16;
+                    let (_, slot_id) = decode_slot_user_data(cqe.user_data());
                     if let Some((conn_index, stream_id)) =
                         self.finish_target_send_cqe(slot_id, cqe.result(), metrics)
                     {
@@ -1443,18 +1437,14 @@ impl ShardUring {
         if !self.recv_armed {
             self.arm_recv();
         }
+        self.process_target_recv_cancels();
         for i in 0..self.target_recv_rearm.len() {
-            let slot_id = self.target_recv_rearm[i];
-            if let Some(slot) = self.target_recvs.get(slot_id as usize)
-                && !slot.armed
-                && !slot.closing
-                && slot.socket.is_some()
-            {
-                self.arm_target_recv(slot_id);
+            let token = self.target_recv_rearm[i];
+            if let Some(user_data) = self.target_recvs.try_rearm(token) {
+                self.submit_target_recv_sqe(token, user_data);
             }
         }
         self.target_recv_rearm.clear();
-        self.process_target_recv_cancels();
 
         if recv_packets > 0 {
             metrics.record_receive_batch(recv_packets, recv_bytes);
@@ -1471,14 +1461,12 @@ impl ShardUring {
             pending.extend(&mut cq);
         }
         for cqe in pending.drain(..) {
-            let tag = cqe.user_data() & TAG_MASK;
+            let (tag, slot_id) = decode_slot_user_data(cqe.user_data());
             match tag {
                 TAG_QUIC_SEND => {
-                    let slot_id = (cqe.user_data() & !TAG_MASK) as u16;
                     self.finish_quic_send_cqe(slot_id, cqe.result(), std_socket, metrics);
                 }
                 TAG_TARGET_SEND => {
-                    let slot_id = (cqe.user_data() & !TAG_MASK) as u16;
                     if let Some(pair) = self.finish_target_send_cqe(slot_id, cqe.result(), metrics)
                     {
                         self.pending_target_gso_disables.push(pair);
@@ -1501,19 +1489,20 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) {
-        let slot = &mut self.quic_send.slots[slot_id as usize];
         if res >= 0 {
-            metrics.record_send_batch(slot.segments, slot.len);
-            slot.in_flight = false;
-            self.quic_send.in_flight -= 1;
-            self.quic_send.free.push(slot_id);
+            if let Some(slot) = self.quic_send.slots.get(slot_id as usize)
+                && self.quic_send.bookkeeping.complete_in_flight(slot_id)
+            {
+                metrics.record_send_batch(slot.segments, slot.len);
+            }
             return;
         }
 
         let err = io::Error::from_raw_os_error(-res);
         if err.kind() == io::ErrorKind::WouldBlock {
-            self.quic_send.pending_retries.push(slot_id);
-            if !self.quic_send.writable_armed {
+            if self.quic_send.bookkeeping.defer_would_block(slot_id)
+                && !self.quic_send.writable_armed
+            {
                 let poll = if self.fixed_files {
                     opcode::PollAdd::new(types::Fixed(QUIC_FIXED_FD), libc::POLLOUT as u32)
                 } else {
@@ -1527,18 +1516,18 @@ impl ShardUring {
             return;
         }
 
-        if self.udp_gso && (!slot.shared || slot.segments > 1) && quic::is_udp_gso_error(&err) {
-            self.udp_gso = false;
-            metrics.disable_udp_gso();
-            warn!(%err, "UDP GSO unavailable under io_uring, falling back to individual datagrams");
-            slot.send_individually(std_socket, metrics);
-        } else {
-            warn!(%err, "io_uring QUIC socket send error");
+        if let Some(slot) = self.quic_send.slots.get(slot_id as usize) {
+            if self.udp_gso && (!slot.shared || slot.segments > 1) && quic::is_udp_gso_error(&err) {
+                self.udp_gso = false;
+                metrics.disable_udp_gso();
+                warn!(%err, "UDP GSO unavailable under io_uring, falling back to individual datagrams");
+                slot.send_individually(std_socket, metrics);
+            } else {
+                warn!(%err, "io_uring QUIC socket send error");
+            }
         }
 
-        slot.in_flight = false;
-        self.quic_send.in_flight -= 1;
-        self.quic_send.free.push(slot_id);
+        let _ = self.quic_send.bookkeeping.complete_in_flight(slot_id);
     }
 
     fn finish_target_send_cqe(
@@ -1547,6 +1536,9 @@ impl ShardUring {
         res: i32,
         metrics: &ShardMetrics,
     ) -> Option<(u64, u64)> {
+        if !self.target_send.bookkeeping.complete_in_flight(slot_id) {
+            return None;
+        }
         let slot = &mut self.target_send.slots[slot_id as usize];
         let mut disable_gso_for = None;
 
@@ -1573,8 +1565,6 @@ impl ShardUring {
         }
 
         slot.release();
-        self.target_send.in_flight -= 1;
-        self.target_send.free.push(slot_id);
         disable_gso_for
     }
 
@@ -1583,19 +1573,23 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) {
-        let retries = std::mem::take(&mut self.quic_send.pending_retries);
-        for slot_id in retries {
+        let mut retries = std::mem::take(&mut self.quic_send.retry_scratch);
+        let count = self
+            .quic_send
+            .bookkeeping
+            .drain_pending_retries_into(&mut retries);
+        for &slot_id in &retries[..count] {
             let slot = &mut self.quic_send.slots[slot_id as usize];
             if !self.udp_gso && slot.segments > 1 {
                 slot.send_individually(std_socket, metrics);
-                slot.in_flight = false;
-                self.quic_send.in_flight -= 1;
-                self.quic_send.free.push(slot_id);
+                self.quic_send.bookkeeping.release_pending_retry(slot_id);
                 continue;
             }
+            self.quic_send.bookkeeping.resubmit_pending_retry(slot_id);
             let sqe = slot.prepare_sqe(slot_id, self.quic_fd, self.fixed_files, self.udp_gso);
             self.push_sqe(sqe);
         }
+        self.quic_send.retry_scratch = retries;
     }
 
     fn acquire_quic_slot(
@@ -1603,11 +1597,14 @@ impl ShardUring {
         std_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) -> u16 {
-        if let Some(id) = self.quic_send.free.pop() {
+        if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
             return id;
         }
         self.drain_send_only(std_socket, metrics);
-        while self.quic_send.free.is_empty() {
+        loop {
+            if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
+                return id;
+            }
             match self.ring.submitter().submit_and_wait(1) {
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1615,7 +1612,6 @@ impl ShardUring {
             }
             self.drain_send_only(std_socket, metrics);
         }
-        self.quic_send.free.pop().expect("freed above")
     }
 
     fn acquire_target_slot(
@@ -1623,12 +1619,12 @@ impl ShardUring {
         std_quic_socket: &std::net::UdpSocket,
         metrics: &ShardMetrics,
     ) -> Option<u16> {
-        if let Some(id) = self.target_send.free.pop() {
+        if let Some(id) = self.target_send.bookkeeping.acquire_staged() {
             return Some(id);
         }
         let _ = self.ring.submit();
         self.drain_send_only(std_quic_socket, metrics);
-        self.target_send.free.pop()
+        self.target_send.bookkeeping.acquire_staged()
     }
 
     fn enqueue_quic_slot(
@@ -1638,14 +1634,12 @@ impl ShardUring {
         metrics: &ShardMetrics,
     ) {
         let slot = &mut self.quic_send.slots[slot_id as usize];
-        debug_assert!(!slot.in_flight);
         if !self.udp_gso && slot.segments > 1 {
             slot.send_individually(std_socket, metrics);
-            self.quic_send.free.push(slot_id);
+            self.quic_send.bookkeeping.release_staged(slot_id);
             return;
         }
-        slot.in_flight = true;
-        self.quic_send.in_flight += 1;
+        self.quic_send.bookkeeping.submit_staged(slot_id);
         let sqe = slot.prepare_sqe(slot_id, self.quic_fd, self.fixed_files, self.udp_gso);
         self.push_sqe(sqe);
     }
@@ -1663,32 +1657,19 @@ impl ShardUring {
         self.recv_armed = true;
     }
 
-    fn arm_target_recv(&mut self, slot_id: u32) {
-        let Some(slot) = self.target_recvs.get_mut(slot_id as usize) else {
+    fn submit_target_recv_sqe(&mut self, token: TargetRecvToken, user_data: u64) {
+        let Some(meta) = self.target_recvs.get_meta(token) else {
             return;
         };
-        let Some(fd) = slot.socket.as_ref().map(|sock| sock.as_raw_fd()) else {
-            return;
-        };
-        slot.armed = true;
+        let fd = meta.socket.as_raw_fd();
         let sqe = opcode::RecvMsgMulti::new(
             types::Fd(fd),
             &*self.target_recv_hdr as *const libc::msghdr,
             TARGET_RECV_BGID,
         )
         .build()
-        .user_data(TAG_TARGET_RECV | u64::from(slot_id));
+        .user_data(user_data);
         self.push_sqe(sqe);
-    }
-
-    fn release_target_recv_slot(&mut self, slot_id: u32) {
-        if let Some(slot) = self.target_recvs.get_mut(slot_id as usize) {
-            slot.armed = false;
-            slot.closing = false;
-            if slot.socket.take().is_some() {
-                self.target_recv_free.push(slot_id);
-            }
-        }
     }
 
     fn arm_wake(&mut self) {
@@ -1726,47 +1707,42 @@ impl ShardUring {
 
 impl Drop for ShardUring {
     fn drop(&mut self) {
+        if let Some(active_id) = self.quic_send.bookkeeping.take_active() {
+            self.quic_send.bookkeeping.release_staged(active_id);
+        }
         let deferred = std::mem::take(&mut self.deferred_cqes);
         for cqe in deferred {
-            match cqe.user_data() & TAG_MASK {
+            let (tag, id) = decode_slot_user_data(cqe.user_data());
+            match tag {
                 TAG_QUIC_RECV => self.recv_armed = cqueue::more(cqe.flags()),
                 TAG_WAKE_POLL => self.wake_armed = cqueue::more(cqe.flags()),
                 TAG_QUIC_WRITABLE => self.quic_send.writable_armed = false,
                 TAG_QUIC_SEND => {
-                    let id = (cqe.user_data() & !TAG_MASK) as usize;
-                    if let Some(slot) = self.quic_send.slots.get_mut(id)
-                        && slot.in_flight
-                    {
-                        slot.in_flight = false;
-                        self.quic_send.in_flight -= 1;
-                    }
+                    let _ = self.quic_send.bookkeeping.complete_in_flight(id);
                 }
                 TAG_TARGET_SEND => {
-                    let id = (cqe.user_data() & !TAG_MASK) as usize;
-                    if let Some(slot) = self.target_send.slots.get_mut(id)
-                        && slot.in_flight
+                    if self.target_send.bookkeeping.complete_in_flight(id)
+                        && let Some(slot) = self.target_send.slots.get_mut(id as usize)
                     {
                         slot.release();
-                        self.target_send.in_flight -= 1;
                     }
                 }
                 TAG_TARGET_RECV => {
-                    let id = (cqe.user_data() & !TAG_MASK) as usize;
-                    if let Some(slot) = self.target_recvs.get_mut(id) {
-                        slot.armed = cqueue::more(cqe.flags());
-                    }
+                    self.target_recvs
+                        .on_drop_cqe(cqe.user_data(), cqueue::more(cqe.flags()));
                 }
                 _ => {}
             }
         }
-        for slot_id in self.quic_send.pending_retries.drain(..) {
-            if let Some(slot) = self.quic_send.slots.get_mut(slot_id as usize)
-                && slot.in_flight
-            {
-                slot.in_flight = false;
-                self.quic_send.in_flight -= 1;
-            }
+        let mut retries = std::mem::take(&mut self.quic_send.retry_scratch);
+        let count = self
+            .quic_send
+            .bookkeeping
+            .drain_pending_retries_into(&mut retries);
+        for &slot_id in &retries[..count] {
+            self.quic_send.bookkeeping.release_pending_retry(slot_id);
         }
+        self.quic_send.retry_scratch = retries;
 
         if self.recv_armed {
             let cancel = opcode::AsyncCancel::new(TAG_QUIC_RECV)
@@ -1787,28 +1763,30 @@ impl Drop for ShardUring {
             self.push_sqe(cancel);
         }
         for slot_id in 0..self.quic_send.slots.len() {
-            if self.quic_send.slots[slot_id].in_flight {
-                let cancel = opcode::AsyncCancel::new(TAG_QUIC_SEND | slot_id as u64)
-                    .build()
-                    .user_data(TAG_CANCEL);
+            if self.quic_send.bookkeeping.is_in_flight(slot_id as u16) {
+                let cancel =
+                    opcode::AsyncCancel::new(encode_slot_user_data(TAG_QUIC_SEND, slot_id as u16))
+                        .build()
+                        .user_data(TAG_CANCEL);
                 self.push_sqe(cancel);
             }
         }
         for slot_id in 0..self.target_send.slots.len() {
-            if self.target_send.slots[slot_id].in_flight {
-                let cancel = opcode::AsyncCancel::new(TAG_TARGET_SEND | slot_id as u64)
-                    .build()
-                    .user_data(TAG_CANCEL);
+            if self.target_send.bookkeeping.is_in_flight(slot_id as u16) {
+                let cancel = opcode::AsyncCancel::new(encode_slot_user_data(
+                    TAG_TARGET_SEND,
+                    slot_id as u16,
+                ))
+                .build()
+                .user_data(TAG_CANCEL);
                 self.push_sqe(cancel);
             }
         }
-        for slot_id in 0..self.target_recvs.len() {
-            if self.target_recvs[slot_id].armed {
-                let cancel = opcode::AsyncCancel::new(TAG_TARGET_RECV | slot_id as u64)
-                    .build()
-                    .user_data(TAG_CANCEL);
-                self.push_sqe(cancel);
-            }
+        for user_data in self.target_recvs.armed_user_datas().collect::<Vec<_>>() {
+            let cancel = opcode::AsyncCancel::new(user_data)
+                .build()
+                .user_data(TAG_CANCEL);
+            self.push_sqe(cancel);
         }
 
         // Wait briefly for cancelled in-flight operations to finish referencing
@@ -1819,33 +1797,24 @@ impl Drop for ShardUring {
         let _ = self.ring.submit();
         loop {
             for cqe in &mut self.ring.completion() {
-                match cqe.user_data() & TAG_MASK {
+                let (tag, id) = decode_slot_user_data(cqe.user_data());
+                match tag {
                     TAG_QUIC_RECV => self.recv_armed = cqueue::more(cqe.flags()),
                     TAG_WAKE_POLL => self.wake_armed = cqueue::more(cqe.flags()),
                     TAG_QUIC_WRITABLE => self.quic_send.writable_armed = false,
                     TAG_QUIC_SEND => {
-                        let id = (cqe.user_data() & !TAG_MASK) as usize;
-                        if let Some(slot) = self.quic_send.slots.get_mut(id)
-                            && slot.in_flight
-                        {
-                            slot.in_flight = false;
-                            self.quic_send.in_flight -= 1;
-                        }
+                        let _ = self.quic_send.bookkeeping.complete_in_flight(id);
                     }
                     TAG_TARGET_SEND => {
-                        let id = (cqe.user_data() & !TAG_MASK) as usize;
-                        if let Some(slot) = self.target_send.slots.get_mut(id)
-                            && slot.in_flight
+                        if self.target_send.bookkeeping.complete_in_flight(id)
+                            && let Some(slot) = self.target_send.slots.get_mut(id as usize)
                         {
                             slot.release();
-                            self.target_send.in_flight -= 1;
                         }
                     }
                     TAG_TARGET_RECV => {
-                        let id = (cqe.user_data() & !TAG_MASK) as usize;
-                        if let Some(slot) = self.target_recvs.get_mut(id) {
-                            slot.armed = cqueue::more(cqe.flags());
-                        }
+                        self.target_recvs
+                            .on_drop_cqe(cqe.user_data(), cqueue::more(cqe.flags()));
                     }
                     _ => {}
                 }
@@ -1853,9 +1822,9 @@ impl Drop for ShardUring {
             if !self.recv_armed
                 && !self.wake_armed
                 && !self.quic_send.writable_armed
-                && self.quic_send.in_flight == 0
-                && self.target_send.in_flight == 0
-                && !self.target_recvs.iter().any(|slot| slot.armed)
+                && self.quic_send.bookkeeping.in_flight_count() == 0
+                && self.target_send.bookkeeping.in_flight_count() == 0
+                && !self.target_recvs.any_armed()
             {
                 break;
             }
@@ -1865,9 +1834,7 @@ impl Drop for ShardUring {
             let _ = self.ring.submitter().submit_with_args(1, &args);
         }
 
-        for slot in &mut self.target_recvs {
-            slot.socket = None;
-        }
+        self.target_recvs.clear_all_meta();
         let _ = self.ring.submitter().unregister_buf_ring(QUIC_RECV_BGID);
         let _ = self.ring.submitter().unregister_buf_ring(TARGET_RECV_BGID);
         if self.fixed_files {
@@ -2162,5 +2129,206 @@ mod tests {
         uring.process_target_recv_cancels();
         uring.submit().unwrap();
         uring.drain_completions(&server, &metrics, 64, 64, |_| {});
+    }
+
+    #[test]
+    fn shard_uring_target_recv_cancel_guard_ignores_stale_generation() {
+        let mut table = TargetRecvTable::with_capacity(2);
+        let queue = Arc::new(TargetRecvCancelQueue::new());
+        let first = table.allocate(10u64);
+        assert_eq!(first.slot_id, 0);
+        assert_eq!(first.generation, 1);
+
+        let guard1 = TargetRecvCancelGuard {
+            token: first,
+            queue: Arc::clone(&queue),
+        };
+        let ud1 = encode_target_recv_user_data(first);
+
+        // Simulate deferred normal CQE finishing last (`more = false`), closing request,
+        // and final cancellation releasing slot 0 before a fresh tunnel reuses it.
+        assert_eq!(
+            table.on_cqe(ud1, true, TargetCqeKind::Normal, false),
+            TargetCqeAction::Deliver
+        );
+        assert_eq!(
+            table.request_cancel(first),
+            TargetCancelAction::SubmitCancel(ud1)
+        );
+        assert_eq!(
+            table.on_cqe(ud1, false, TargetCqeKind::Canceled, false),
+            TargetCqeAction::Released
+        );
+        assert!(!table.is_active(first));
+
+        let second = table.allocate(20u64);
+        assert_eq!(second.slot_id, 0);
+        assert_eq!(second.generation, 2);
+        assert_eq!(table.get_meta(second), Some(&20));
+
+        // Dropping the stale guard and replaying a stale CQE or rearm must not
+        // cancel, disturb, or inspect the new tunnel occupying slot 0.
+        drop(guard1);
+        let mut drained = Vec::new();
+        queue.drain_into(&mut drained);
+        assert_eq!(drained, vec![first]);
+        assert_eq!(table.request_cancel(first), TargetCancelAction::Ignore);
+        assert_eq!(
+            table.on_cqe(ud1, false, TargetCqeKind::Normal, false),
+            TargetCqeAction::IgnoreStale
+        );
+        assert_eq!(table.try_rearm(first), None);
+        assert!(table.is_active(second));
+        assert_eq!(table.get_meta(second), Some(&20));
+        table.check_invariants();
+    }
+
+    #[test]
+    fn send_pool_bookkeeping_conserves_slots_across_randomized_traces() {
+        let mut pool = SendPoolBookkeeping::new(4);
+        let mut retry_scratch = [0u16; 4];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        pool.check_invariants();
+
+        for _ in 0..1024 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let op = (state >> 32) % 6;
+            let id_arg = ((state >> 40) % 5) as u16;
+            let choice = ((state >> 48) & 1) == 1;
+
+            match op {
+                0 => {
+                    if let Some(id) = pool.acquire_staged()
+                        && let Some(prev) = pool.replace_active(Some(id))
+                    {
+                        pool.submit_staged(prev);
+                    }
+                }
+                1 => {
+                    if let Some(id) = pool.acquire_staged() {
+                        if choice {
+                            pool.release_staged(id);
+                        } else {
+                            pool.submit_staged(id);
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(id) = pool.take_active() {
+                        if choice {
+                            pool.release_staged(id);
+                        } else {
+                            pool.submit_staged(id);
+                        }
+                    }
+                }
+                3 => {
+                    let was_in_flight = pool.is_in_flight(id_arg);
+                    assert_eq!(pool.complete_in_flight(id_arg), was_in_flight);
+                }
+                4 => {
+                    let was_in_flight = pool.is_in_flight(id_arg);
+                    assert_eq!(pool.defer_would_block(id_arg), was_in_flight);
+                }
+                _ => {
+                    let count = pool.drain_pending_retries_into(&mut retry_scratch);
+                    for (idx, &id) in retry_scratch[..count].iter().enumerate() {
+                        if ((state >> idx) & 1) == 1 {
+                            pool.release_pending_retry(id);
+                        } else {
+                            pool.resubmit_pending_retry(id);
+                        }
+                    }
+                }
+            }
+            pool.check_invariants();
+            assert!(pool.free_len() + pool.in_flight_count() <= 4);
+        }
+    }
+
+    #[test]
+    fn target_recv_table_conserves_slots_and_blocks_stale_tokens() {
+        let mut table = TargetRecvTable::<u64>::with_capacity(4);
+        let mut live: Vec<TargetRecvToken> = Vec::new();
+        let mut retired: Vec<TargetRecvToken> = Vec::new();
+        let mut next_meta = 1u64;
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        table.check_invariants();
+
+        for _ in 0..1024 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let op = (state >> 32) % 5;
+            let more = ((state >> 40) & 1) == 1;
+            let budget_exceeded = ((state >> 41) & 1) == 1;
+            let kind = match (state >> 42) % 3 {
+                0 => TargetCqeKind::Normal,
+                1 => TargetCqeKind::Canceled,
+                _ => TargetCqeKind::FatalError,
+            };
+
+            match op {
+                0 if live.len() < 4 => {
+                    let tok = table.allocate(next_meta);
+                    assert_eq!(table.get_meta(tok), Some(&next_meta));
+                    next_meta += 1;
+                    live.push(tok);
+                }
+                1 if !live.is_empty() => {
+                    let idx = ((state >> 44) as usize) % live.len();
+                    let tok = live[idx];
+                    if matches!(table.request_cancel(tok), TargetCancelAction::Released) {
+                        live.swap_remove(idx);
+                        retired.push(tok);
+                    }
+                }
+                2 if !live.is_empty() => {
+                    let idx = ((state >> 44) as usize) % live.len();
+                    let tok = live[idx];
+                    let ud = encode_target_recv_user_data(tok);
+                    match table.on_cqe(ud, more, kind, budget_exceeded) {
+                        TargetCqeAction::Released | TargetCqeAction::DeliverFatalAndReleased => {
+                            live.swap_remove(idx);
+                            retired.push(tok);
+                        }
+                        TargetCqeAction::DeliverAndRearm(rearm_tok) if ((state >> 48) & 1) == 1 => {
+                            assert_eq!(table.try_rearm(rearm_tok), Some(ud));
+                        }
+                        _ => {}
+                    }
+                }
+                3 if !live.is_empty() => {
+                    let idx = ((state >> 44) as usize) % live.len();
+                    let tok = live[idx];
+                    let _ = table.try_rearm(tok);
+                }
+                _ if !retired.is_empty() => {
+                    let idx = ((state >> 44) as usize) % retired.len();
+                    let stale = retired[idx];
+                    assert!(!table.is_active(stale));
+                    assert_eq!(table.get_meta(stale), None);
+                    assert_eq!(table.request_cancel(stale), TargetCancelAction::Ignore);
+                    assert_eq!(
+                        table.on_cqe(
+                            encode_target_recv_user_data(stale),
+                            more,
+                            kind,
+                            budget_exceeded,
+                        ),
+                        TargetCqeAction::IgnoreStale
+                    );
+                    assert_eq!(table.try_rearm(stale), None);
+                    table.on_drop_cqe(encode_target_recv_user_data(stale), false);
+                }
+                _ => {}
+            }
+            for &tok in &live {
+                assert!(table.is_active(tok));
+            }
+            table.check_invariants();
+        }
     }
 }

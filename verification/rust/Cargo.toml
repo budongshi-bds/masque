@@ -27,3 +27,6 @@ required-features = ["concurrency"]
 [[test]]
 name = "cache"
 required-features = ["concurrency"]
+[[test]]
+name = "uring_wake"
+required-features = ["concurrency"]

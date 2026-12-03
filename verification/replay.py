@@ -94,6 +94,12 @@ KANI_GROUPS = {
                           "ipv6_pool_cursor", "production_percent_triplet"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
+    "uring": (CORE_KANI, {
+        "uring_user_data_roundtrip_and_disjoint",
+        "uring_buf_ring_layout_and_indexing",
+        "uring_send_pool_slot_conservation",
+        "uring_target_recv_generation_and_lifecycle",
+    }),
 }
 KANI_COMPILER = r"rustc 1\.100\.0-nightly \(8925ea358 2026-08-20\)"
 
