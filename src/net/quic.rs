@@ -415,6 +415,16 @@ impl SendPacketBatch {
     fn active(&self) -> &[SendMessage] {
         &self.messages[..self.used]
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_each_packet(&self, mut visit: impl FnMut(&[u8], SocketAddr, SocketAddr)) {
+        for message in self.active() {
+            let seg = message.segment_size.max(1);
+            for packet in message.bytes().chunks(seg) {
+                visit(packet, message.from, message.to);
+            }
+        }
+    }
 }
 
 pub(crate) struct QuicUdpSocket {

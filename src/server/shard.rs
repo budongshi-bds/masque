@@ -14,7 +14,7 @@ pub(super) struct Shard {
     pub(super) shared: Arc<Shared>,
     /// Counters owned by this shard and aggregated per listener while scraping.
     pub(super) metrics: Arc<ShardMetrics>,
-    pub(super) socket: QuicUdpSocket,
+    pub(super) socket: Option<QuicUdpSocket>,
     pub(super) quic_config: quiche::Config,
     pub(super) h3_config: quiche::h3::Config,
     pub(super) connections: FxHashMap<u64, ClientConnection>,
@@ -30,16 +30,18 @@ pub(super) struct Shard {
     /// consult an optional override.
     pub(super) max_datagram_size: usize,
     pub(super) config: Arc<ServerConfig>,
-    pub(super) udp_response_tx: mpsc::Sender<UdpResponse>,
+    pub(super) udp_response_tx: WakeSender<UdpResponse>,
     pub(super) udp_response_rx: mpsc::Receiver<UdpResponse>,
-    pub(super) udp_setup_tx: mpsc::Sender<UdpSetupResult>,
+    pub(super) udp_setup_tx: WakeSender<UdpSetupResult>,
     pub(super) udp_setup_rx: mpsc::Receiver<UdpSetupResult>,
-    pub(super) tcp_event_tx: mpsc::Sender<TcpRelayEvent>,
+    pub(super) tcp_event_tx: WakeSender<TcpRelayEvent>,
     pub(super) tcp_event_rx: mpsc::Receiver<TcpRelayEvent>,
     pub(super) forward_rx: mpsc::Receiver<ForwardedPacketBatch>,
     pub(super) tun_rx: mpsc::Receiver<ForwardedTunBatch>,
-    pub(super) auth_tx: mpsc::Sender<AuthOutcome>,
+    pub(super) auth_tx: WakeSender<AuthOutcome>,
     pub(super) auth_rx: mpsc::Receiver<AuthOutcome>,
+    #[cfg(target_os = "linux")]
+    pub(super) wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
     /// Connections with work pending in the current event-loop round.
     pub(super) dirty: DirtySet,
     /// Connections ordered by their next QUIC or pacing deadline.
@@ -65,6 +67,7 @@ impl Shard {
         metrics: Arc<ShardMetrics>,
         forward_rx: mpsc::Receiver<ForwardedPacketBatch>,
         tun_rx: mpsc::Receiver<ForwardedTunBatch>,
+        #[cfg(target_os = "linux")] wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
     ) -> anyhow::Result<Self> {
         let max_datagram_size =
             listener.effective_quic_max_datagram_size(config.quic.max_datagram_size);
@@ -86,6 +89,8 @@ impl Shard {
             metrics,
             forward_rx,
             tun_rx,
+            #[cfg(target_os = "linux")]
+            wake,
         )
     }
 
@@ -102,6 +107,7 @@ impl Shard {
         metrics: Arc<ShardMetrics>,
         forward_rx: mpsc::Receiver<ForwardedPacketBatch>,
         tun_rx: mpsc::Receiver<ForwardedTunBatch>,
+        #[cfg(target_os = "linux")] wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             listener_shard_index < listener.shards,
@@ -164,6 +170,20 @@ impl Shard {
         let (udp_setup_tx, udp_setup_rx) = mpsc::channel(UDP_SETUP_QUEUE_CAPACITY);
         let (tcp_event_tx, tcp_event_rx) = mpsc::channel(TCP_RELAY_QUEUE_CAPACITY);
         let (auth_tx, auth_rx) = mpsc::channel(AUTH_RESULT_QUEUE_CAPACITY);
+        #[cfg(target_os = "linux")]
+        let (udp_response_tx, udp_setup_tx, tcp_event_tx, auth_tx) = (
+            WakeSender::with_wake(udp_response_tx, wake.clone()),
+            WakeSender::with_wake(udp_setup_tx, wake.clone()),
+            WakeSender::with_wake(tcp_event_tx, wake.clone()),
+            WakeSender::with_wake(auth_tx, wake.clone()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (udp_response_tx, udp_setup_tx, tcp_event_tx, auth_tx) = (
+            WakeSender::from(udp_response_tx),
+            WakeSender::from(udp_setup_tx),
+            WakeSender::from(tcp_event_tx),
+            WakeSender::from(auth_tx),
+        );
 
         Ok(Self {
             index,
@@ -175,7 +195,7 @@ impl Shard {
             ),
             shared,
             metrics,
-            socket,
+            socket: Some(socket),
             quic_config,
             h3_config,
             connections: FxHashMap::default(),
@@ -196,6 +216,8 @@ impl Shard {
             tun_rx,
             auth_tx,
             auth_rx,
+            #[cfg(target_os = "linux")]
+            wake,
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
@@ -205,14 +227,29 @@ impl Shard {
     }
 
     /// Run the server event loop.
-    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+    pub async fn run(self, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.config.quic.enable_io_uring
+            && self.shared.tun.is_none()
+            && let Some(wake) = self.wake.clone()
+        {
+            return self.run_uring(shutdown, wake).await;
+        }
+        self.run_tokio(shutdown).await
+    }
+
+    async fn run_tokio(mut self, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+        let socket = self.socket.as_ref().expect("Tokio shard socket present");
+        let udp_gro_enabled = socket.udp_gro_enabled();
+        let local_addr = socket.local_addr()?;
+
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut tun_recv = TunRecvBatch::new(self.config.ip_proxy.tun_mtu);
         let mut tun_send = TunSendBatch::new();
         let mut recv_batch = RecvPacketBatch::for_socket(
             MAX_QUIC_RECV_BATCH,
             self.max_datagram_size,
-            self.socket.udp_gro_enabled(),
+            udp_gro_enabled,
         );
         let mut send_batch = SendPacketBatch::new();
         let mut stateless_out = vec![0u8; MAX_DATAGRAM_SIZE];
@@ -231,8 +268,6 @@ impl Shard {
             tun_batches.resize_with(self.shared.tun_tx.len(), PendingTunBatch::default);
         }
         let mut tun_remainder = None;
-
-        let local_addr = self.socket.local_addr()?;
 
         let mut shutting_down = false;
         let mut drain_deadline: Option<Instant> = None;
@@ -284,7 +319,9 @@ impl Shard {
                 Timeout,
             }
 
-            let event = tokio::select! {
+            let event = {
+                let socket = self.socket.as_ref().expect("Tokio shard socket present");
+                tokio::select! {
                     _ = shutdown.wait_for(|requested| *requested), if !shutting_down => {
                         Event::Shutdown
                     }
@@ -320,12 +357,19 @@ impl Shard {
                         Event::AuthDone(outcome)
                     }
                     result = deadline_timer.timeout_at(
-                        next_wakeup, precise_wakeup, self.socket.recv_batch(&mut recv_batch)
+                        next_wakeup, precise_wakeup, socket.recv_batch(&mut recv_batch)
                     ) => match result {
                         Some(result) => Event::PacketBatch(result),
                         None => Event::Timeout,
                     },
+                }
             };
+
+            let udp_gso = self
+                .socket
+                .as_ref()
+                .expect("Tokio shard socket present")
+                .udp_gso_enabled();
 
             match event {
                 Event::Shutdown => {
@@ -353,30 +397,18 @@ impl Shard {
                         stateless_batch: &mut stateless_batch,
                         stateless_retries: &mut stateless_retries,
                         forward_batches: &mut forward_batches,
+                        udp_gso,
                     };
                     recv_batch.for_each_packet_mut(received, |packet, from| {
                         packet_count += 1;
                         byte_count += packet.len();
-                        if !shutting_down {
-                            self.handle_packet(packet, from, local_addr, &mut packet_output);
-                            return;
-                        }
-
-                        if let Ok(hdr) = quiche::Header::from_slice(packet, CONN_ID_LEN) {
-                            let Some(index) = self.local_cids.get(hdr.dcid.as_ref()) else {
-                                return;
-                            };
-                            let Some(client) = self.connections.get_mut(index) else {
-                                return;
-                            };
-                            let recv_info = quiche::RecvInfo {
-                                from,
-                                to: local_addr,
-                            };
-                            client.quic.recv(packet, recv_info).ok();
-                            let index = client.index;
-                            self.dirty.mark(index);
-                        }
+                        self.handle_ingested_packet(
+                            packet,
+                            from,
+                            local_addr,
+                            shutting_down,
+                            &mut packet_output,
+                        );
                     });
                     self.metrics.record_receive_batch(packet_count, byte_count);
                 }
@@ -415,6 +447,7 @@ impl Shard {
                         stateless_batch: &mut stateless_batch,
                         stateless_retries: &mut stateless_retries,
                         forward_batches: &mut forward_batches,
+                        udp_gso,
                     };
                     for packet in &mut batch.packets {
                         self.handle_packet(
@@ -442,8 +475,9 @@ impl Shard {
             }
 
             if !stateless_batch.is_empty() {
-                let udp_gso_before_send = self.socket.udp_gso_enabled();
-                match self.socket.send_batch(&stateless_batch).await {
+                let socket = self.socket.as_mut().expect("Tokio shard socket present");
+                let udp_gso_before_send = socket.udp_gso_enabled();
+                match socket.send_batch(&stateless_batch).await {
                     Ok(()) => {
                         self.metrics.record_send_batch(
                             stateless_batch.packet_count(),
@@ -453,7 +487,7 @@ impl Shard {
                     }
                     Err(error) => warn!(%error, "stateless QUIC response send failed"),
                 }
-                if udp_gso_before_send && !self.socket.udp_gso_enabled() {
+                if udp_gso_before_send && !socket.udp_gso_enabled() {
                     self.metrics.disable_udp_gso();
                 }
             }
@@ -498,51 +532,7 @@ impl Shard {
             self.drive_connections(&serviced, &mut out, &mut send_batch)
                 .await;
 
-            for index in &serviced {
-                if !self
-                    .connections
-                    .get(index)
-                    .is_some_and(|c| c.quic.is_closed())
-                {
-                    continue;
-                }
-
-                if let Some(client) = self.connections.remove(index) {
-                    self.timers.cancel(client.index);
-                    info!(connection_index = client.index, "connection closed");
-                    if !client.streams.rows::<IpTunnel>().is_empty() {
-                        let mut pool = self
-                            .shared
-                            .address_pool
-                            .lock()
-                            .expect("address pool poisoned");
-                        for tunnel in client.streams.values::<IpTunnel>() {
-                            pool.release_all(&tunnel.assigned_addrs);
-                        }
-                        self.shared.routing_table.remove_owned_batch(
-                            client.streams.values::<IpTunnel>().map(|tunnel| {
-                                (
-                                    tunnel.assigned_addrs.as_slice(),
-                                    TunnelOwner {
-                                        conn_id: client.index,
-                                        stream_id: tunnel.stream_id,
-                                    },
-                                )
-                            }),
-                        );
-                    }
-                    let mut cid_routes = self
-                        .shared
-                        .cid_shard
-                        .write()
-                        .expect("cid ownership poisoned");
-                    shard_packets::remove_connection_routes(
-                        &mut cid_routes,
-                        &mut self.local_cids,
-                        &client.published_cids,
-                    );
-                }
-            }
+            self.remove_closed_connections(&serviced);
 
             if shutting_down {
                 if self.connections.is_empty() {
@@ -557,30 +547,717 @@ impl Shard {
                         "drain timeout reached, forcing exit"
                     );
                     self.shared.metrics.record_forced_shutdown();
-                    for client in self.connections.values() {
-                        for tunnel in client.streams.values::<IpTunnel>() {
-                            self.shared
-                                .address_pool
-                                .lock()
-                                .expect("address pool poisoned")
-                                .release_all(&tunnel.assigned_addrs);
-                        }
-                    }
-                    let mut cid_routes = self
-                        .shared
-                        .cid_shard
-                        .write()
-                        .expect("cid ownership poisoned");
-                    for client in self.connections.values() {
-                        shard_packets::remove_connection_routes(
-                            &mut cid_routes,
-                            &mut self.local_cids,
-                            &client.published_cids,
-                        );
-                    }
+                    self.force_release_remaining_connections();
                     return Ok(());
                 }
             }
+        }
+    }
+
+    fn handle_ingested_packet(
+        &mut self,
+        packet: &mut [u8],
+        from: SocketAddr,
+        local_addr: SocketAddr,
+        shutting_down: bool,
+        output: &mut PacketOutput<'_>,
+    ) {
+        if !shutting_down {
+            self.handle_packet(packet, from, local_addr, output);
+            return;
+        }
+        if let Ok(hdr) = quiche::Header::from_slice(packet, CONN_ID_LEN) {
+            let Some(index) = self.local_cids.get(hdr.dcid.as_ref()) else {
+                return;
+            };
+            let Some(client) = self.connections.get_mut(index) else {
+                return;
+            };
+            let recv_info = quiche::RecvInfo {
+                from,
+                to: local_addr,
+            };
+            client.quic.recv(packet, recv_info).ok();
+            let index = client.index;
+            self.dirty.mark(index);
+        }
+    }
+
+    fn remove_closed_connections(&mut self, serviced: &[u64]) {
+        for index in serviced {
+            if !self
+                .connections
+                .get(index)
+                .is_some_and(|c| c.quic.is_closed())
+            {
+                continue;
+            }
+
+            if let Some(client) = self.connections.remove(index) {
+                self.timers.cancel(client.index);
+                info!(connection_index = client.index, "connection closed");
+                if !client.streams.rows::<IpTunnel>().is_empty() {
+                    let mut pool = self
+                        .shared
+                        .address_pool
+                        .lock()
+                        .expect("address pool poisoned");
+                    for tunnel in client.streams.values::<IpTunnel>() {
+                        pool.release_all(&tunnel.assigned_addrs);
+                    }
+                    self.shared.routing_table.remove_owned_batch(
+                        client.streams.values::<IpTunnel>().map(|tunnel| {
+                            (
+                                tunnel.assigned_addrs.as_slice(),
+                                TunnelOwner {
+                                    conn_id: client.index,
+                                    stream_id: tunnel.stream_id,
+                                },
+                            )
+                        }),
+                    );
+                }
+                let mut cid_routes = self
+                    .shared
+                    .cid_shard
+                    .write()
+                    .expect("cid ownership poisoned");
+                shard_packets::remove_connection_routes(
+                    &mut cid_routes,
+                    &mut self.local_cids,
+                    &client.published_cids,
+                );
+            }
+        }
+    }
+
+    fn force_release_remaining_connections(&mut self) {
+        for client in self.connections.values() {
+            for tunnel in client.streams.values::<IpTunnel>() {
+                self.shared
+                    .address_pool
+                    .lock()
+                    .expect("address pool poisoned")
+                    .release_all(&tunnel.assigned_addrs);
+            }
+        }
+        let mut cid_routes = self
+            .shared
+            .cid_shard
+            .write()
+            .expect("cid ownership poisoned");
+        for client in self.connections.values() {
+            shard_packets::remove_connection_routes(
+                &mut cid_routes,
+                &mut self.local_cids,
+                &client.published_cids,
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_uring(
+        mut self,
+        mut shutdown: watch::Receiver<bool>,
+        wake: Arc<crate::net::quic_uring::ShardWake>,
+    ) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::net::quic_uring::ShardUring;
+
+        enum UringStartup {
+            Ready,
+            Fallback {
+                shard: Box<Shard>,
+                std_socket: std::net::UdpSocket,
+                error: std::io::Error,
+            },
+        }
+
+        struct UringThreadGuard {
+            handle: Option<std::thread::JoinHandle<()>>,
+            abort: Arc<AtomicBool>,
+            wake: Arc<crate::net::quic_uring::ShardWake>,
+            shutdown_watcher: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for UringThreadGuard {
+            fn drop(&mut self) {
+                self.shutdown_watcher.abort();
+                self.abort.store(true, Ordering::Release);
+                self.wake.wake_always();
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let (std_socket, buffers, udp_gso, udp_gro, reuseport_cid_steering) = self
+            .socket
+            .take()
+            .expect("shard socket present")
+            .into_std()?;
+
+        let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let shutdown_flag = Arc::new(AtomicBool::new(*shutdown.borrow()));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let rt = tokio::runtime::Handle::current();
+
+        let thread_wake = Arc::clone(&wake);
+        let thread_shutdown = Arc::clone(&shutdown_flag);
+        let thread_abort = Arc::clone(&abort_flag);
+        let shard_index = self.index;
+        let handle = std::thread::Builder::new()
+            .name(format!("masque-shard-{shard_index}"))
+            .spawn(move || {
+                // `IORING_SETUP_SINGLE_ISSUER` binds to the OS thread that creates
+                // and submits on the ring, so `ShardUring::try_new` must run here.
+                let uring = match ShardUring::try_new(
+                    std_socket.as_raw_fd(),
+                    Arc::clone(&thread_wake),
+                    self.max_datagram_size,
+                    udp_gro,
+                    udp_gso,
+                ) {
+                    Ok(uring) => uring,
+                    Err(error) => {
+                        let _ = startup_tx.send(UringStartup::Fallback {
+                            shard: Box::new(self),
+                            std_socket,
+                            error,
+                        });
+                        return;
+                    }
+                };
+                let _ = startup_tx.send(UringStartup::Ready);
+                let _rt_guard = rt.enter();
+                let outcome =
+                    self.run_uring_loop(uring, std_socket, &thread_shutdown, &thread_abort);
+                let _ = done_tx.send(outcome);
+            })
+            .context("failed to spawn io_uring shard thread")?;
+
+        match startup_rx.await {
+            Ok(UringStartup::Fallback {
+                mut shard,
+                std_socket,
+                error,
+            }) => {
+                let _ = handle.join();
+                warn!(
+                    shard = shard.index,
+                    %error,
+                    "io_uring unavailable, falling back to Tokio shard loop"
+                );
+                let socket = QuicUdpSocket::from_std_parts(
+                    std_socket,
+                    buffers,
+                    udp_gso,
+                    udp_gro,
+                    reuseport_cid_steering,
+                )?;
+                shard.socket = Some(socket);
+                shard.run_tokio(shutdown).await
+            }
+            Ok(UringStartup::Ready) => {
+                let watcher_flag = Arc::clone(&shutdown_flag);
+                let watcher_wake = Arc::clone(&wake);
+                let shutdown_watcher = tokio::spawn(async move {
+                    if shutdown.wait_for(|requested| *requested).await.is_ok() {
+                        watcher_flag.store(true, Ordering::Release);
+                        watcher_wake.wake_always();
+                    }
+                });
+                let _guard = UringThreadGuard {
+                    handle: Some(handle),
+                    abort: abort_flag,
+                    wake,
+                    shutdown_watcher,
+                };
+                done_rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("io_uring shard thread exited unexpectedly"))?
+            }
+            Err(_) => {
+                let _ = handle.join();
+                anyhow::bail!("io_uring shard thread exited during startup")
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_uring_loop(
+        &mut self,
+        mut uring: crate::net::quic_uring::ShardUring,
+        std_socket: std::net::UdpSocket,
+        shutdown_flag: &std::sync::atomic::AtomicBool,
+        abort_flag: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct PendingUringChannels {
+            udp_response: Option<UdpResponse>,
+            tcp_event: Option<TcpRelayEvent>,
+            forwarded: Option<ForwardedPacketBatch>,
+            udp_setup: Option<UdpSetupResult>,
+            auth_outcome: Option<AuthOutcome>,
+        }
+
+        impl PendingUringChannels {
+            fn has_any(&self) -> bool {
+                self.udp_response.is_some()
+                    || self.tcp_event.is_some()
+                    || self.forwarded.is_some()
+                    || self.udp_setup.is_some()
+                    || self.auth_outcome.is_some()
+            }
+        }
+
+        let local_addr = std_socket.local_addr()?;
+        info!(
+            shard = self.index,
+            udp_gso = uring.udp_gso_enabled(),
+            "shard io_uring active"
+        );
+
+        let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+        let mut stateless_out = vec![0u8; MAX_DATAGRAM_SIZE];
+        let mut stateless_batch = SendPacketBatch::new();
+        let mut forward_batches: Vec<PendingForwardBatch> = (0..self.shared.forward_tx.len())
+            .map(|_| PendingForwardBatch::default())
+            .collect();
+        let mut target_stage_buf = Vec::new();
+        let mut target_gso_errors: Vec<(u64, u64)> = Vec::new();
+
+        let mut shutting_down = false;
+        let mut drain_deadline: Option<Instant> = None;
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+        let mut next_idle_sweep = Instant::now() + IDLE_SWEEP_INTERVAL;
+        self.metrics
+            .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
+        let mut applied_roster_generation = self.shared.clients.generation();
+        let mut serviced: Vec<u64> = Vec::new();
+
+        let mut prefer_channels = false;
+        let mut channel_cursor = 0usize;
+        let mut pending = PendingUringChannels::default();
+
+        loop {
+            if abort_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            self.dirty.end_round();
+            serviced.clear();
+            stateless_batch.clear();
+            for batch in &mut forward_batches {
+                debug_assert!(batch.packets.is_empty());
+                debug_assert_eq!(batch.bytes, 0);
+            }
+            let mut stateless_retries = 0usize;
+
+            if !shutting_down && shutdown_flag.load(Ordering::Acquire) {
+                info!(
+                    shard = self.index,
+                    connections = self.connections.len(),
+                    "shard draining connections"
+                );
+                shutting_down = true;
+                drain_deadline = Some(Instant::now() + DRAIN_TIMEOUT);
+                for client in self.connections.values_mut() {
+                    if let Some(h3) = &mut client.h3 {
+                        h3.send_goaway(&mut client.quic, 0).ok();
+                    }
+                    client.quic.close(true, 0x0, b"server shutting down").ok();
+                    self.dirty.mark(client.index);
+                }
+            }
+
+            // Alternate 1:1 between bounded QUIC receive batches and background
+            // channels under load so neither starves the other or coalesces into
+            // a single overgrown tail-latency round.
+            let metrics = Arc::clone(&self.metrics);
+            let mut serviced_channel = false;
+            if prefer_channels && !shutting_down {
+                uring.drain_completions(
+                    &std_socket,
+                    &metrics,
+                    0,
+                    |_| {},
+                    |conn_idx, stream_id| target_gso_errors.push((conn_idx, stream_id)),
+                );
+                prefer_channels = false;
+                for step in 0..5 {
+                    let slot = (channel_cursor + step) % 5;
+                    match slot {
+                        0 => {
+                            let item = pending
+                                .udp_response
+                                .take()
+                                .or_else(|| self.udp_response_rx.try_recv().ok());
+                            if let Some(response) = item {
+                                self.relay_target_datagrams(response);
+                                channel_cursor = (slot + 1) % 5;
+                                serviced_channel = true;
+                                break;
+                            }
+                        }
+                        1 => {
+                            let item = pending
+                                .tcp_event
+                                .take()
+                                .or_else(|| self.tcp_event_rx.try_recv().ok());
+                            if let Some(event) = item {
+                                self.handle_tcp_event_batch(event);
+                                channel_cursor = (slot + 1) % 5;
+                                serviced_channel = true;
+                                break;
+                            }
+                        }
+                        2 => {
+                            let item = pending
+                                .forwarded
+                                .take()
+                                .or_else(|| self.forward_rx.try_recv().ok());
+                            if let Some(mut batch) = item {
+                                debug_assert_eq!(
+                                    batch.bytes,
+                                    batch.packets.iter().map(|p| p.data.len()).sum::<usize>()
+                                );
+                                let mut packet_output = PacketOutput {
+                                    stateless: &mut stateless_out,
+                                    stateless_batch: &mut stateless_batch,
+                                    stateless_retries: &mut stateless_retries,
+                                    forward_batches: &mut forward_batches,
+                                    udp_gso: uring.udp_gso_enabled(),
+                                };
+                                for packet in &mut batch.packets {
+                                    self.handle_packet(
+                                        &mut packet.data,
+                                        packet.from,
+                                        local_addr,
+                                        &mut packet_output,
+                                    );
+                                }
+                                channel_cursor = (slot + 1) % 5;
+                                serviced_channel = true;
+                                break;
+                            }
+                        }
+                        3 => {
+                            let item = pending
+                                .udp_setup
+                                .take()
+                                .or_else(|| self.udp_setup_rx.try_recv().ok());
+                            if let Some(result) = item {
+                                self.handle_udp_setup_result(result);
+                                channel_cursor = (slot + 1) % 5;
+                                serviced_channel = true;
+                                break;
+                            }
+                        }
+                        4 => {
+                            let item = pending
+                                .auth_outcome
+                                .take()
+                                .or_else(|| self.auth_rx.try_recv().ok());
+                            if let Some(outcome) = item {
+                                self.handle_auth_result(outcome);
+                                channel_cursor = (slot + 1) % 5;
+                                serviced_channel = true;
+                                break;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            if !serviced_channel {
+                let udp_gso = uring.udp_gso_enabled();
+                let mut packet_output = PacketOutput {
+                    stateless: &mut stateless_out,
+                    stateless_batch: &mut stateless_batch,
+                    stateless_retries: &mut stateless_retries,
+                    forward_batches: &mut forward_batches,
+                    udp_gso,
+                };
+                let recv_packets = uring.drain_completions(
+                    &std_socket,
+                    &metrics,
+                    MAX_QUIC_RECV_BATCH,
+                    |pkt| {
+                        pkt.for_each_segment_mut(|packet, from| {
+                            self.handle_ingested_packet(
+                                packet,
+                                from,
+                                local_addr,
+                                shutting_down,
+                                &mut packet_output,
+                            );
+                        });
+                    },
+                    |conn_idx, stream_id| target_gso_errors.push((conn_idx, stream_id)),
+                );
+                if recv_packets > 0 {
+                    prefer_channels = !shutting_down;
+                } else if !shutting_down {
+                    for step in 0..5 {
+                        let slot = (channel_cursor + step) % 5;
+                        match slot {
+                            0 => {
+                                let item = pending
+                                    .udp_response
+                                    .take()
+                                    .or_else(|| self.udp_response_rx.try_recv().ok());
+                                if let Some(response) = item {
+                                    self.relay_target_datagrams(response);
+                                    channel_cursor = (slot + 1) % 5;
+                                    break;
+                                }
+                            }
+                            1 => {
+                                let item = pending
+                                    .tcp_event
+                                    .take()
+                                    .or_else(|| self.tcp_event_rx.try_recv().ok());
+                                if let Some(event) = item {
+                                    self.handle_tcp_event_batch(event);
+                                    channel_cursor = (slot + 1) % 5;
+                                    break;
+                                }
+                            }
+                            2 => {
+                                let item = pending
+                                    .forwarded
+                                    .take()
+                                    .or_else(|| self.forward_rx.try_recv().ok());
+                                if let Some(mut batch) = item {
+                                    debug_assert_eq!(
+                                        batch.bytes,
+                                        batch.packets.iter().map(|p| p.data.len()).sum::<usize>()
+                                    );
+                                    for packet in &mut batch.packets {
+                                        self.handle_packet(
+                                            &mut packet.data,
+                                            packet.from,
+                                            local_addr,
+                                            &mut packet_output,
+                                        );
+                                    }
+                                    channel_cursor = (slot + 1) % 5;
+                                    break;
+                                }
+                            }
+                            3 => {
+                                let item = pending
+                                    .udp_setup
+                                    .take()
+                                    .or_else(|| self.udp_setup_rx.try_recv().ok());
+                                if let Some(result) = item {
+                                    self.handle_udp_setup_result(result);
+                                    channel_cursor = (slot + 1) % 5;
+                                    break;
+                                }
+                            }
+                            4 => {
+                                let item = pending
+                                    .auth_outcome
+                                    .take()
+                                    .or_else(|| self.auth_rx.try_recv().ok());
+                                if let Some(outcome) = item {
+                                    self.handle_auth_result(outcome);
+                                    channel_cursor = (slot + 1) % 5;
+                                    break;
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+
+            for (conn_idx, stream_id) in target_gso_errors.drain(..) {
+                if let Some(client) = self.connections.get_mut(&conn_idx)
+                    && let Some(tunnel) = client
+                        .streams
+                        .get_mut::<crate::tunnel::udp::UdpTunnel>(&stream_id)
+                {
+                    tunnel.disable_udp_gso();
+                }
+            }
+
+            if self.shared.forward_tx.len() > 1 {
+                self.flush_forward_batches(&mut forward_batches);
+            }
+
+            if !stateless_batch.is_empty() {
+                uring.start_quic_group(&std_socket, &metrics);
+                stateless_batch.for_each_packet(|packet, from, to| {
+                    let info = quiche::SendInfo {
+                        from,
+                        to,
+                        at: Instant::now(),
+                    };
+                    uring.push_quic_packet(
+                        packet,
+                        info,
+                        MAX_DATAGRAM_SIZE,
+                        true,
+                        &std_socket,
+                        &metrics,
+                    );
+                });
+                uring.finish_quic_group(&std_socket, &metrics);
+                self.metrics.record_quic_retries_sent(stateless_retries);
+            }
+
+            self.expire_connection_timers(Instant::now());
+            self.dirty.take_into(&mut serviced);
+
+            if !shutting_down {
+                self.retry_tcp_connect_responses(&serviced);
+                self.retry_tcp_request_bodies(&serviced);
+                self.retry_udp_connect_responses(&serviced);
+                self.retry_ip_connect_responses(&serviced);
+                self.flush_tcp_responses(&serviced);
+                self.read_capsule_bodies(&serviced);
+                self.relay_client_datagrams_uring(
+                    &serviced,
+                    &mut uring,
+                    &std_socket,
+                    &mut target_stage_buf,
+                );
+                self.finish_capsule_bodies(&serviced);
+            }
+
+            let now = Instant::now();
+            if now >= next_idle_sweep {
+                let event_loop_lag = now.saturating_duration_since(next_idle_sweep);
+                self.metrics
+                    .record_heartbeat(self.shared.metrics.elapsed_millis(), event_loop_lag);
+                next_idle_sweep = now + IDLE_SWEEP_INTERVAL;
+                if !shutting_down {
+                    let generation = self.shared.clients.generation();
+                    if generation != applied_roster_generation {
+                        applied_roster_generation = generation;
+                        self.enforce_roster();
+                    }
+                    self.cleanup_idle_tunnels();
+                    self.dirty.take_into(&mut serviced);
+                }
+            }
+
+            self.drive_connections_uring(&serviced, &mut out, &mut uring, &std_socket);
+            self.remove_closed_connections(&serviced);
+
+            if shutting_down {
+                if self.connections.is_empty() {
+                    let _ = uring.submit();
+                    let flush_deadline = Instant::now() + Duration::from_millis(50);
+                    while uring.has_in_flight_quic_sends() && Instant::now() < flush_deadline {
+                        let _ = uring.submit_and_wait(Duration::from_millis(5));
+                        uring.drain_completions(&std_socket, &metrics, 0, |_| {}, |_, _| {});
+                    }
+                    info!(shard = self.index, "all connections drained, exiting");
+                    return Ok(());
+                }
+                if let Some(deadline) = drain_deadline
+                    && Instant::now() >= deadline
+                {
+                    warn!(
+                        remaining = self.connections.len(),
+                        "drain timeout reached, forcing exit"
+                    );
+                    self.shared.metrics.record_forced_shutdown();
+                    self.force_release_remaining_connections();
+                    let _ = uring.submit();
+                    return Ok(());
+                }
+            }
+
+            uring.ensure_armed();
+            if abort_flag.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            let mut next_wakeup = next_idle_sweep;
+            if let Some((_, deadline)) = self.timers.next_wakeup()
+                && deadline <= next_wakeup
+            {
+                next_wakeup = deadline;
+            }
+            if let Some(deadline) = drain_deadline
+                && deadline < next_wakeup
+            {
+                next_wakeup = deadline;
+            }
+
+            let now = Instant::now();
+            if (!shutting_down && shutdown_flag.load(Ordering::Acquire))
+                || uring.has_completions()
+                || pending.has_any()
+                || next_wakeup <= now
+            {
+                let _ = uring.submit();
+                continue;
+            }
+
+            // Dekker pre-sleep handshake: advertise `sleeping` before re-checking
+            // cross-thread channels and pending CQEs so no producer wakeup is lost.
+            uring.wake().enter_sleep();
+            if !shutting_down {
+                if pending.udp_response.is_none()
+                    && let Ok(v) = self.udp_response_rx.try_recv()
+                {
+                    pending.udp_response = Some(v);
+                }
+                if pending.tcp_event.is_none()
+                    && let Ok(v) = self.tcp_event_rx.try_recv()
+                {
+                    pending.tcp_event = Some(v);
+                }
+                if pending.forwarded.is_none()
+                    && let Ok(v) = self.forward_rx.try_recv()
+                {
+                    pending.forwarded = Some(v);
+                }
+                if pending.udp_setup.is_none()
+                    && let Ok(v) = self.udp_setup_rx.try_recv()
+                {
+                    pending.udp_setup = Some(v);
+                }
+                if pending.auth_outcome.is_none()
+                    && let Ok(v) = self.auth_rx.try_recv()
+                {
+                    pending.auth_outcome = Some(v);
+                }
+            }
+
+            let wake_now = abort_flag.load(Ordering::Acquire)
+                || (!shutting_down && shutdown_flag.load(Ordering::Acquire))
+                || uring.has_completions()
+                || pending.has_any();
+            if wake_now {
+                uring.wake().leave_sleep();
+                let _ = uring.submit();
+                continue;
+            }
+
+            let wait = next_wakeup.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                uring.wake().leave_sleep();
+                let _ = uring.submit();
+                continue;
+            }
+
+            if let Err(err) = uring.submit_and_wait(wait) {
+                error!(shard = self.index, %err, "io_uring submit_and_wait error");
+            }
+            uring.wake().leave_sleep();
         }
     }
 }

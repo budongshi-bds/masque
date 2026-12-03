@@ -330,6 +330,7 @@ impl Shard {
         packet: &[u8],
         from: SocketAddr,
         to: SocketAddr,
+        udp_gso: bool,
         batch: &mut SendPacketBatch,
     ) {
         batch.push(
@@ -339,7 +340,7 @@ impl Shard {
                 to,
                 at: Instant::now(),
             },
-            self.socket.udp_gso_enabled(),
+            udp_gso,
             MAX_DATAGRAM_SIZE,
         );
     }
@@ -387,6 +388,7 @@ impl Shard {
                         &output.stateless[..written],
                         local,
                         from,
+                        output.udp_gso,
                         output.stateless_batch,
                     ),
                     Err(error) => debug!(%error, "failed to build QUIC version negotiation"),
@@ -443,6 +445,7 @@ impl Shard {
                                 &output.stateless[..written],
                                 local,
                                 from,
+                                output.udp_gso,
                                 output.stateless_batch,
                             );
                             *output.stateless_retries += 1;

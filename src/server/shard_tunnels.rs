@@ -812,7 +812,7 @@ impl Shard {
                         let client_finished = pending.client_finished;
                         drop(pending);
 
-                        let mut tunnel = TcpTunnel::from_stream(
+                        let mut tunnel = TcpTunnel::from_stream_with_wake(
                             connection_index,
                             stream_id,
                             target_addr,
@@ -1211,7 +1211,7 @@ impl Shard {
 /// full. Awaiting this existing bounded channel adds no retry queue, and tunnel
 /// teardown aborts this wait with the rest of the receive task.
 async fn report_udp_receive_error(
-    response_tx: &mpsc::Sender<UdpResponse>,
+    response_tx: &WakeSender<UdpResponse>,
     connection_index: u64,
     stream_id: u64,
     error: std::io::Error,
@@ -1241,8 +1241,10 @@ mod udp_receive_tests {
     async fn udp_receive_failure_waits_for_full_queue_instead_of_losing_close() {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(response()).await.unwrap();
+        let wake_tx = WakeSender::from(tx);
         let task = tokio::spawn(async move {
-            report_udp_receive_error(&tx, 7, 4, std::io::ErrorKind::ConnectionRefused.into()).await;
+            report_udp_receive_error(&wake_tx, 7, 4, std::io::ErrorKind::ConnectionRefused.into())
+                .await;
         });
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
@@ -1265,8 +1267,10 @@ mod udp_receive_tests {
     async fn udp_receive_failure_wait_is_cancelled_when_tunnel_is_dropped() {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(response()).await.unwrap();
+        let wake_tx = WakeSender::from(tx);
         let task = tokio::spawn(async move {
-            report_udp_receive_error(&tx, 7, 4, std::io::ErrorKind::ConnectionRefused.into()).await;
+            report_udp_receive_error(&wake_tx, 7, 4, std::io::ErrorKind::ConnectionRefused.into())
+                .await;
         });
         let abort = task.abort_handle();
         let mut tunnel = UdpTunnel::new(4, "127.0.0.1:9".parse().unwrap())

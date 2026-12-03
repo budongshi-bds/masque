@@ -251,6 +251,24 @@ impl TcpTunnel {
         event_tx: mpsc::Sender<TcpRelayEvent>,
         read_retention: Arc<Semaphore>,
     ) -> Self {
+        Self::from_stream_with_wake(
+            connection_index,
+            stream_id,
+            target_addr,
+            stream,
+            event_tx.into(),
+            read_retention,
+        )
+    }
+
+    pub(crate) fn from_stream_with_wake(
+        connection_index: u64,
+        stream_id: u64,
+        target_addr: SocketAddr,
+        stream: TcpStream,
+        event_tx: crate::server::WakeSender<TcpRelayEvent>,
+        read_retention: Arc<Semaphore>,
+    ) -> Self {
         let (mut reader, mut writer) = stream.into_split();
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let queued_client_bytes = Arc::new(AtomicUsize::new(0));
@@ -606,7 +624,7 @@ pub(crate) fn spawn_tcp_connect(
     target: TcpTarget,
     policy: TargetPolicy,
     timeout: Duration,
-    event_tx: mpsc::Sender<TcpRelayEvent>,
+    event_tx: crate::server::WakeSender<TcpRelayEvent>,
     resolver: TargetResolver,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {

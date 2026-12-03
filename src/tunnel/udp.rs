@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::debug;
 #[cfg(target_os = "linux")]
@@ -333,7 +332,7 @@ pub(crate) fn spawn_udp_setup(
     timeout: Duration,
     enable_udp_gso: bool,
     max_datagram_size: usize,
-    result_tx: mpsc::Sender<UdpSetupResult>,
+    result_tx: crate::server::WakeSender<UdpSetupResult>,
     resolver: TargetResolver,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -368,7 +367,7 @@ pub struct UdpTunnel {
     /// `WouldBlock` without issuing a syscall immediately after registration.
     /// Keeping a standard-library duplicate avoids dropping the first client
     /// datagram while Tokio is still observing the socket's writable state.
-    send_socket: std::net::UdpSocket,
+    send_socket: Arc<std::net::UdpSocket>,
     /// Resolved target address.
     pub target_addr: SocketAddr,
     /// Timestamp of last datagram relayed (either direction).
@@ -407,7 +406,7 @@ impl UdpTunnel {
         Ok(Self {
             stream_id,
             socket: Arc::new(socket),
-            send_socket,
+            send_socket: Arc::new(send_socket),
             target_addr,
             last_activity: Instant::now(),
             recv_task: None,
@@ -432,7 +431,7 @@ impl UdpTunnel {
         Self {
             stream_id,
             socket,
-            send_socket,
+            send_socket: Arc::new(send_socket),
             target_addr,
             last_activity: Instant::now(),
             recv_task: Some(recv_task),
@@ -477,6 +476,34 @@ impl UdpTunnel {
 
     pub fn has_staged(&self) -> bool {
         !self.send_stage.is_empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_socket_arc(&self) -> &Arc<std::net::UdpSocket> {
+        &self.send_socket
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn udp_gso_enabled(&self) -> bool {
+        self.udp_gso
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn disable_udp_gso(&mut self) {
+        if self.udp_gso {
+            self.udp_gso = false;
+            warn!(
+                stream_id = self.stream_id,
+                "target UDP GSO unavailable under io_uring, falling back to individual datagrams"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_staged_into(&mut self, now: Instant, dst: &mut Vec<Bytes>) {
+        self.last_activity = now;
+        dst.clear();
+        dst.append(&mut self.send_stage);
     }
 
     /// Write every staged datagram, in one syscall where the platform allows.
