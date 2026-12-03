@@ -266,6 +266,7 @@ impl SendPoolBookkeeping {
         self.pending_retries.len()
     }
 
+    #[cfg(any(kani, test))]
     #[inline]
     pub(super) fn kernel_in_flight_count(&self) -> usize {
         self.in_flight - self.pending_retries.len()

@@ -655,6 +655,7 @@ pub(crate) struct ShardUring {
     quic_send: QuicSendPool,
     target_send: TargetSendPool,
     deferred_cqes: Vec<cqueue::Entry>,
+    deferred_scratch: Vec<cqueue::Entry>,
     cqe_scratch: Vec<cqueue::Entry>,
     pending_target_gso_disables: Vec<(u64, u64)>,
     quic_fd: RawFd,
@@ -666,6 +667,8 @@ pub(crate) struct ShardUring {
     wake_armed: bool,
     #[cfg(test)]
     fail_next_sqe_pushes: usize,
+    #[cfg(test)]
+    spill_cq_on_next_push_sqe: bool,
 }
 
 // SAFETY: `ShardUring` is moved once onto the dedicated shard OS thread and
@@ -784,6 +787,7 @@ impl ShardUring {
             quic_send: QuicSendPool::new(udp_gso),
             target_send: TargetSendPool::new(),
             deferred_cqes: Vec::with_capacity(64),
+            deferred_scratch: Vec::with_capacity(64),
             cqe_scratch: Vec::with_capacity(64),
             pending_target_gso_disables: Vec::new(),
             quic_fd,
@@ -795,6 +799,8 @@ impl ShardUring {
             wake_armed: false,
             #[cfg(test)]
             fail_next_sqe_pushes: 0,
+            #[cfg(test)]
+            spill_cq_on_next_push_sqe: false,
         };
 
         this.arm_recv();
@@ -1317,6 +1323,8 @@ impl ShardUring {
             cqes.extend(&mut cq);
         }
 
+        let mut batch_deferred = std::mem::take(&mut self.deferred_scratch);
+        batch_deferred.clear();
         let mut recv_packets = 0usize;
         let mut recv_bytes = 0usize;
         let mut target_recv_packets = 0usize;
@@ -1334,7 +1342,7 @@ impl ShardUring {
                             continue;
                         }
                         RecvBudget::Bounded(max_recv) if recv_packets >= max_recv => {
-                            self.deferred_cqes.push(cqe);
+                            batch_deferred.push(cqe);
                             continue;
                         }
                         RecvBudget::Bounded(_) => {}
@@ -1433,7 +1441,7 @@ impl ShardUring {
                             }
                         }
                         TargetCqeAction::Defer => {
-                            self.deferred_cqes.push(cqe);
+                            batch_deferred.push(cqe);
                         }
                         TargetCqeAction::DeliverFatalAndReleased
                         | TargetCqeAction::DeliverFatalKeepWaiting => {
@@ -1560,6 +1568,13 @@ impl ShardUring {
             }
         }
 
+        if !batch_deferred.is_empty() {
+            batch_deferred.append(&mut self.deferred_cqes);
+            std::mem::swap(&mut self.deferred_cqes, &mut batch_deferred);
+        }
+        batch_deferred.clear();
+        self.deferred_scratch = batch_deferred;
+
         self.recv_ring.publish();
         self.target_recv_ring.publish();
         if !quic_recv_budget.is_discard() && !self.recv_armed {
@@ -1579,39 +1594,52 @@ impl ShardUring {
         recv_packets
     }
 
-    fn drain_send_only(
-        &mut self,
-        std_socket: &std::net::UdpSocket,
-        metrics: &ShardMetrics,
-    ) -> usize {
+    fn drain_send_only(&mut self, std_socket: &std::net::UdpSocket, metrics: &ShardMetrics) {
         let mut pending = std::mem::take(&mut self.cqe_scratch);
-        pending.clear();
-        {
-            let mut cq = self.ring.completion();
-            pending.extend(&mut cq);
-        }
-        let reaped = pending.len();
-        for cqe in pending.drain(..) {
-            let (tag, slot_id) = decode_slot_user_data(cqe.user_data());
-            match tag {
-                TAG_QUIC_SEND => {
-                    self.finish_quic_send_cqe(slot_id, cqe.result(), std_socket, metrics);
-                }
-                TAG_TARGET_SEND => {
-                    if let Some(pair) = self.finish_target_send_cqe(slot_id, cqe.result(), metrics)
-                    {
-                        self.pending_target_gso_disables.push(pair);
+        let mut kept = std::mem::take(&mut self.deferred_scratch);
+        for pass in 0..2 {
+            pending.clear();
+            pending.append(&mut self.deferred_cqes);
+            {
+                let mut cq = self.ring.completion();
+                pending.extend(&mut cq);
+            }
+            if pending.is_empty() {
+                break;
+            }
+            kept.clear();
+            for cqe in pending.drain(..) {
+                let (tag, slot_id) = decode_slot_user_data(cqe.user_data());
+                match tag {
+                    TAG_QUIC_SEND => {
+                        self.finish_quic_send_cqe(slot_id, cqe.result(), std_socket, metrics);
                     }
+                    TAG_TARGET_SEND => {
+                        if let Some(pair) =
+                            self.finish_target_send_cqe(slot_id, cqe.result(), metrics)
+                        {
+                            self.pending_target_gso_disables.push(pair);
+                        }
+                    }
+                    TAG_QUIC_WRITABLE => {
+                        self.quic_send.writable_armed = false;
+                        self.flush_pending_quic_retries(std_socket, metrics);
+                    }
+                    _ => kept.push(cqe),
                 }
-                TAG_QUIC_WRITABLE => {
-                    self.quic_send.writable_armed = false;
-                    self.flush_pending_quic_retries(std_socket, metrics);
-                }
-                _ => self.deferred_cqes.push(cqe),
+            }
+            let spilled_during_drain = !self.deferred_cqes.is_empty();
+            if !kept.is_empty() {
+                kept.append(&mut self.deferred_cqes);
+                std::mem::swap(&mut self.deferred_cqes, &mut kept);
+            }
+            if !spilled_during_drain || pass == 1 {
+                break;
             }
         }
+        kept.clear();
+        self.deferred_scratch = kept;
         self.cqe_scratch = pending;
-        reaped
     }
 
     fn finish_quic_send_cqe(
@@ -1764,50 +1792,34 @@ impl ShardUring {
         if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
             return Some(id);
         }
+        // Reclaim send/writable completions already buffered in `deferred_cqes`
+        // or waiting in the kernel CQ without blocking the shard loop.
         self.drain_send_only(std_socket, metrics);
-        let mut empty_ebusy_rounds = 0u8;
-        loop {
+        if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
+            return Some(id);
+        }
+        if !self.ring.submission().is_empty()
+            || self.ring.submission().taskrun()
+            || self.ring.submission().cq_overflow()
+        {
+            if let Err(err) = self.submit()
+                && err.raw_os_error() == Some(libc::EBUSY)
+            {
+                self.drain_send_only(std_socket, metrics);
+                let _ = self.submit();
+            }
+            self.drain_send_only(std_socket, metrics);
             if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
                 return Some(id);
             }
-            if self.quic_send.bookkeeping.pending_retry_count() > 0 && !self.arm_quic_writable() {
-                self.flush_pending_quic_retries_sync(std_socket, metrics);
-                continue;
-            }
-            if self.quic_send.bookkeeping.kernel_in_flight_count() == 0
-                && !self.quic_send.writable_armed
-            {
-                warn!("io_uring QUIC send pool stalled with no kernel operations in flight");
-                return None;
-            }
-            match self.ring.submitter().submit_and_wait(1) {
-                Ok(_) => {
-                    empty_ebusy_rounds = 0;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
-                    let reaped = self.drain_send_only(std_socket, metrics);
-                    if reaped == 0 {
-                        empty_ebusy_rounds = empty_ebusy_rounds.saturating_add(1);
-                        if empty_ebusy_rounds >= 2 {
-                            warn!(
-                                %err,
-                                "io_uring CQ remains busy without new completions; bypassing slot pool"
-                            );
-                            return None;
-                        }
-                    } else {
-                        empty_ebusy_rounds = 0;
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    warn!(%err, "io_uring submit_and_wait failed while acquiring QUIC send slot");
-                    return None;
-                }
-            }
-            self.drain_send_only(std_socket, metrics);
         }
+        if self.quic_send.bookkeeping.pending_retry_count() > 0 && !self.arm_quic_writable() {
+            self.flush_pending_quic_retries_sync(std_socket, metrics);
+            if let Some(id) = self.quic_send.bookkeeping.acquire_staged() {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn acquire_target_slot(
@@ -1818,7 +1830,16 @@ impl ShardUring {
         if let Some(id) = self.target_send.bookkeeping.acquire_staged() {
             return Some(id);
         }
-        let _ = self.ring.submit();
+        self.drain_send_only(std_quic_socket, metrics);
+        if let Some(id) = self.target_send.bookkeeping.acquire_staged() {
+            return Some(id);
+        }
+        if let Err(err) = self.submit()
+            && err.raw_os_error() == Some(libc::EBUSY)
+        {
+            self.drain_send_only(std_quic_socket, metrics);
+            let _ = self.submit();
+        }
         self.drain_send_only(std_quic_socket, metrics);
         self.target_send.bookkeeping.acquire_staged()
     }
@@ -1918,6 +1939,20 @@ impl ShardUring {
         if self.fail_next_sqe_pushes > 0 {
             self.fail_next_sqe_pushes -= 1;
             return false;
+        }
+        #[cfg(test)]
+        if self.spill_cq_on_next_push_sqe {
+            self.spill_cq_on_next_push_sqe = false;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                let _ = self.submit_and_wait(Duration::from_millis(20));
+                self.spill_cq_to_deferred();
+                if self.deferred_cqes.iter().any(|cqe| {
+                    (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV && !cqueue::more(cqe.flags())
+                }) {
+                    break;
+                }
+            }
         }
 
         if self.ring.submission().is_full()
@@ -2642,6 +2677,326 @@ mod tests {
             uring.submit_and_wait(Duration::from_millis(20)).unwrap();
         }
         assert_eq!(delivered_target_events, 0);
+    }
+
+    #[test]
+    fn shard_uring_acquire_quic_slot_reclaims_deferred_send_cqe_and_falls_back_without_blocking() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let wake = Arc::new(ShardWake::new().unwrap());
+        let mut uring = match ShardUring::try_new(server.as_raw_fd(), wake, 1350, false, false) {
+            Ok(uring) => uring,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS)
+                        | Some(libc::EPERM)
+                        | Some(libc::EINVAL)
+                        | Some(libc::EOPNOTSUPP)
+                ) =>
+            {
+                return;
+            }
+            Err(err) => panic!("unexpected ShardUring init failure: {err}"),
+        };
+
+        let metrics = crate::metrics::Metrics::new(false)
+            .register_listener(server_addr, "http3", "none", 1, false, false)
+            .pop()
+            .expect("single shard metrics");
+
+        // Send one QUIC recv + one QUIC send and spill both real CQEs into
+        // `deferred_cqes` so `deferred_cqes` holds the completion for `sent_slot`.
+        client.send_to(b"keep-in-deferred", server_addr).unwrap();
+        let info = quiche::SendInfo {
+            from: server_addr,
+            to: client_addr,
+            at: Instant::now(),
+        };
+        uring.start_quic_group(&server, &metrics);
+        uring.push_quic_packet(b"slot-0-send", info, 1350, true, &server, &metrics);
+        uring.finish_quic_group(&server, &metrics);
+        uring.submit().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut sent_slot = None;
+        while Instant::now() < deadline {
+            uring.spill_cq_to_deferred();
+            let has_recv = uring
+                .deferred_cqes
+                .iter()
+                .any(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV && cqe.result() >= 0);
+            sent_slot = uring
+                .deferred_cqes
+                .iter()
+                .find(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_SEND)
+                .map(|cqe| decode_slot_user_data(cqe.user_data()).1);
+            if has_recv && sent_slot.is_some() {
+                break;
+            }
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+        }
+        let sent_slot = sent_slot.expect("expected deferred TAG_QUIC_SEND CQE");
+
+        let mut buf = [0u8; 64];
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"slot-0-send");
+
+        // Occupy every remaining slot so the send pool is 100% saturated and the
+        // kernel CQ is empty, forcing `acquire_quic_slot` to reclaim from `deferred_cqes`.
+        let cap = uring.quic_send.slots.len();
+        let mut synthetic_slots = Vec::with_capacity(cap.saturating_sub(1));
+        while let Some(id) = uring.quic_send.bookkeeping.acquire_staged() {
+            uring.quic_send.bookkeeping.submit_staged(id);
+            synthetic_slots.push(id);
+        }
+        assert_eq!(uring.quic_send.bookkeeping.free_len(), 0);
+        assert_eq!(uring.quic_send.bookkeeping.in_flight_count(), cap);
+
+        let reclaimed = uring.acquire_quic_slot(&server, &metrics);
+        assert_eq!(reclaimed, Some(sent_slot));
+        assert!(
+            !uring
+                .deferred_cqes
+                .iter()
+                .any(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_SEND)
+        );
+        assert!(
+            uring
+                .deferred_cqes
+                .iter()
+                .any(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV)
+        );
+        uring.quic_send.bookkeeping.release_staged(sent_slot);
+
+        // Even with `POLLOUT` armed and all slots busy awaiting completions,
+        // `push_quic_packet` must not block and must fall back synchronously.
+        let retry_slot = uring.quic_send.bookkeeping.acquire_staged().unwrap();
+        uring.quic_send.slots[retry_slot as usize].reset(b"wouldblock-retry", info, true);
+        uring.quic_send.bookkeeping.submit_staged(retry_slot);
+        assert!(uring.quic_send.bookkeeping.defer_would_block(retry_slot));
+        uring.quic_send.writable_armed = true;
+        assert_eq!(uring.quic_send.bookkeeping.free_len(), 0);
+
+        let start = Instant::now();
+        uring.push_quic_packet(
+            b"sync-fallback-when-full",
+            info,
+            1350,
+            true,
+            &server,
+            &metrics,
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "full send pool must fall back synchronously without waiting for POLLOUT"
+        );
+        let (n, peer) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(peer, server_addr);
+        assert_eq!(&buf[..n], b"sync-fallback-when-full");
+
+        // Clear synthetic bookkeeping before teardown.
+        uring.quic_send.writable_armed = false;
+        let mut retries = [0u16; QUIC_SEND_SLOTS_PLAIN];
+        let count = uring
+            .quic_send
+            .bookkeeping
+            .drain_pending_retries_into(&mut retries);
+        for &id in &retries[..count] {
+            uring.quic_send.bookkeeping.release_pending_retry(id);
+        }
+        for id in synthetic_slots {
+            let _ = uring.quic_send.bookkeeping.complete_in_flight(id);
+        }
+    }
+
+    #[test]
+    fn shard_uring_cq_spill_during_drain_preserves_multishot_order() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let wake = Arc::new(ShardWake::new().unwrap());
+        let mut uring = match ShardUring::try_new(server.as_raw_fd(), wake, 1350, false, false) {
+            Ok(uring) => uring,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS)
+                        | Some(libc::EPERM)
+                        | Some(libc::EINVAL)
+                        | Some(libc::EOPNOTSUPP)
+                ) =>
+            {
+                return;
+            }
+            Err(err) => panic!("unexpected ShardUring init failure: {err}"),
+        };
+
+        let metrics = crate::metrics::Metrics::new(false)
+            .register_listener(server_addr, "http3", "none", 1, false, false)
+            .pop()
+            .expect("single shard metrics");
+
+        // 1. Capture `pkt-1` (multishot `F_MORE`) into `deferred_cqes`.
+        client.send_to(b"pkt-1", server_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+            uring.spill_cq_to_deferred();
+            if uring
+                .deferred_cqes
+                .iter()
+                .any(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV && cqe.result() >= 0)
+            {
+                break;
+            }
+        }
+
+        // 2. Stage a `PendingRetry` QUIC send and capture a real `TAG_QUIC_WRITABLE`
+        // CQE after `pkt-1` so draining will execute `push_sqe` mid-batch.
+        let retry_slot = uring.quic_send.bookkeeping.acquire_staged().unwrap();
+        let info = quiche::SendInfo {
+            from: server_addr,
+            to: client_addr,
+            at: Instant::now(),
+        };
+        uring.quic_send.slots[retry_slot as usize].reset(b"retry-pkt", info, true);
+        uring.quic_send.bookkeeping.submit_staged(retry_slot);
+        assert!(uring.quic_send.bookkeeping.defer_would_block(retry_slot));
+        assert!(uring.arm_quic_writable());
+        uring.submit().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            uring.spill_cq_to_deferred();
+            if uring
+                .deferred_cqes
+                .iter()
+                .any(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_WRITABLE)
+            {
+                break;
+            }
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+        }
+
+        // 3. Capture `pkt-2` (multishot `F_MORE`) after `TAG_QUIC_WRITABLE`.
+        client.send_to(b"pkt-2", server_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+            uring.spill_cq_to_deferred();
+            let recv_count = uring
+                .deferred_cqes
+                .iter()
+                .filter(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV && cqe.result() >= 0)
+                .count();
+            if recv_count >= 2 {
+                break;
+            }
+        }
+        let initial_recvs = uring
+            .deferred_cqes
+            .iter()
+            .filter(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV)
+            .count();
+        assert_eq!(initial_recvs, 2);
+        assert!(
+            uring
+                .deferred_cqes
+                .iter()
+                .all(|cqe| (cqe.user_data() & TAG_MASK) != TAG_QUIC_RECV
+                    || cqueue::more(cqe.flags()))
+        );
+
+        // Queue `AsyncCancel(TAG_QUIC_RECV)` on SQ without submitting yet, then
+        // let the mid-drain `TAG_QUIC_WRITABLE` retry submit it and spill the
+        // terminal `!F_MORE` CQE while `pkt-2` (`F_MORE`) is still to be deferred.
+        let cancel = opcode::AsyncCancel::new(TAG_QUIC_RECV)
+            .build()
+            .user_data(TAG_CANCEL);
+        assert!(uring.push_sqe(cancel));
+        uring.spill_cq_on_next_push_sqe = true;
+
+        let mut delivered = Vec::new();
+        uring.drain_completions(
+            &server,
+            &metrics,
+            RecvBudget::Bounded(1),
+            RecvBudget::Bounded(64),
+            |ev| {
+                if let ShardUringEvent::QuicRecv(pkt) = ev {
+                    pkt.for_each_segment_mut(|seg, _| delivered.push(seg.to_vec()));
+                }
+            },
+        );
+        assert_eq!(delivered, vec![b"pkt-1".to_vec()]);
+        let deferred_more_flags: Vec<bool> = uring
+            .deferred_cqes
+            .iter()
+            .filter(|cqe| (cqe.user_data() & TAG_MASK) == TAG_QUIC_RECV)
+            .map(|cqe| cqueue::more(cqe.flags()))
+            .collect();
+        assert_eq!(
+            deferred_more_flags,
+            vec![true, false],
+            "older deferred F_MORE CQE must precede newer spilled terminal !F_MORE CQE"
+        );
+
+        // Next drain must consume `pkt-2` before terminal `!F_MORE` and re-arm QUIC recv.
+        uring.drain_completions(
+            &server,
+            &metrics,
+            RecvBudget::Bounded(64),
+            RecvBudget::Bounded(64),
+            |ev| {
+                if let ShardUringEvent::QuicRecv(pkt) = ev {
+                    pkt.for_each_segment_mut(|seg, _| delivered.push(seg.to_vec()));
+                }
+            },
+        );
+        assert_eq!(delivered, vec![b"pkt-1".to_vec(), b"pkt-2".to_vec()]);
+        assert!(
+            uring.recv_armed,
+            "QUIC recv must be re-armed after consuming terminal !F_MORE CQE"
+        );
+
+        // Confirm the re-armed multishot QUIC receive actually receives `pkt-3`.
+        uring.submit().unwrap();
+        client.send_to(b"pkt-3", server_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while delivered.len() < 3 && Instant::now() < deadline {
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+            uring.drain_completions(
+                &server,
+                &metrics,
+                RecvBudget::Bounded(64),
+                RecvBudget::Bounded(64),
+                |ev| {
+                    if let ShardUringEvent::QuicRecv(pkt) = ev {
+                        pkt.for_each_segment_mut(|seg, _| delivered.push(seg.to_vec()));
+                    }
+                },
+            );
+        }
+        assert_eq!(
+            delivered,
+            vec![b"pkt-1".to_vec(), b"pkt-2".to_vec(), b"pkt-3".to_vec()]
+        );
     }
 
     #[test]
