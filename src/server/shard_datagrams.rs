@@ -502,10 +502,25 @@ impl Shard {
 
     /// Forward a bounded batch of target responses before servicing other events.
     pub(super) fn relay_target_datagrams(&mut self, first: UdpResponse) {
+        self.relay_target_datagrams_bounded(first, usize::MAX);
+    }
+
+    /// Forward target responses up to both `MAX_UDP_RESPONSES_PER_ROUND` batches
+    /// and `max_datagrams` total datagrams.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn relay_target_datagrams_bounded(
+        &mut self,
+        first: UdpResponse,
+        max_datagrams: usize,
+    ) {
         let mut first = Some(first);
         let now = Instant::now();
+        let mut delivered_datagrams = 0usize;
 
         for _ in 0..MAX_UDP_RESPONSES_PER_ROUND {
+            if delivered_datagrams >= max_datagrams {
+                break;
+            }
             let Some(batch) = first
                 .take()
                 .or_else(|| self.udp_response_rx.try_recv().ok())
@@ -528,6 +543,7 @@ impl Shard {
                     tunnel.last_activity = now;
 
                     let datagram_count = datagrams.len();
+                    delivered_datagrams = delivered_datagrams.saturating_add(datagram_count);
                     let mut oversize = 0;
                     for (index, datagram) in datagrams.into_packets().enumerate() {
                         if !native {
@@ -742,7 +758,7 @@ mod tests {
             ResolverBudget::default().connection(),
         );
         let mut tunnel = UdpTunnel::new(0, peer).await.unwrap();
-        let socket = Arc::downgrade(&tunnel.socket);
+        let socket = Arc::downgrade(tunnel.socket.as_ref().unwrap());
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();
         tunnel.recv_task = Some(task);

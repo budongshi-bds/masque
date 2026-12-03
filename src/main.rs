@@ -447,9 +447,11 @@ fn main() -> anyhow::Result<()> {
     // certificate credentials. Only a config that was actually loaded from
     // disk is reloadable; defaults have no file to re-read.
     let reload_path = cli.config.exists().then_some(cli.config);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(workers) = masque::server::recommended_tokio_worker_threads(&cfg) {
+        runtime_builder.worker_threads(workers);
+    }
+    let runtime = runtime_builder.enable_all().build()?;
     runtime.block_on(async move {
         let mut server = Server::bind_with_reload(cfg, reload_path).await?;
         #[cfg(unix)]

@@ -134,7 +134,6 @@ impl Drop for EarlyUdpDatagrams {
 pub(crate) struct ConnectedUdpTarget {
     target_addr: SocketAddr,
     send_socket: std::net::UdpSocket,
-    recv_socket: UdpSocket,
     udp_gso: bool,
 }
 
@@ -151,24 +150,38 @@ pub(crate) struct Http2UdpTarget {
 impl ConnectedUdpTarget {
     /// Retain the Tokio receiver together with the synchronous descriptor used
     /// for batched sends on Linux.
-    pub(crate) fn into_http2(self) -> Http2UdpTarget {
-        Http2UdpTarget {
+    pub(crate) fn into_http2(self) -> std::io::Result<Http2UdpTarget> {
+        let recv_socket = self.send_socket.try_clone()?;
+        recv_socket.set_nonblocking(true)?;
+        let socket = UdpSocket::from_std(recv_socket)?;
+        Ok(Http2UdpTarget {
             send_socket: self.send_socket,
-            socket: self.recv_socket,
+            socket,
             target_addr: self.target_addr,
             udp_gso: self.udp_gso,
-        }
+        })
     }
 
     /// Split out every descriptor and the negotiated offload state HTTP/3
-    /// needs when it installs the live tunnel.
-    pub(crate) fn into_http3(self) -> (std::net::UdpSocket, Arc<UdpSocket>, SocketAddr, bool) {
-        (
+    /// needs when it installs a Tokio-backed tunnel.
+    pub(crate) fn into_http3(
+        self,
+    ) -> std::io::Result<(std::net::UdpSocket, Arc<UdpSocket>, SocketAddr, bool)> {
+        let recv_socket = self.send_socket.try_clone()?;
+        recv_socket.set_nonblocking(true)?;
+        Ok((
             self.send_socket,
-            Arc::new(self.recv_socket),
+            Arc::new(UdpSocket::from_std(recv_socket)?),
             self.target_addr,
             self.udp_gso,
-        )
+        ))
+    }
+
+    /// Hand over the connected UDP descriptor directly to `ShardUring` without
+    /// duplicating or registering it with Tokio's reactor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_http3_uring(self) -> (std::net::UdpSocket, SocketAddr, bool) {
+        (self.send_socket, self.target_addr, self.udp_gso)
     }
 }
 
@@ -310,14 +323,9 @@ fn open_connected_udp(
         false
     };
 
-    let recv_socket = send_socket.try_clone()?;
-    recv_socket.set_nonblocking(true)?;
-    let recv_socket = UdpSocket::from_std(recv_socket)?;
-
     Ok(ConnectedUdpTarget {
         target_addr,
         send_socket,
-        recv_socket,
         udp_gso,
     })
 }
@@ -359,9 +367,9 @@ pub(crate) fn spawn_udp_setup(
 pub struct UdpTunnel {
     /// The HTTP/3 stream ID this tunnel is bound to.
     pub stream_id: u64,
-    /// Tokio socket used by the background target-response receiver.
-    pub socket: Arc<UdpSocket>,
-    /// A duplicate descriptor used for immediate nonblocking sends.
+    /// Tokio socket used by the background target-response receiver (when not `io_uring`-driven).
+    pub socket: Option<Arc<UdpSocket>>,
+    /// A duplicate descriptor used for immediate nonblocking sends (and Linux `io_uring` I/O).
     ///
     /// `tokio::net::UdpSocket::try_send()` is readiness-gated and can return
     /// `WouldBlock` without issuing a syscall immediately after registration.
@@ -374,6 +382,9 @@ pub struct UdpTunnel {
     pub last_activity: Instant,
     /// Background task that waits for target responses and wakes the server.
     pub(crate) recv_task: Option<JoinHandle<()>>,
+    /// Releases `ShardUring` multishot receive state when this tunnel drops.
+    #[cfg(target_os = "linux")]
+    _uring_recv_cancel: Option<crate::net::quic_uring::TargetRecvCancelGuard>,
     /// Client datagrams staged for one batched write to the target.
     ///
     /// A client burst arrives as several datagrams in one event-loop round;
@@ -389,12 +400,8 @@ impl UdpTunnel {
     /// Create a new UDP tunnel by binding a local socket and connecting it to
     /// the target.
     pub async fn new(stream_id: u64, target_addr: SocketAddr) -> std::io::Result<Self> {
-        let ConnectedUdpTarget {
-            target_addr,
-            send_socket,
-            recv_socket: socket,
-            ..
-        } = open_connected_udp(target_addr, false, 0)?;
+        let prepared = open_connected_udp(target_addr, false, 0)?;
+        let (send_socket, socket, target_addr, _) = prepared.into_http3()?;
 
         debug!(
             stream_id,
@@ -405,11 +412,13 @@ impl UdpTunnel {
 
         Ok(Self {
             stream_id,
-            socket: Arc::new(socket),
+            socket: Some(socket),
             send_socket: Arc::new(send_socket),
             target_addr,
             last_activity: Instant::now(),
             recv_task: None,
+            #[cfg(target_os = "linux")]
+            _uring_recv_cancel: None,
             send_stage: Vec::new(),
             in_flush_list: false,
             #[cfg(target_os = "linux")]
@@ -430,11 +439,13 @@ impl UdpTunnel {
 
         Self {
             stream_id,
-            socket,
+            socket: Some(socket),
             send_socket: Arc::new(send_socket),
             target_addr,
             last_activity: Instant::now(),
             recv_task: Some(recv_task),
+            #[cfg(target_os = "linux")]
+            _uring_recv_cancel: None,
             send_stage: Vec::new(),
             in_flush_list: false,
             #[cfg(target_os = "linux")]
@@ -442,9 +453,34 @@ impl UdpTunnel {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_uring_socket(
+        stream_id: u64,
+        target_addr: SocketAddr,
+        send_socket: Arc<std::net::UdpSocket>,
+        udp_gso: bool,
+        cancel_guard: crate::net::quic_uring::TargetRecvCancelGuard,
+    ) -> Self {
+        Self {
+            stream_id,
+            socket: None,
+            send_socket,
+            target_addr,
+            last_activity: Instant::now(),
+            recv_task: None,
+            _uring_recv_cancel: Some(cancel_guard),
+            send_stage: Vec::new(),
+            in_flush_list: false,
+            udp_gso,
+        }
+    }
+
     /// Forward a payload from the client to the target.
     pub async fn send_to_target(&mut self, payload: &[u8]) -> std::io::Result<()> {
-        self.socket.send(payload).await?;
+        let Some(socket) = &self.socket else {
+            return self.try_send_to_target(payload);
+        };
+        socket.send(payload).await?;
         self.last_activity = Instant::now();
         Ok(())
     }
@@ -595,7 +631,13 @@ impl UdpTunnel {
 
     /// Wait for a packet from the target.
     pub async fn recv_from_target(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.socket.recv(buf).await?;
+        let socket = self.socket.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "io_uring target socket does not expose Tokio receiver",
+            )
+        })?;
+        let n = socket.recv(buf).await?;
         self.last_activity = Instant::now();
         Ok(n)
     }
@@ -689,7 +731,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let prepared_target = prepared.into_http2();
+        let prepared_target = prepared.into_http2().unwrap();
         let socket = prepared_target.socket;
         assert_eq!(prepared_target.target_addr, target_addr);
 

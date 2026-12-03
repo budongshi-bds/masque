@@ -179,7 +179,7 @@ pub(super) async fn serve(
         socket,
         target_addr,
         udp_gso,
-    } = prepared.into_http2();
+    } = prepared.into_http2()?;
     #[cfg(target_os = "linux")]
     let mut udp_gso = udp_gso;
     #[cfg(not(target_os = "linux"))]

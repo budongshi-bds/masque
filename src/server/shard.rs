@@ -831,6 +831,10 @@ impl Shard {
             .collect();
         let mut target_stage_buf = Vec::new();
         let mut target_gso_errors: Vec<(u64, u64)> = Vec::new();
+        let mut target_encode_scratch = bytes::BytesMut::with_capacity(
+            crate::net::target_udp::TARGET_BATCH_SIZE
+                * (self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE) + 16),
+        );
 
         let mut shutting_down = false;
         let mut drain_deadline: Option<Instant> = None;
@@ -841,8 +845,6 @@ impl Shard {
         let mut applied_roster_generation = self.shared.clients.generation();
         let mut serviced: Vec<u64> = Vec::new();
 
-        let mut prefer_channels = false;
-        let mut channel_cursor = 0usize;
         let mut pending = PendingUringChannels::default();
 
         loop {
@@ -876,120 +878,31 @@ impl Shard {
                 }
             }
 
-            // Alternate 1:1 between bounded QUIC receive batches and background
-            // channels under load so neither starves the other or coalesces into
-            // a single overgrown tail-latency round.
+            // Service both bounded QUIC receive completions and bounded
+            // background channel work in the same round so ACKs and echoed
+            // responses coalesce cleanly without bimodal two-round stalling.
             let metrics = Arc::clone(&self.metrics);
-            let mut serviced_channel = false;
-            if prefer_channels && !shutting_down {
-                uring.drain_completions(
-                    &std_socket,
-                    &metrics,
-                    0,
-                    |_| {},
-                    |conn_idx, stream_id| target_gso_errors.push((conn_idx, stream_id)),
-                );
-                prefer_channels = false;
-                for step in 0..5 {
-                    let slot = (channel_cursor + step) % 5;
-                    match slot {
-                        0 => {
-                            let item = pending
-                                .udp_response
-                                .take()
-                                .or_else(|| self.udp_response_rx.try_recv().ok());
-                            if let Some(response) = item {
-                                self.relay_target_datagrams(response);
-                                channel_cursor = (slot + 1) % 5;
-                                serviced_channel = true;
-                                break;
-                            }
-                        }
-                        1 => {
-                            let item = pending
-                                .tcp_event
-                                .take()
-                                .or_else(|| self.tcp_event_rx.try_recv().ok());
-                            if let Some(event) = item {
-                                self.handle_tcp_event_batch(event);
-                                channel_cursor = (slot + 1) % 5;
-                                serviced_channel = true;
-                                break;
-                            }
-                        }
-                        2 => {
-                            let item = pending
-                                .forwarded
-                                .take()
-                                .or_else(|| self.forward_rx.try_recv().ok());
-                            if let Some(mut batch) = item {
-                                debug_assert_eq!(
-                                    batch.bytes,
-                                    batch.packets.iter().map(|p| p.data.len()).sum::<usize>()
-                                );
-                                let mut packet_output = PacketOutput {
-                                    stateless: &mut stateless_out,
-                                    stateless_batch: &mut stateless_batch,
-                                    stateless_retries: &mut stateless_retries,
-                                    forward_batches: &mut forward_batches,
-                                    udp_gso: uring.udp_gso_enabled(),
-                                };
-                                for packet in &mut batch.packets {
-                                    self.handle_packet(
-                                        &mut packet.data,
-                                        packet.from,
-                                        local_addr,
-                                        &mut packet_output,
-                                    );
-                                }
-                                channel_cursor = (slot + 1) % 5;
-                                serviced_channel = true;
-                                break;
-                            }
-                        }
-                        3 => {
-                            let item = pending
-                                .udp_setup
-                                .take()
-                                .or_else(|| self.udp_setup_rx.try_recv().ok());
-                            if let Some(result) = item {
-                                self.handle_udp_setup_result(result);
-                                channel_cursor = (slot + 1) % 5;
-                                serviced_channel = true;
-                                break;
-                            }
-                        }
-                        4 => {
-                            let item = pending
-                                .auth_outcome
-                                .take()
-                                .or_else(|| self.auth_rx.try_recv().ok());
-                            if let Some(outcome) = item {
-                                self.handle_auth_result(outcome);
-                                channel_cursor = (slot + 1) % 5;
-                                serviced_channel = true;
-                                break;
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
-
-            if !serviced_channel {
-                let udp_gso = uring.udp_gso_enabled();
-                let mut packet_output = PacketOutput {
-                    stateless: &mut stateless_out,
-                    stateless_batch: &mut stateless_batch,
-                    stateless_retries: &mut stateless_retries,
-                    forward_batches: &mut forward_batches,
-                    udp_gso,
-                };
-                let recv_packets = uring.drain_completions(
-                    &std_socket,
-                    &metrics,
-                    MAX_QUIC_RECV_BATCH,
-                    |pkt| {
+            let udp_gso = uring.udp_gso_enabled();
+            let recv_now = Instant::now();
+            let max_target_recv = if shutting_down {
+                0
+            } else {
+                MAX_QUIC_RECV_BATCH * 2
+            };
+            let mut packet_output = PacketOutput {
+                stateless: &mut stateless_out,
+                stateless_batch: &mut stateless_batch,
+                stateless_retries: &mut stateless_retries,
+                forward_batches: &mut forward_batches,
+                udp_gso,
+            };
+            let recv_packets = uring.drain_completions(
+                &std_socket,
+                &metrics,
+                MAX_QUIC_RECV_BATCH,
+                max_target_recv,
+                |event| match event {
+                    crate::net::quic_uring::ShardUringEvent::QuicRecv(pkt) => {
                         pkt.for_each_segment_mut(|packet, from| {
                             self.handle_ingested_packet(
                                 packet,
@@ -999,84 +912,147 @@ impl Shard {
                                 &mut packet_output,
                             );
                         });
-                    },
-                    |conn_idx, stream_id| target_gso_errors.push((conn_idx, stream_id)),
-                );
-                if recv_packets > 0 {
-                    prefer_channels = !shutting_down;
-                } else if !shutting_down {
-                    for step in 0..5 {
-                        let slot = (channel_cursor + step) % 5;
-                        match slot {
-                            0 => {
-                                let item = pending
-                                    .udp_response
-                                    .take()
-                                    .or_else(|| self.udp_response_rx.try_recv().ok());
-                                if let Some(response) = item {
-                                    self.relay_target_datagrams(response);
-                                    channel_cursor = (slot + 1) % 5;
-                                    break;
-                                }
-                            }
-                            1 => {
-                                let item = pending
-                                    .tcp_event
-                                    .take()
-                                    .or_else(|| self.tcp_event_rx.try_recv().ok());
-                                if let Some(event) = item {
-                                    self.handle_tcp_event_batch(event);
-                                    channel_cursor = (slot + 1) % 5;
-                                    break;
-                                }
-                            }
-                            2 => {
-                                let item = pending
-                                    .forwarded
-                                    .take()
-                                    .or_else(|| self.forward_rx.try_recv().ok());
-                                if let Some(mut batch) = item {
-                                    debug_assert_eq!(
-                                        batch.bytes,
-                                        batch.packets.iter().map(|p| p.data.len()).sum::<usize>()
-                                    );
-                                    for packet in &mut batch.packets {
-                                        self.handle_packet(
-                                            &mut packet.data,
-                                            packet.from,
-                                            local_addr,
-                                            &mut packet_output,
-                                        );
+                    }
+                    crate::net::quic_uring::ShardUringEvent::TargetRecv {
+                        conn_index,
+                        stream_id,
+                        header,
+                        event,
+                    } => {
+                        let Some(client) = self.connections.get_mut(&conn_index) else {
+                            return;
+                        };
+                        match event {
+                            crate::net::quic_uring::TargetRecvEvent::Payload(payload) => {
+                                if let Some(tunnel) = client
+                                    .streams
+                                    .get_mut::<crate::tunnel::udp::UdpTunnel>(&stream_id)
+                                {
+                                    self.dirty.mark(conn_index);
+                                    tunnel.last_activity = recv_now;
+                                    if !client.native_datagrams() {
+                                        if !client.queue_datagram_capsule(stream_id, payload) {
+                                            metrics.record_datagram_queue_drop(1);
+                                        }
+                                        return;
                                     }
-                                    channel_cursor = (slot + 1) % 5;
-                                    break;
+                                    if client.quic.is_dgram_send_queue_full() {
+                                        metrics.record_datagram_queue_drop(1);
+                                        return;
+                                    }
+                                    if target_encode_scratch.capacity()
+                                        < header.len() + payload.len()
+                                    {
+                                        let min_slab =
+                                            crate::net::target_udp::TARGET_BATCH_SIZE * 1_536;
+                                        target_encode_scratch
+                                            .reserve((header.len() + payload.len()).max(min_slab));
+                                    }
+                                    let wire = header
+                                        .encode_into_bytes(payload, &mut target_encode_scratch);
+                                    match client.quic.dgram_send_buf(wire) {
+                                        Ok(()) => {}
+                                        Err(quiche::Error::Done) => {
+                                            metrics.record_datagram_queue_drop(1)
+                                        }
+                                        Err(quiche::Error::BufferTooShort) => {
+                                            metrics.record_udp_quic_oversize(1)
+                                        }
+                                        Err(e) => {
+                                            debug!(stream_id, %e, "dgram_send failed");
+                                        }
+                                    }
                                 }
                             }
-                            3 => {
-                                let item = pending
-                                    .udp_setup
-                                    .take()
-                                    .or_else(|| self.udp_setup_rx.try_recv().ok());
-                                if let Some(result) = item {
-                                    self.handle_udp_setup_result(result);
-                                    channel_cursor = (slot + 1) % 5;
-                                    break;
+                            crate::net::quic_uring::TargetRecvEvent::Oversize => {
+                                if let Some(tunnel) = client
+                                    .streams
+                                    .get_mut::<crate::tunnel::udp::UdpTunnel>(&stream_id)
+                                {
+                                    tunnel.last_activity = recv_now;
+                                    metrics.record_udp_target_oversize(1);
                                 }
                             }
-                            4 => {
-                                let item = pending
-                                    .auth_outcome
-                                    .take()
-                                    .or_else(|| self.auth_rx.try_recv().ok());
-                                if let Some(outcome) = item {
-                                    self.handle_auth_result(outcome);
-                                    channel_cursor = (slot + 1) % 5;
-                                    break;
+                            crate::net::quic_uring::TargetRecvEvent::Error(error) => {
+                                if client
+                                    .streams
+                                    .get::<crate::tunnel::udp::UdpTunnel>(&stream_id)
+                                    .is_some()
+                                {
+                                    self.dirty.mark(conn_index);
+                                    debug!(stream_id, %error, "target recv failed");
+                                    Self::reset_udp_stream(client, stream_id);
                                 }
                             }
-                            _ => unreachable!(),
                         }
                     }
+                    crate::net::quic_uring::ShardUringEvent::TargetGsoDisable {
+                        conn_index,
+                        stream_id,
+                    } => target_gso_errors.push((conn_index, stream_id)),
+                },
+            );
+
+            if !shutting_down {
+                let udp_budget = if recv_packets > 0 {
+                    MAX_QUIC_RECV_BATCH * 2
+                } else {
+                    usize::MAX
+                };
+                if let Some(response) = pending
+                    .udp_response
+                    .take()
+                    .or_else(|| self.udp_response_rx.try_recv().ok())
+                {
+                    self.relay_target_datagrams_bounded(response, udp_budget);
+                }
+                if let Some(event) = pending
+                    .tcp_event
+                    .take()
+                    .or_else(|| self.tcp_event_rx.try_recv().ok())
+                {
+                    self.handle_tcp_event_batch(event);
+                }
+                for _ in 0..16 {
+                    let Some(mut batch) = pending
+                        .forwarded
+                        .take()
+                        .or_else(|| self.forward_rx.try_recv().ok())
+                    else {
+                        break;
+                    };
+                    debug_assert_eq!(
+                        batch.bytes,
+                        batch.packets.iter().map(|p| p.data.len()).sum::<usize>()
+                    );
+                    for packet in &mut batch.packets {
+                        self.handle_packet(
+                            &mut packet.data,
+                            packet.from,
+                            local_addr,
+                            &mut packet_output,
+                        );
+                    }
+                }
+                for _ in 0..16 {
+                    let Some(result) = pending
+                        .udp_setup
+                        .take()
+                        .or_else(|| self.udp_setup_rx.try_recv().ok())
+                    else {
+                        break;
+                    };
+                    self.handle_udp_setup_result_uring(result, &mut uring);
+                }
+                for _ in 0..16 {
+                    let Some(outcome) = pending
+                        .auth_outcome
+                        .take()
+                        .or_else(|| self.auth_rx.try_recv().ok())
+                    else {
+                        break;
+                    };
+                    self.handle_auth_result(outcome);
                 }
             }
 
@@ -1121,16 +1097,20 @@ impl Shard {
             if !shutting_down {
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
-                self.retry_udp_connect_responses(&serviced);
+                self.retry_udp_connect_responses_uring(&serviced, &mut uring);
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);
+                let target_sqes_before = uring.pending_sqes();
                 self.relay_client_datagrams_uring(
                     &serviced,
                     &mut uring,
                     &std_socket,
                     &mut target_stage_buf,
                 );
+                if uring.pending_sqes() > target_sqes_before {
+                    let _ = uring.submit();
+                }
                 self.finish_capsule_bodies(&serviced);
             }
 
@@ -1160,7 +1140,7 @@ impl Shard {
                     let flush_deadline = Instant::now() + Duration::from_millis(50);
                     while uring.has_in_flight_quic_sends() && Instant::now() < flush_deadline {
                         let _ = uring.submit_and_wait(Duration::from_millis(5));
-                        uring.drain_completions(&std_socket, &metrics, 0, |_| {}, |_, _| {});
+                        uring.drain_completions(&std_socket, &metrics, 0, 0, |_| {});
                     }
                     info!(shard = self.index, "all connections drained, exiting");
                     return Ok(());
@@ -1179,6 +1159,7 @@ impl Shard {
                 }
             }
 
+            uring.process_target_recv_cancels();
             uring.ensure_armed();
             if abort_flag.load(Ordering::Acquire) {
                 return Ok(());

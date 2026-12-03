@@ -969,6 +969,42 @@ fn spawn_shutdown_notifier(
     }))
 }
 
+/// Recommend Tokio worker threads to avoid oversubscribing cores when
+/// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively.
+pub fn recommended_tokio_worker_threads(config: &ServerConfig) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        if !config.quic.enable_io_uring
+            || config.ip_proxy.enabled
+            || config.listeners.is_empty()
+            || config
+                .listeners
+                .iter()
+                .any(|listener| listener.transport != ListenerTransport::Http3)
+            || !crate::net::quic_uring::is_supported()
+        {
+            return None;
+        }
+        let uring_shards: usize = config
+            .listeners
+            .iter()
+            .map(|listener| resolve_shard_count(listener.shards))
+            .sum();
+        if uring_shards == 0 {
+            return None;
+        }
+        let cores = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        Some(cores.saturating_sub(uring_shards).max(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        None
+    }
+}
+
 /// Resolve the configured shard count, where 0 means "one per core".
 fn resolve_shard_count(configured: usize) -> usize {
     if configured > 0 {

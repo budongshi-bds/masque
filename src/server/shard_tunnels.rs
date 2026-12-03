@@ -512,6 +512,26 @@ impl Shard {
     /// Install a target socket prepared by the asynchronous CONNECT-UDP setup
     /// task, then send the first successful response for the stream.
     pub(super) fn handle_udp_setup_result(&mut self, setup: UdpSetupResult) {
+        #[cfg(target_os = "linux")]
+        self.handle_udp_setup_result_inner(setup, None);
+        #[cfg(not(target_os = "linux"))]
+        self.handle_udp_setup_result_inner(setup);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn handle_udp_setup_result_uring(
+        &mut self,
+        setup: UdpSetupResult,
+        uring: &mut crate::net::quic_uring::ShardUring,
+    ) {
+        self.handle_udp_setup_result_inner(setup, Some(uring));
+    }
+
+    fn handle_udp_setup_result_inner(
+        &mut self,
+        setup: UdpSetupResult,
+        #[cfg(target_os = "linux")] uring: Option<&mut crate::net::quic_uring::ShardUring>,
+    ) {
         let UdpSetupResult {
             connection_index,
             stream_id,
@@ -578,21 +598,92 @@ impl Shard {
         let header = pending.header();
         let early_datagrams = pending.take_early_datagrams();
         drop(pending);
-        let (send_socket, socket, target_addr, target_udp_gso) = prepared.into_http3();
-        let recv_socket = Arc::clone(&socket);
-        let response_tx = self.udp_response_tx.clone();
-        let metrics = Arc::clone(&self.metrics);
         let capsule_transport = !client.native_datagrams();
-        let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
-        let recv_task = tokio::spawn(async move {
-            if capsule_transport {
-                // Large reliable fallback payloads use one receive buffer and
-                // one packet per queued message, keeping memory independent of
-                // the native path's Linux batch size.
-                let mut buffer = vec![0; capsules::MAX_UDP_PAYLOAD + 1];
+
+        #[cfg(target_os = "linux")]
+        let (tunnel, target_addr, target_udp_gso) = if let Some(uring) = uring
+            && !capsule_transport
+        {
+            let (send_socket, target_addr, target_udp_gso) = prepared.into_http3_uring();
+            let send_socket = Arc::new(send_socket);
+            let cancel_guard = uring.register_target_recv(
+                connection_index,
+                stream_id,
+                header,
+                Arc::clone(&send_socket),
+            );
+            let tunnel = UdpTunnel::from_uring_socket(
+                stream_id,
+                target_addr,
+                send_socket,
+                target_udp_gso,
+                cancel_guard,
+            );
+            (tunnel, target_addr, target_udp_gso)
+        } else {
+            let (send_socket, socket, target_addr, target_udp_gso) = match prepared.into_http3() {
+                Ok(parts) => parts,
+                Err(error) => {
+                    warn!(stream_id, %error, "failed to clone UDP target socket");
+                    return;
+                }
+            };
+            let recv_socket = Arc::clone(&socket);
+            let response_tx = self.udp_response_tx.clone();
+            let metrics = Arc::clone(&self.metrics);
+            let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
+            let recv_task = tokio::spawn(async move {
+                if capsule_transport {
+                    // Large reliable fallback payloads use one receive buffer and
+                    // one packet per queued message, keeping memory independent of
+                    // the native path's Linux batch size.
+                    let mut buffer = vec![0; capsules::MAX_UDP_PAYLOAD + 1];
+                    loop {
+                        let len = match recv_socket.recv(&mut buffer).await {
+                            Ok(len) => len,
+                            Err(error) if crate::net::target_udp::is_message_too_large(&error) => {
+                                continue;
+                            }
+                            Err(error) => {
+                                report_udp_receive_error(
+                                    &response_tx,
+                                    connection_index,
+                                    stream_id,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        if len > capsules::MAX_UDP_PAYLOAD {
+                            metrics.record_udp_target_oversize(1);
+                            continue;
+                        }
+                        if response_tx
+                            .send(UdpResponse {
+                                connection_index,
+                                stream_id,
+                                datagrams: Ok(UdpDatagrams::single(
+                                    header.encode_bytes(&buffer[..len]),
+                                )),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                // One `recvmmsg` per readiness instead of a `recvfrom` per
+                // datagram, and one channel send per batch.
+                let mut batch = TargetRecvBatch::new(target_datagram_size);
+                let mut encode_scratch = bytes::BytesMut::with_capacity(
+                    crate::net::target_udp::TARGET_BATCH_SIZE
+                        * (target_datagram_size + header.len()),
+                );
                 loop {
-                    let len = match recv_socket.recv(&mut buffer).await {
-                        Ok(len) => len,
+                    let received = match recv_target_batch(&recv_socket, &mut batch).await {
+                        Ok(received) => received,
                         Err(error) if crate::net::target_udp::is_message_too_large(&error) => {
                             continue;
                         }
@@ -604,74 +695,150 @@ impl Shard {
                                 error,
                             )
                             .await;
-                            return;
+                            break;
                         }
                     };
-                    if len > capsules::MAX_UDP_PAYLOAD {
-                        metrics.record_udp_target_oversize(1);
+
+                    let datagrams = UdpDatagrams::from_batch_into(
+                        &batch,
+                        received,
+                        &header,
+                        &mut encode_scratch,
+                    );
+                    metrics.record_udp_target_oversize(
+                        received - datagrams.as_ref().map_or(0, UdpDatagrams::len),
+                    );
+                    let Some(datagrams) = datagrams else {
                         continue;
-                    }
+                    };
                     if response_tx
                         .send(UdpResponse {
                             connection_index,
                             stream_id,
-                            datagrams: Ok(UdpDatagrams::single(
-                                header.encode_bytes(&buffer[..len]),
-                            )),
+                            datagrams: Ok(datagrams),
                         })
                         .await
                         .is_err()
                     {
-                        return;
-                    }
-                }
-            }
-            // One `recvmmsg` per readiness instead of a `recvfrom` per
-            // datagram, and one channel send per batch.
-            let mut batch = TargetRecvBatch::new(target_datagram_size);
-            let mut encode_scratch = bytes::BytesMut::with_capacity(
-                crate::net::target_udp::TARGET_BATCH_SIZE * (target_datagram_size + header.len()),
-            );
-            loop {
-                let received = match recv_target_batch(&recv_socket, &mut batch).await {
-                    Ok(received) => received,
-                    Err(error) if crate::net::target_udp::is_message_too_large(&error) => continue,
-                    Err(error) => {
-                        report_udp_receive_error(&response_tx, connection_index, stream_id, error)
-                            .await;
                         break;
                     }
-                };
-
-                let datagrams =
-                    UdpDatagrams::from_batch_into(&batch, received, &header, &mut encode_scratch);
-                metrics.record_udp_target_oversize(
-                    received - datagrams.as_ref().map_or(0, UdpDatagrams::len),
-                );
-                let Some(datagrams) = datagrams else {
-                    continue;
-                };
-                if response_tx
-                    .send(UdpResponse {
-                        connection_index,
-                        stream_id,
-                        datagrams: Ok(datagrams),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
                 }
-            }
-        });
-        let tunnel = UdpTunnel::from_socket(
-            stream_id,
-            target_addr,
-            send_socket,
-            socket,
-            recv_task,
-            target_udp_gso,
-        );
+            });
+            let tunnel = UdpTunnel::from_socket(
+                stream_id,
+                target_addr,
+                send_socket,
+                socket,
+                recv_task,
+                target_udp_gso,
+            );
+            (tunnel, target_addr, target_udp_gso)
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let (tunnel, target_addr, target_udp_gso) = {
+            let (send_socket, socket, target_addr, target_udp_gso) = match prepared.into_http3() {
+                Ok(parts) => parts,
+                Err(error) => {
+                    warn!(stream_id, %error, "failed to clone UDP target socket");
+                    return;
+                }
+            };
+            let recv_socket = Arc::clone(&socket);
+            let response_tx = self.udp_response_tx.clone();
+            let metrics = Arc::clone(&self.metrics);
+            let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
+            let recv_task = tokio::spawn(async move {
+                if capsule_transport {
+                    let mut buffer = vec![0; capsules::MAX_UDP_PAYLOAD + 1];
+                    loop {
+                        let len = match recv_socket.recv(&mut buffer).await {
+                            Ok(len) => len,
+                            Err(error) => {
+                                report_udp_receive_error(
+                                    &response_tx,
+                                    connection_index,
+                                    stream_id,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        if len > capsules::MAX_UDP_PAYLOAD {
+                            metrics.record_udp_target_oversize(1);
+                            continue;
+                        }
+                        if response_tx
+                            .send(UdpResponse {
+                                connection_index,
+                                stream_id,
+                                datagrams: Ok(UdpDatagrams::single(
+                                    header.encode_bytes(&buffer[..len]),
+                                )),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                let mut batch = TargetRecvBatch::new(target_datagram_size);
+                let mut encode_scratch = bytes::BytesMut::with_capacity(
+                    crate::net::target_udp::TARGET_BATCH_SIZE
+                        * (target_datagram_size + header.len()),
+                );
+                loop {
+                    let received = match recv_target_batch(&recv_socket, &mut batch).await {
+                        Ok(received) => received,
+                        Err(error) => {
+                            report_udp_receive_error(
+                                &response_tx,
+                                connection_index,
+                                stream_id,
+                                error,
+                            )
+                            .await;
+                            break;
+                        }
+                    };
+
+                    let datagrams = UdpDatagrams::from_batch_into(
+                        &batch,
+                        received,
+                        &header,
+                        &mut encode_scratch,
+                    );
+                    metrics.record_udp_target_oversize(
+                        received - datagrams.as_ref().map_or(0, UdpDatagrams::len),
+                    );
+                    let Some(datagrams) = datagrams else {
+                        continue;
+                    };
+                    if response_tx
+                        .send(UdpResponse {
+                            connection_index,
+                            stream_id,
+                            datagrams: Ok(datagrams),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let tunnel = UdpTunnel::from_socket(
+                stream_id,
+                target_addr,
+                send_socket,
+                socket,
+                recv_task,
+                target_udp_gso,
+            );
+            (tunnel, target_addr, target_udp_gso)
+        };
         info!(
             stream_id,
             target = %target_addr,
@@ -689,6 +856,25 @@ impl Shard {
     }
 
     pub(super) fn retry_udp_connect_responses(&mut self, dirty: &[u64]) {
+        let ready = self.collect_ready_udp_connects(dirty);
+        for result in ready {
+            self.handle_udp_setup_result(result);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retry_udp_connect_responses_uring(
+        &mut self,
+        dirty: &[u64],
+        uring: &mut crate::net::quic_uring::ShardUring,
+    ) {
+        let ready = self.collect_ready_udp_connects(dirty);
+        for result in ready {
+            self.handle_udp_setup_result_uring(result, uring);
+        }
+    }
+
+    fn collect_ready_udp_connects(&mut self, dirty: &[u64]) -> Vec<UdpSetupResult> {
         let mut ready = Vec::new();
         for index in dirty {
             let Some(client) = self.connections.get_mut(index) else {
@@ -707,9 +893,7 @@ impl Shard {
                 }
             }
         }
-        for result in ready {
-            self.handle_udp_setup_result(result);
-        }
+        ready
     }
 
     /// Apply an event generated by an asynchronous target TCP task.

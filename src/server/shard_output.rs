@@ -7,6 +7,13 @@ use crate::tunnel::udp::UdpTunnel;
 
 const MAX_READY_BATCH_CONNECTIONS: usize = 8;
 
+/// Cap per-quantum UDP GSO coalescing on `io_uring` native-datagram
+/// connections so combined QUIC+target rounds do not emit 32-segment
+/// unpaced super-packets that burst-lock interactive datagram peers.
+/// Bulk TCP/stream connections retain the full `quiche` send quantum.
+#[cfg(target_os = "linux")]
+const MAX_URING_UDP_GSO_SEGMENTS: usize = 8;
+
 impl Shard {
     /// Reject unverified Basic credentials with the same empty 404 as an
     /// unsupported request, including when verification is overloaded.
@@ -272,18 +279,21 @@ impl Shard {
                 && batch_packets > 0
             {
                 uring.finish_quic_group(std_socket, metrics);
+                if uring.pending_sqes() > 0 {
+                    let _ = uring.submit();
+                }
                 batch_packets = 0;
                 batch_bytes = 0;
             }
             let Some(client) = connections.get_mut(index) else {
                 continue;
             };
-            let share_connection = share_ready
-                && !client.streams.rows::<UdpTunnel>().is_empty()
+            let udp_datagram_only = !client.streams.rows::<UdpTunnel>().is_empty()
                 && client.native_datagrams()
                 && client.streams.rows::<TcpTunnel>().is_empty()
-                && client.streams.rows::<PendingTcpTunnel>().is_empty()
-                && client.deferred_send.deadline().is_none();
+                && client.streams.rows::<PendingTcpTunnel>().is_empty();
+            let share_connection =
+                share_ready && udp_datagram_only && client.deferred_send.deadline().is_none();
             if !share_connection && batch_packets > 0 {
                 uring.finish_quic_group(std_socket, metrics);
                 batch_packets = 0;
@@ -310,11 +320,21 @@ impl Shard {
                 let write_cap = max_packet_size
                     .max(max_datagram_size)
                     .min(MAX_DATAGRAM_SIZE);
-                let send_quantum = client
+                let cap_udp_gso_burst = uring.udp_gso_enabled() && udp_datagram_only;
+                let max_quantum_packets = if cap_udp_gso_burst {
+                    MAX_URING_UDP_GSO_SEGMENTS
+                } else {
+                    MAX_BATCH_PACKETS
+                };
+                let mut send_quantum = client
                     .quic
                     .send_quantum()
                     .max(max_packet_size)
                     .min(MAX_DATAGRAM_SIZE);
+                if cap_udp_gso_burst {
+                    send_quantum = send_quantum
+                        .min(max_packet_size.saturating_mul(MAX_URING_UDP_GSO_SEGMENTS));
+                }
                 let mut generated_bytes = 0;
                 let mut quiche_done = false;
                 let mut pacing_blocked = false;
@@ -346,6 +366,7 @@ impl Shard {
                 }
 
                 while !pacing_blocked
+                    && batch_packets - queued_before < max_quantum_packets
                     && batch_packets + client.deferred_send.len() < MAX_BATCH_PACKETS
                     && (queued_before == 0 || batch_bytes < MAX_DATAGRAM_SIZE)
                     && generated_bytes < send_quantum
@@ -451,6 +472,7 @@ impl Shard {
                 if quiche_done || pacing_blocked || deferred {
                     break;
                 }
+                let _ = uring.submit();
             }
 
             Self::reschedule(client, timers);
