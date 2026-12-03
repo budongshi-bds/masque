@@ -21,6 +21,8 @@ const CONTROL_WORDS: usize = 4;
 /// datagrams when UDP GRO is enabled.
 pub(crate) struct RecvPacketBatch {
     slots: Vec<RecvSlot>,
+    #[cfg(target_os = "linux")]
+    udp_gro: bool,
 }
 
 struct RecvSlot {
@@ -57,7 +59,11 @@ impl RecvPacketBatch {
                 control: ControlBuffer::default(),
             });
         }
-        Self { slots }
+        Self {
+            slots,
+            #[cfg(target_os = "linux")]
+            udp_gro: true,
+        }
     }
 
     pub(crate) fn for_socket(capacity: usize, max_datagram_size: usize, udp_gro: bool) -> Self {
@@ -66,7 +72,15 @@ impl RecvPacketBatch {
         } else {
             ((max_datagram_size.max(2048) + 63) & !63).min(MAX_DATAGRAM_SIZE)
         };
-        Self::with_slot_size(capacity, slot_size)
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut batch = Self::with_slot_size(capacity, slot_size);
+        #[cfg(target_os = "linux")]
+        {
+            batch.udp_gro = udp_gro;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = udp_gro;
+        batch
     }
 
     /// Visit every logical UDP datagram in a received kernel batch. GRO
@@ -107,13 +121,18 @@ impl RecvPacketBatch {
 
         let count = self.slots.len().min(MAX_BATCH_PACKETS);
         for (index, slot) in self.slots.iter_mut().take(count).enumerate() {
-            slot.len = 0;
-            slot.segment_size = 0;
-            slot.from = None;
             let iovec = iovecs[index].write(libc::iovec {
                 iov_base: slot.buffer.as_mut_ptr().cast::<c_void>(),
                 iov_len: slot.buffer.len(),
             });
+            let (msg_control, msg_controllen) = if self.udp_gro {
+                (
+                    slot.control.as_mut_ptr().cast::<c_void>(),
+                    slot.control.len() as _,
+                )
+            } else {
+                (std::ptr::null_mut(), 0)
+            };
             // SAFETY: The all-zero message header has valid null pointers and
             // scalar fields. This initializes only a submitted header and
             // takes care of the private ABI padding on musl.
@@ -122,8 +141,8 @@ impl RecvPacketBatch {
             header.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
             header.msg_iov = iovec;
             header.msg_iovlen = 1;
-            header.msg_control = slot.control.as_mut_ptr().cast::<c_void>();
-            header.msg_controllen = slot.control.len() as _;
+            header.msg_control = msg_control;
+            header.msg_controllen = msg_controllen;
             header.msg_flags = 0;
             messages[index].write(libc::mmsghdr {
                 msg_hdr: header,
@@ -152,14 +171,20 @@ impl RecvPacketBatch {
             // kernel returned the length and flags for each of these entries.
             let message = unsafe { message.assume_init_ref() };
             if message.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                slot.len = 0;
+                slot.from = None;
                 continue;
             }
 
             slot.len = (message.msg_len as usize).min(slot.buffer.len());
             slot.from = raw_to_socket_addr(&slot.address, message.msg_hdr.msg_namelen);
-            slot.segment_size = gro_segment_size(&message.msg_hdr)
-                .filter(|size| *size > 0)
-                .unwrap_or(slot.len);
+            slot.segment_size = if self.udp_gro {
+                gro_segment_size(&message.msg_hdr)
+                    .filter(|size| *size > 0)
+                    .unwrap_or(slot.len)
+            } else {
+                slot.len
+            };
         }
 
         Ok(received)
@@ -721,12 +746,16 @@ impl QuicUdpSocket {
 
         while sent < messages.len() {
             let use_gso = self.udp_gso;
-            let result = self
-                .socket
-                .async_io(Interest::WRITABLE, || {
-                    send_mmsg(self.socket.as_raw_fd(), &messages[sent..], use_gso)
-                })
-                .await;
+            let result = match send_mmsg(self.socket.as_raw_fd(), &messages[sent..], use_gso) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.socket
+                        .async_io(Interest::WRITABLE, || {
+                            send_mmsg(self.socket.as_raw_fd(), &messages[sent..], use_gso)
+                        })
+                        .await
+                }
+                other => other,
+            };
 
             match result {
                 Ok(0) => {

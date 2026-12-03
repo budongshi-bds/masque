@@ -58,7 +58,7 @@ impl DeadlineTimer {
     /// and clears any unread expiration from the canceled wait.
     pub(crate) async fn wait_until(&mut self, deadline: Instant) {
         #[cfg(target_os = "linux")]
-        if let Some(timer) = &self.precise {
+        if let Some(timer) = &mut self.precise {
             match timer.wait_until(deadline).await {
                 Ok(()) => return,
                 Err(error) => {
@@ -80,6 +80,7 @@ mod linux {
 
     pub(super) struct Timer {
         pub(super) fd: AsyncFd<OwnedFd>,
+        pub(super) armed_deadline: Option<Instant>,
     }
 
     impl Timer {
@@ -102,35 +103,45 @@ mod linux {
             // registration lifetime. We never replace it or close it through
             // a raw descriptor while AsyncFd owns it.
             let fd = unsafe { AsyncFd::register(fd) }?;
-            Ok(Self { fd })
+            Ok(Self {
+                fd,
+                armed_deadline: None,
+            })
         }
 
-        pub(super) async fn wait_until(&self, deadline: Instant) -> io::Result<()> {
+        pub(super) async fn wait_until(&mut self, deadline: Instant) -> io::Result<()> {
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 // A zero timerfd interval disarms the timer; an already-due
                 // deadline must instead complete without waiting for I/O.
                 return Ok(());
             }
-            let spec = libc::itimerspec {
-                it_interval: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: libc::timespec {
-                    tv_sec: wait.as_secs().try_into().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "timer deadline too distant")
-                    })?,
-                    // A subsecond value is below 1e9 and fits a 32-bit long.
-                    tv_nsec: wait.subsec_nanos() as _,
-                },
-            };
-            // SAFETY: AsyncFd owns the live descriptor, spec is initialized
-            // and readable for the call, and no previous-value output is used.
-            if unsafe { libc::timerfd_settime(self.fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) }
-                < 0
-            {
-                return Err(io::Error::last_os_error());
+            if self.armed_deadline != Some(deadline) {
+                let spec = libc::itimerspec {
+                    it_interval: libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    it_value: libc::timespec {
+                        tv_sec: wait.as_secs().try_into().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "timer deadline too distant",
+                            )
+                        })?,
+                        // A subsecond value is below 1e9 and fits a 32-bit long.
+                        tv_nsec: wait.subsec_nanos() as _,
+                    },
+                };
+                // SAFETY: AsyncFd owns the live descriptor, spec is initialized
+                // and readable for the call, and no previous-value output is used.
+                if unsafe {
+                    libc::timerfd_settime(self.fd.as_raw_fd(), 0, &spec, std::ptr::null_mut())
+                } < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                self.armed_deadline = Some(deadline);
             }
             loop {
                 let mut ready = self.fd.readable().await?;
@@ -158,7 +169,10 @@ mod linux {
                     }
                 }) {
                     Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(result) => return result,
+                    Ok(result) => {
+                        self.armed_deadline = None;
+                        return result;
+                    }
                     // try_io clears a stale readiness indication on EAGAIN.
                     Err(_) => continue,
                 }
@@ -248,7 +262,10 @@ mod tests {
         // AsyncFd is dropped; the failed timer operation does not close it.
         let fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }.unwrap();
         let mut timer = DeadlineTimer {
-            precise: Some(linux::Timer { fd }),
+            precise: Some(linux::Timer {
+                fd,
+                armed_deadline: None,
+            }),
         };
         let deadline = Instant::now() + Duration::from_millis(20);
         tokio::time::timeout(Duration::from_secs(2), timer.wait_until(deadline))
@@ -257,5 +274,47 @@ mod tests {
         assert!(Instant::now() >= deadline);
         assert!(!timer.has_precise_timer());
         check_rearming(timer).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cached_deadline_survives_cancellation_and_shorter_rearm() {
+        let mut timer = DeadlineTimer {
+            precise: Some(linux::Timer::new().expect("Linux timerfd")),
+        };
+        let same_deadline = Instant::now() + Duration::from_millis(40);
+        {
+            let wait = timer.wait_until(same_deadline);
+            tokio::pin!(wait);
+            poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert_eq!(
+            timer.precise.as_ref().unwrap().armed_deadline,
+            Some(same_deadline)
+        );
+
+        let shorter = Instant::now() + Duration::from_millis(15);
+        {
+            let wait = timer.wait_until(shorter);
+            tokio::pin!(wait);
+            poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert_eq!(
+            timer.precise.as_ref().unwrap().armed_deadline,
+            Some(shorter)
+        );
+        tokio::time::timeout(Duration::from_secs(1), timer.wait_until(shorter))
+            .await
+            .expect("cached same deadline must fire without rearming");
+        assert!(Instant::now() >= shorter);
+        assert_eq!(timer.precise.as_ref().unwrap().armed_deadline, None);
     }
 }

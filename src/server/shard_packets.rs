@@ -611,10 +611,12 @@ impl Shard {
         // Upgrade only after the full handshake. The TLS context rejects
         // Early Data; the second condition is defense in depth against a
         // future TLS/configuration regression reaching this application gate.
+        let mut h3_just_created = false;
         if client.h3.is_none() && client.quic.is_established() && !client.quic.is_in_early_data() {
             match quiche::h3::Connection::with_transport(&mut client.quic, &self.h3_config) {
                 Ok(h3) => {
                     client.h3 = Some(h3);
+                    h3_just_created = true;
                     debug!("HTTP/3 connection established");
                 }
                 Err(e) => {
@@ -623,7 +625,13 @@ impl Shard {
             }
         }
 
-        self.poll_http3_events(conn_idx);
+        if client.h3.is_some()
+            && (h3_just_created
+                || client.first_auth_deadline.is_some()
+                || client.quic.readable().next().is_some())
+        {
+            self.poll_http3_events(conn_idx);
+        }
     }
 
     /// Drive buffered HTTP/3 events after packet ingress or a deferred body
