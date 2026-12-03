@@ -21,43 +21,69 @@ masque-server	masque-server	src/net/quic.rs	562:14	bind_reuseport	target_os = "l
 masque-server	masque-server	src/net/quic.rs	575:18	bind_reuseport	target_os = "linux"	block	573
 masque-server	masque-server	src/net/quic.rs	581:22	bind_reuseport	target_os = "linux"	block	579
 masque-server	masque-server	src/net/quic.rs	597:18	bind_reuseport	target_os = "linux"	block	596
-masque-server	masque-server	src/net/quic.rs	850:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	848
-masque-server	masque-server	src/net/quic.rs	867:5	set_udp_gro	target_os = "linux"	block	865
-masque-server	masque-server	src/net/quic.rs	886:5	detect_udp_gso	target_os = "linux"	block	885
-masque-server	masque-server	src/net/quic.rs	912:5	gro_segment_size	target_os = "linux"	block	910
-masque-server	masque-server	src/net/quic.rs	947:17	raw_to_socket_addr	target_os = "linux"	block	945
-masque-server	masque-server	src/net/quic.rs	955:27	raw_to_socket_addr	target_os = "linux"	block	954
-masque-server	masque-server	src/net/quic.rs	973:47	socket_addr_to_raw	target_os = "linux"	block	971
-masque-server	masque-server	src/net/quic.rs	987:13	socket_addr_to_raw	target_os = "linux"	block	985
-masque-server	masque-server	src/net/quic.rs	1009:13	socket_addr_to_raw	target_os = "linux"	block	1007
-masque-server	masque-server	src/net/quic.rs	1046:36	send_single_msg	target_os = "linux"	block	1044
-masque-server	masque-server	src/net/quic.rs	1057:18	send_single_msg	target_os = "linux"	block	1055
-masque-server	masque-server	src/net/quic.rs	1115:49	send_mmsg	target_os = "linux"	block	1114
-masque-server	masque-server	src/net/quic.rs	1129:18	send_mmsg	target_os = "linux"	block	1127
-masque-server	masque-server	src/net/quic.rs	1158:1	raw_sendmmsg	target_os = "linux"	fn	1153
-masque-server	masque-server	src/net/quic.rs	1166:18	raw_sendmmsg	target_os = "linux"	block	1164
-masque-server	development	src/net/quic.rs	1494:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	1493
-masque-server	development	src/net/quic.rs	1507:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1505
-masque-server	development	src/net/quic.rs	1516:41	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1514
-masque-server	development	src/net/quic.rs	1519:24	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1518
-masque-server	development	src/net/quic.rs	1526:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1525
-masque-server	development	src/net/quic.rs	1531:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1530
+masque-server	masque-server	src/net/quic.rs	881:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	879
+masque-server	masque-server	src/net/quic.rs	898:5	set_udp_gro	target_os = "linux"	block	896
+masque-server	masque-server	src/net/quic.rs	917:5	detect_udp_gso	target_os = "linux"	block	916
+masque-server	masque-server	src/net/quic.rs	943:5	gro_segment_size	target_os = "linux"	block	941
+masque-server	masque-server	src/net/quic.rs	978:17	raw_to_socket_addr	target_os = "linux"	block	976
+masque-server	masque-server	src/net/quic.rs	986:27	raw_to_socket_addr	target_os = "linux"	block	985
+masque-server	masque-server	src/net/quic.rs	1004:47	socket_addr_to_raw	target_os = "linux"	block	1002
+masque-server	masque-server	src/net/quic.rs	1018:13	socket_addr_to_raw	target_os = "linux"	block	1016
+masque-server	masque-server	src/net/quic.rs	1040:13	socket_addr_to_raw	target_os = "linux"	block	1038
+masque-server	masque-server	src/net/quic.rs	1077:36	send_single_msg	target_os = "linux"	block	1075
+masque-server	masque-server	src/net/quic.rs	1088:18	send_single_msg	target_os = "linux"	block	1086
+masque-server	masque-server	src/net/quic.rs	1146:49	send_mmsg	target_os = "linux"	block	1145
+masque-server	masque-server	src/net/quic.rs	1160:18	send_mmsg	target_os = "linux"	block	1158
+masque-server	masque-server	src/net/quic.rs	1189:1	raw_sendmmsg	target_os = "linux"	fn	1184
+masque-server	masque-server	src/net/quic.rs	1197:18	raw_sendmmsg	target_os = "linux"	block	1195
+masque-server	development	src/net/quic.rs	1525:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	1524
+masque-server	development	src/net/quic.rs	1538:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1536
+masque-server	development	src/net/quic.rs	1547:41	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1545
+masque-server	development	src/net/quic.rs	1550:24	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1549
+masque-server	development	src/net/quic.rs	1557:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1556
+masque-server	development	src/net/quic.rs	1562:9	tests::gro_control_message_requires_a_bounded_u16_payload	test && target_os = "linux"	block	1561
+masque-server	masque-server	src/net/quic_uring.rs	53:19	ShardWake::new	all	block	51
+masque-server	masque-server	src/net/quic_uring.rs	58:18	ShardWake::new	all	block	57
+masque-server	masque-server	src/net/quic_uring.rs	103:25	ShardWake::drain	all	block	101
+masque-server	masque-server	src/net/quic_uring.rs	128:25	ShardWake::write_eventfd	all	block	126
+masque-server	masque-server	src/net/quic_uring.rs	156:1	ProvidedBufRing as Send	all	impl	154
+masque-server	masque-server	src/net/quic_uring.rs	169:25	ProvidedBufRing::new	all	block	168
+masque-server	masque-server	src/net/quic_uring.rs	176:22	ProvidedBufRing::new	all	block	174
+masque-server	masque-server	src/net/quic_uring.rs	200:13	ProvidedBufRing::new	all	block	197
+masque-server	masque-server	src/net/quic_uring.rs	209:9	ProvidedBufRing::new	all	block	207
+masque-server	masque-server	src/net/quic_uring.rs	242:9	ProvidedBufRing::recycle	all	block	240
+masque-server	masque-server	src/net/quic_uring.rs	257:13	ProvidedBufRing::publish	all	block	255
+masque-server	masque-server	src/net/quic_uring.rs	268:9	ProvidedBufRing as Drop::drop	all	block	265
+masque-server	masque-server	src/net/quic_uring.rs	293:9	QuicSendSlot::empty	all	block	291
+masque-server	masque-server	src/net/quic_uring.rs	365:20	QuicSendSlot::prepare_sqe	all	block	363
+masque-server	masque-server	src/net/quic_uring.rs	434:9	TargetSendSlot::empty	all	block	432
+masque-server	masque-server	src/net/quic_uring.rs	526:1	ShardUring as Send	all	impl	524
+masque-server	masque-server	src/net/quic_uring.rs	572:9	ShardUring::try_new	all	block	570
+masque-server	masque-server	src/net/quic_uring.rs	583:37	ShardUring::try_new	all	block	581
+masque-server	masque-server	src/net/quic_uring.rs	925:32	ShardUring::enqueue_target_udp_batch	all	block	923
+masque-server	masque-server	src/net/quic_uring.rs	1229:9	ShardUring::push_sqe	all	block	1226
+masque-server	masque-server	src/net/quic_uring.rs	1368:48	parse_recv_msg	all	block	1366
+masque-server	masque-server	src/net/quic_uring.rs	1372:5	parse_recv_msg	all	block	1370
+masque-server	masque-server	src/net/quic_uring.rs	1394:9	parse_recv_msg	all	block	1392
+masque-server	masque-server	src/net/quic_uring.rs	1403:37	parse_recv_msg	all	block	1401
+masque-server	development	src/net/quic_uring.rs	1436:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	1435
+masque-server	development	src/net/quic_uring.rs	1449:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	1448
 masque-server	masque-server	src/net/target_udp.rs	44:22	prevent_fragmentation	any (target_os = "linux" , target_os = "macos")	block	42
 masque-server	masque-server	src/net/target_udp.rs	86:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	84
-masque-server	masque-server	src/net/target_udp.rs	117:5	detect_udp_gso	target_os = "linux"	block	115
-masque-server	masque-server	src/net/target_udp.rs	279:41	recv_mmsg	target_os = "linux"	block	277
-masque-server	masque-server	src/net/target_udp.rs	290:18	recv_mmsg	target_os = "linux"	block	286
-masque-server	masque-server	src/net/target_udp.rs	308:22	recv_mmsg	target_os = "linux"	block	306
-masque-server	masque-server	src/net/target_udp.rs	319:1	raw_send_mmsg	target_os = "linux"	fn	315
-masque-server	masque-server	src/net/target_udp.rs	328:18	raw_send_mmsg	target_os = "linux"	block	325
-masque-server	masque-server	src/net/target_udp.rs	360:22	send_mmsg_plain	target_os = "linux"	block	358
-masque-server	masque-server	src/net/target_udp.rs	390:41	send_mmsg_plain	target_os = "linux"	block	388
-masque-server	masque-server	src/net/target_udp.rs	398:5	send_mmsg_plain	target_os = "linux"	block	396
-masque-server	masque-server	src/net/target_udp.rs	449:40	send_mmsg	target_os = "linux"	block	447
-masque-server	masque-server	src/net/target_udp.rs	469:20	send_mmsg	target_os = "linux"	block	467
-masque-server	masque-server	src/net/target_udp.rs	488:42	send_mmsg	target_os = "linux"	block	486
-masque-server	masque-server	src/net/target_udp.rs	519:18	send_mmsg	target_os = "linux"	block	516
-masque-server	development	src/net/target_udp.rs	644:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	643
+masque-server	masque-server	src/net/target_udp.rs	120:5	detect_udp_gso	target_os = "linux"	block	118
+masque-server	masque-server	src/net/target_udp.rs	282:41	recv_mmsg	target_os = "linux"	block	280
+masque-server	masque-server	src/net/target_udp.rs	293:18	recv_mmsg	target_os = "linux"	block	289
+masque-server	masque-server	src/net/target_udp.rs	311:22	recv_mmsg	target_os = "linux"	block	309
+masque-server	masque-server	src/net/target_udp.rs	322:1	raw_send_mmsg	target_os = "linux"	fn	318
+masque-server	masque-server	src/net/target_udp.rs	331:18	raw_send_mmsg	target_os = "linux"	block	328
+masque-server	masque-server	src/net/target_udp.rs	363:22	send_mmsg_plain	target_os = "linux"	block	361
+masque-server	masque-server	src/net/target_udp.rs	393:41	send_mmsg_plain	target_os = "linux"	block	391
+masque-server	masque-server	src/net/target_udp.rs	401:5	send_mmsg_plain	target_os = "linux"	block	399
+masque-server	masque-server	src/net/target_udp.rs	452:40	send_mmsg	target_os = "linux"	block	450
+masque-server	masque-server	src/net/target_udp.rs	472:20	send_mmsg	target_os = "linux"	block	470
+masque-server	masque-server	src/net/target_udp.rs	491:42	send_mmsg	target_os = "linux"	block	489
+masque-server	masque-server	src/net/target_udp.rs	522:18	send_mmsg	target_os = "linux"	block	519
+masque-server	development	src/net/target_udp.rs	647:24	tests::control_buffer_fits_udp_segment_message	test && target_os = "linux"	block	646
 masque-server	masque-server	src/net/timer.rs	90:22	linux::Timer::new	target_os = "linux"	block	88
 masque-server	masque-server	src/net/timer.rs	101:22	linux::Timer::new	target_os = "linux"	block	99
 masque-server	masque-server	src/net/timer.rs	105:22	linux::Timer::new	target_os = "linux"	block	102

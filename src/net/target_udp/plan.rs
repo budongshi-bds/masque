@@ -8,7 +8,7 @@ const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
 /// size, building a UDP_SEGMENT message costs more than the kernel work it
 /// saves on the Linux loopback path used by the benchmark suite.
 #[cfg(any(target_os = "linux", kani))]
-pub(super) const UDP_MIN_GSO_SEGMENT_SIZE: usize = 512;
+pub(crate) const UDP_MIN_GSO_SEGMENT_SIZE: usize = 512;
 
 /// One kernel message in a target-side UDP send batch.
 ///
@@ -17,14 +17,14 @@ pub(super) const UDP_MIN_GSO_SEGMENT_SIZE: usize = 512;
 /// datagrams without a userspace copy.
 #[cfg(any(target_os = "linux", kani))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct SendGroup {
-    pub(super) first: usize,
-    pub(super) segments: usize,
-    pub(super) segment_size: usize,
+pub(crate) struct SendGroup {
+    pub(crate) first: usize,
+    pub(crate) segments: usize,
+    pub(crate) segment_size: usize,
 }
 
 #[cfg(any(target_os = "linux", kani))]
-pub(super) fn plan_send(
+pub(crate) fn plan_send(
     len: usize,
     size: impl Fn(usize) -> usize,
     enable_gso: bool,

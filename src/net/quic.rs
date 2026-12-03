@@ -13,7 +13,7 @@ pub(crate) const MAX_DATAGRAM_SIZE: usize = 65_535;
 pub(crate) const MAX_BATCH_PACKETS: usize = 64;
 
 #[cfg(target_os = "linux")]
-const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
+pub(super) const UDP_MAX_GSO_PAYLOAD: usize = 65_507;
 #[cfg(target_os = "linux")]
 const CONTROL_WORDS: usize = 4;
 
@@ -696,6 +696,37 @@ impl QuicUdpSocket {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn into_std(
+        self,
+    ) -> io::Result<(std::net::UdpSocket, UdpSocketBuffers, bool, bool, bool)> {
+        let socket = self.socket.into_std()?;
+        Ok((
+            socket,
+            self.buffers,
+            self.udp_gso,
+            self.udp_gro,
+            self.reuseport_cid_steering,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_std_parts(
+        socket: std::net::UdpSocket,
+        buffers: UdpSocketBuffers,
+        udp_gso: bool,
+        udp_gro: bool,
+        reuseport_cid_steering: bool,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            socket: UdpSocket::from_std(socket)?,
+            buffers,
+            udp_gso,
+            udp_gro,
+            reuseport_cid_steering,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn recv_batch(&self, batch: &mut RecvPacketBatch) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         use tokio::io::Interest;
@@ -828,13 +859,13 @@ fn udp_max_gso_payload() -> usize {
 #[cfg(target_os = "linux")]
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Default)]
-struct ControlBuffer {
+pub(super) struct ControlBuffer {
     words: [usize; CONTROL_WORDS],
 }
 
 #[cfg(target_os = "linux")]
 impl ControlBuffer {
-    fn as_mut_ptr(&mut self) -> *mut usize {
+    pub(super) fn as_mut_ptr(&mut self) -> *mut usize {
         self.words.as_mut_ptr()
     }
 
@@ -842,7 +873,7 @@ impl ControlBuffer {
         std::mem::size_of_val(&self.words)
     }
 
-    fn set_udp_segment(&mut self, segment_size: u16) -> usize {
+    pub(super) fn set_udp_segment(&mut self, segment_size: u16) -> usize {
         self.words.fill(0);
 
         // SAFETY: ControlBuffer is suitably aligned and large enough for one
@@ -906,7 +937,7 @@ fn detect_udp_gso(fd: std::os::fd::RawFd, segment_size: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn gro_segment_size(header: &libc::msghdr) -> Option<usize> {
+pub(super) fn gro_segment_size(header: &libc::msghdr) -> Option<usize> {
     // SAFETY: The kernel initialized the control buffer described by header.
     // CMSG_FIRSTHDR validates that it contains at least a cmsghdr.
     unsafe {
@@ -934,7 +965,7 @@ fn gro_segment_size(header: &libc::msghdr) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn raw_to_socket_addr(
+pub(super) fn raw_to_socket_addr(
     storage: &libc::sockaddr_storage,
     len: libc::socklen_t,
 ) -> Option<SocketAddr> {
@@ -967,7 +998,7 @@ fn raw_to_socket_addr(
 }
 
 #[cfg(target_os = "linux")]
-fn socket_addr_to_raw(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+pub(super) fn socket_addr_to_raw(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: sockaddr_storage is plain C storage initialized below according
     // to the address family.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -1176,7 +1207,7 @@ unsafe fn raw_sendmmsg(
 }
 
 #[cfg(target_os = "linux")]
-fn is_udp_gso_error(error: &io::Error) -> bool {
+pub(super) fn is_udp_gso_error(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(libc::EINVAL)

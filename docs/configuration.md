@@ -786,6 +786,7 @@ initial_max_streams_bidi = 128
 enable_dgram = true
 enable_udp_gso = false
 enable_udp_gro = true
+enable_io_uring = true
 udp_recv_buffer_size = 8388608
 udp_send_buffer_size = 8388608
 cc_algorithm = "bbr2"
@@ -831,6 +832,12 @@ Important relationships:
   `ip_proxy.tun_mtu` consistently on both ends before using CONNECT-IP there.
 - UDP GSO is opt-in because some virtual egress paths advertise it but drop
   super-packets. Enable it only after an external-path A/B test.
+- `enable_io_uring` enables the dedicated Linux per-shard `io_uring` loop
+  (multishot `recvmsg` with a provided buffer ring and batched completion-driven
+  sends) when no shared TUN device is attached. If the kernel rejects the ring
+  or probes fail at startup, the shard logs a warning and falls back
+  automatically to the Tokio `recvmmsg`/`sendmmsg` loop. Set
+  `enable_io_uring = false` to force the Tokio path.
 - `udp_recv_buffer_size` and `udp_send_buffer_size` request `SO_RCVBUF` and
   `SO_SNDBUF` once per QUIC shard socket, in bytes. On Linux, each
   configuration limit is the greater of 16 MiB and the corresponding

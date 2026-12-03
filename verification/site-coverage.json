@@ -15,6 +15,10 @@
     "verification/check-abi.sh",
     "Kernel UDP loopback, partial shared send, Miri control-buffer cases and ABI layout checks. The kernel writes only the reported initialized prefix."
   ],
+  "src/net/quic_uring.rs": [
+    "src/net/quic_uring.rs",
+    "Linux io_uring provided buffer ring, pinned slot pools, eventfd wakeups, and loopback unit tests. Teardown cancels active SQEs before unmapping."
+  ],
   "src/net/target_udp.rs": [
     "verification/rust/src/proofs.rs",
     "Bounded GSO grouping and kernel tests. Separate C/Rust layout checks cover linked libc."

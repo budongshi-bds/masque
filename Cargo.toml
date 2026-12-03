@@ -66,11 +66,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tun-rs = { version = "2", features = ["async_tokio"] }
 zeroize = "1"
 
-# Linux uses this for the packet path (recvmmsg, GSO/GRO, TUN offload); every
-# Unix uses it to turn terminal echo off while `add-listener` reads a password
-# and to keep an edited configuration file's owner.
+# Linux uses this for the packet path (recvmmsg, GSO/GRO, TUN offload, io_uring);
+# every Unix uses it to turn terminal echo off while `add-listener` reads a
+# password and to keep an edited configuration file's owner.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Dedicated per-shard Linux io_uring loop (multishot recvmsg + provided buffer
+# ring + batched send completions), falling back to Tokio/recvmmsg automatically
+# when unavailable or disabled.
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.17"
 
 [[bench]]
 name = "core"
