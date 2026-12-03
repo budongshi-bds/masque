@@ -329,7 +329,7 @@ fn uring_send_pool_slot_conservation() {
 #[kani::proof]
 fn uring_target_recv_generation_and_lifecycle() {
     use uring_state::{
-        TargetCancelAction, TargetCqeAction, TargetCqeKind, TargetRecvSlotState,
+        TargetCancelAction, TargetCqeAction, TargetCqeKind, TargetRecvPolicy, TargetRecvSlotState,
         decode_target_recv_user_data, encode_target_recv_user_data,
     };
 
@@ -342,13 +342,20 @@ fn uring_target_recv_generation_and_lifecycle() {
     slot.check_invariants();
     sibling.check_invariants();
 
-    // Phase 1: exercise CQE/cancel/defer/rearm transitions on slot 0 while sibling stays active.
+    // Phase 1: exercise CQE/cancel/defer/discard/rollback/rearm transitions on
+    // slot 0 while sibling stays untouched.
     let branch: u8 = kani::any();
-    kani::assume(branch < 3);
+    kani::assume(branch < 4);
     match branch {
         0 => {
             let more: bool = kani::any();
-            let budget_exceeded: bool = kani::any();
+            let policy_code: u8 = kani::any();
+            kani::assume(policy_code < 3);
+            let policy = match policy_code {
+                0 => TargetRecvPolicy::Deliver,
+                1 => TargetRecvPolicy::Defer,
+                _ => TargetRecvPolicy::Discard,
+            };
             let kind_code: u8 = kani::any();
             kani::assume(kind_code < 3);
             let kind = match kind_code {
@@ -356,12 +363,39 @@ fn uring_target_recv_generation_and_lifecycle() {
                 1 => TargetCqeKind::Canceled,
                 _ => TargetCqeKind::FatalError,
             };
-            let action = slot.on_cqe(t0, more, kind, budget_exceeded);
+            let action = slot.on_cqe(t0, more, kind, policy);
+            if matches!(policy, TargetRecvPolicy::Discard) {
+                assert!(!matches!(
+                    action,
+                    TargetCqeAction::Defer
+                        | TargetCqeAction::Deliver
+                        | TargetCqeAction::DeliverAndRearm(_)
+                        | TargetCqeAction::DeliverFatalAndReleased
+                        | TargetCqeAction::DeliverFatalAndCancel(_)
+                        | TargetCqeAction::DeliverFatalKeepWaiting
+                ));
+            }
             if let TargetCqeAction::DeliverAndRearm(tok) = action {
                 if kani::any() {
                     assert_eq!(slot.try_rearm(tok), Some(ud0));
+                    if kani::any() {
+                        // SQE push rollback leaves the slot unarmed so release
+                        // does not stall waiting for a phantom CQE.
+                        slot.rollback_arm(tok);
+                        assert!(!slot.is_armed());
+                    }
                 } else {
                     assert_eq!(slot.request_cancel(tok), TargetCancelAction::Released);
+                }
+            } else if let TargetCqeAction::DiscardAndCancel(_)
+            | TargetCqeAction::DeliverFatalAndCancel(_) = action
+            {
+                if kani::any() {
+                    slot.rollback_cancel(t0);
+                    assert_eq!(
+                        slot.request_cancel(t0),
+                        TargetCancelAction::SubmitCancel(ud0)
+                    );
                 }
             }
         }
@@ -370,12 +404,19 @@ fn uring_target_recv_generation_and_lifecycle() {
                 slot.request_cancel(t0),
                 TargetCancelAction::SubmitCancel(ud0)
             );
+            if kani::any() {
+                slot.rollback_cancel(t0);
+                assert_eq!(
+                    slot.request_cancel(t0),
+                    TargetCancelAction::SubmitCancel(ud0)
+                );
+            }
             let more: bool = kani::any();
-            let _ = slot.on_cqe(t0, more, TargetCqeKind::Canceled, false);
+            let _ = slot.on_cqe(t0, more, TargetCqeKind::Canceled, TargetRecvPolicy::Deliver);
         }
-        _ => {
+        2 => {
             assert_eq!(
-                slot.on_cqe(t0, false, TargetCqeKind::Normal, true),
+                slot.on_cqe(t0, false, TargetCqeKind::Normal, TargetRecvPolicy::Defer),
                 TargetCqeAction::Defer
             );
             assert_eq!(
@@ -383,9 +424,14 @@ fn uring_target_recv_generation_and_lifecycle() {
                 TargetCancelAction::SubmitCancel(ud0)
             );
             assert_eq!(
-                slot.on_cqe(t0, false, TargetCqeKind::Normal, false),
+                slot.on_cqe(t0, false, TargetCqeKind::Normal, TargetRecvPolicy::Deliver),
                 TargetCqeAction::Released
             );
+        }
+        _ => {
+            slot.rollback_arm(t0);
+            assert!(!slot.is_armed());
+            assert_eq!(slot.request_cancel(t0), TargetCancelAction::Released);
         }
     }
     assert!(sibling.is_active_token(t1.generation));
@@ -397,10 +443,19 @@ fn uring_target_recv_generation_and_lifecycle() {
     if slot.is_active_token(t0.generation) {
         let _ = slot.request_cancel(t0);
         if slot.is_active_token(t0.generation) {
-            assert_eq!(
-                slot.on_cqe(t0, false, TargetCqeKind::Canceled, false),
-                TargetCqeAction::Released
-            );
+            if slot.is_armed() {
+                assert_eq!(
+                    slot.on_cqe(
+                        t0,
+                        false,
+                        TargetCqeKind::Canceled,
+                        TargetRecvPolicy::Deliver
+                    ),
+                    TargetCqeAction::Released
+                );
+            } else {
+                assert_eq!(slot.request_cancel(t0), TargetCancelAction::Released);
+            }
         }
     }
     assert!(!slot.is_active_token(t0.generation));
@@ -413,7 +468,13 @@ fn uring_target_recv_generation_and_lifecycle() {
 
     assert_eq!(slot.request_cancel(t0), TargetCancelAction::Ignore);
     let stale_more: bool = kani::any();
-    let stale_budget: bool = kani::any();
+    let stale_policy_code: u8 = kani::any();
+    kani::assume(stale_policy_code < 3);
+    let stale_policy = match stale_policy_code {
+        0 => TargetRecvPolicy::Deliver,
+        1 => TargetRecvPolicy::Defer,
+        _ => TargetRecvPolicy::Discard,
+    };
     let stale_kind_code: u8 = kani::any();
     kani::assume(stale_kind_code < 3);
     let stale_kind = match stale_kind_code {
@@ -422,10 +483,12 @@ fn uring_target_recv_generation_and_lifecycle() {
         _ => TargetCqeKind::FatalError,
     };
     assert_eq!(
-        slot.on_cqe(t0, stale_more, stale_kind, stale_budget),
+        slot.on_cqe(t0, stale_more, stale_kind, stale_policy),
         TargetCqeAction::IgnoreStale
     );
     assert!(slot.try_rearm(t0).is_none());
+    slot.rollback_arm(t0);
+    slot.rollback_cancel(t0);
     slot.on_drop_cqe(t0.generation, false);
 
     assert!(slot.is_armed());

@@ -886,6 +886,8 @@ impl Shard {
                 );
                 shutting_down = true;
                 drain_deadline = Some(Instant::now() + DRAIN_TIMEOUT);
+                pending = PendingUringChannels::default();
+                uring.cancel_all_target_recvs();
                 for client in self.connections.values_mut() {
                     if let Some(h3) = &mut client.h3 {
                         h3.send_goaway(&mut client.quic, 0).ok();
@@ -901,10 +903,10 @@ impl Shard {
             let metrics = Arc::clone(&self.metrics);
             let udp_gso = uring.udp_gso_enabled();
             let recv_now = Instant::now();
-            let max_target_recv = if shutting_down {
-                0
+            let target_recv_budget = if shutting_down {
+                crate::net::quic_uring::RecvBudget::Discard
             } else {
-                MAX_QUIC_RECV_BATCH * 2
+                crate::net::quic_uring::RecvBudget::Bounded(MAX_QUIC_RECV_BATCH * 2)
             };
             let mut packet_output = PacketOutput {
                 stateless: &mut stateless_out,
@@ -916,8 +918,8 @@ impl Shard {
             let recv_packets = uring.drain_completions(
                 std_socket,
                 &metrics,
-                MAX_QUIC_RECV_BATCH,
-                max_target_recv,
+                crate::net::quic_uring::RecvBudget::Bounded(MAX_QUIC_RECV_BATCH),
+                target_recv_budget,
                 |event| match event {
                     crate::net::quic_uring::ShardUringEvent::QuicRecv(pkt) => {
                         pkt.for_each_segment_mut(|packet, from| {
@@ -1153,11 +1155,18 @@ impl Shard {
 
             if shutting_down {
                 if self.connections.is_empty() {
+                    uring.process_target_recv_cancels();
                     let _ = uring.submit();
                     let flush_deadline = Instant::now() + Duration::from_millis(50);
                     while uring.has_in_flight_quic_sends() && Instant::now() < flush_deadline {
                         let _ = uring.submit_and_wait(Duration::from_millis(5));
-                        uring.drain_completions(std_socket, &metrics, 0, 0, |_| {});
+                        uring.drain_completions(
+                            std_socket,
+                            &metrics,
+                            crate::net::quic_uring::RecvBudget::Discard,
+                            crate::net::quic_uring::RecvBudget::Discard,
+                            |_| {},
+                        );
                     }
                     info!(shard = self.index, "all connections drained, exiting");
                     return Ok(());

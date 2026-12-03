@@ -147,6 +147,22 @@ pub(crate) struct Http2UdpTarget {
     pub(crate) udp_gso: bool,
 }
 
+/// Descriptors and offload state retained by the Tokio HTTP/3 CONNECT-UDP loop.
+pub(crate) struct Http3TokioUdpTarget {
+    pub(crate) send_socket: std::net::UdpSocket,
+    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) target_addr: SocketAddr,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) udp_gso: bool,
+}
+
+/// Target UDP socket descriptors prepared before sending HTTP `200`.
+pub(crate) enum PreparedHttp3Udp {
+    Tokio(Http3TokioUdpTarget),
+    #[cfg(target_os = "linux")]
+    Uring(ConnectedUdpTarget),
+}
+
 impl ConnectedUdpTarget {
     /// Retain the Tokio receiver together with the synchronous descriptor used
     /// for batched sends on Linux.
@@ -164,17 +180,15 @@ impl ConnectedUdpTarget {
 
     /// Split out every descriptor and the negotiated offload state HTTP/3
     /// needs when it installs a Tokio-backed tunnel.
-    pub(crate) fn into_http3(
-        self,
-    ) -> std::io::Result<(std::net::UdpSocket, Arc<UdpSocket>, SocketAddr, bool)> {
+    pub(crate) fn into_http3(self) -> std::io::Result<Http3TokioUdpTarget> {
         let recv_socket = self.send_socket.try_clone()?;
         recv_socket.set_nonblocking(true)?;
-        Ok((
-            self.send_socket,
-            Arc::new(UdpSocket::from_std(recv_socket)?),
-            self.target_addr,
-            self.udp_gso,
-        ))
+        Ok(Http3TokioUdpTarget {
+            send_socket: self.send_socket,
+            socket: Arc::new(UdpSocket::from_std(recv_socket)?),
+            target_addr: self.target_addr,
+            udp_gso: self.udp_gso,
+        })
     }
 
     /// Hand over the connected UDP descriptor directly to `ShardUring` without
@@ -182,6 +196,18 @@ impl ConnectedUdpTarget {
     #[cfg(target_os = "linux")]
     pub(crate) fn into_http3_uring(self) -> (std::net::UdpSocket, SocketAddr, bool) {
         (self.send_socket, self.target_addr, self.udp_gso)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn connect_udp_target_for_test(
+    send_socket: std::net::UdpSocket,
+    target_addr: SocketAddr,
+) -> ConnectedUdpTarget {
+    ConnectedUdpTarget {
+        target_addr,
+        send_socket,
+        udp_gso: false,
     }
 }
 
@@ -198,7 +224,7 @@ pub(crate) struct PendingUdpTunnel {
     started_at: Instant,
     setup_task: Option<JoinHandle<()>>,
     early_datagrams: EarlyUdpDatagrams,
-    pub(crate) prepared: Option<ConnectedUdpTarget>,
+    pub(crate) prepared: Option<PreparedHttp3Udp>,
 }
 
 impl PendingUdpTunnel {
@@ -401,7 +427,12 @@ impl UdpTunnel {
     /// the target.
     pub async fn new(stream_id: u64, target_addr: SocketAddr) -> std::io::Result<Self> {
         let prepared = open_connected_udp(target_addr, false, 0)?;
-        let (send_socket, socket, target_addr, _) = prepared.into_http3()?;
+        let Http3TokioUdpTarget {
+            send_socket,
+            socket,
+            target_addr,
+            ..
+        } = prepared.into_http3()?;
 
         debug!(
             stream_id,

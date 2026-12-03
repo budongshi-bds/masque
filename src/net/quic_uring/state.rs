@@ -196,7 +196,6 @@ impl BoundedSlotStack {
         }
     }
 
-    #[cfg(any(kani, test))]
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -260,6 +259,16 @@ impl SendPoolBookkeeping {
     #[inline]
     pub(super) fn in_flight_count(&self) -> usize {
         self.in_flight
+    }
+
+    #[inline]
+    pub(super) fn pending_retry_count(&self) -> usize {
+        self.pending_retries.len()
+    }
+
+    #[inline]
+    pub(super) fn kernel_in_flight_count(&self) -> usize {
+        self.in_flight - self.pending_retries.len()
     }
 
     #[inline]
@@ -381,6 +390,8 @@ impl SendPoolBookkeeping {
         }
         assert_eq!(self.free.len(), free_count);
         assert_eq!(self.pending_retries.len(), retry_count);
+        assert_eq!(self.pending_retry_count(), retry_count);
+        assert_eq!(self.kernel_in_flight_count(), in_flight_state_count);
         assert_eq!(self.in_flight, in_flight_state_count + retry_count);
         assert_eq!(free_count + staged_count + self.in_flight, cap);
         if let Some(active_id) = self.active {
@@ -415,6 +426,13 @@ impl SendPoolBookkeeping {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetRecvPolicy {
+    Deliver,
+    Defer,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TargetCqeKind {
     Normal,
     Canceled,
@@ -433,6 +451,7 @@ pub(super) enum TargetCqeAction {
     IgnoreStale,
     Defer,
     DropClosing,
+    DiscardAndCancel(u64),
     Released,
     Deliver,
     DeliverAndRearm(TargetRecvToken),
@@ -517,7 +536,7 @@ impl TargetRecvSlotState {
         token: TargetRecvToken,
         more: bool,
         kind: TargetCqeKind,
-        budget_exceeded: bool,
+        policy: TargetRecvPolicy,
     ) -> TargetCqeAction {
         if !self.is_active_token(token.generation) {
             return TargetCqeAction::IgnoreStale;
@@ -530,11 +549,38 @@ impl TargetRecvSlotState {
             }
             return TargetCqeAction::DropClosing;
         }
-        if budget_exceeded && matches!(kind, TargetCqeKind::Normal) {
+        if matches!(policy, TargetRecvPolicy::Defer) && matches!(kind, TargetCqeKind::Normal) {
             return TargetCqeAction::Defer;
         }
 
         self.armed = more;
+        if matches!(policy, TargetRecvPolicy::Discard) {
+            return match kind {
+                TargetCqeKind::Canceled => {
+                    if !more {
+                        self.release();
+                        TargetCqeAction::Released
+                    } else {
+                        self.closing = true;
+                        TargetCqeAction::DropClosing
+                    }
+                }
+                TargetCqeKind::FatalError => {
+                    self.closing = true;
+                    if !more {
+                        self.release();
+                        TargetCqeAction::Released
+                    } else if !self.cancel_submitted {
+                        self.cancel_submitted = true;
+                        TargetCqeAction::DiscardAndCancel(encode_target_recv_user_data(token))
+                    } else {
+                        TargetCqeAction::DropClosing
+                    }
+                }
+                TargetCqeKind::Normal => TargetCqeAction::DropClosing,
+            };
+        }
+
         match kind {
             TargetCqeKind::Canceled => {
                 if !more {
@@ -564,6 +610,18 @@ impl TargetRecvSlotState {
                     TargetCqeAction::Deliver
                 }
             }
+        }
+    }
+
+    pub(super) fn rollback_arm(&mut self, token: TargetRecvToken) {
+        if self.is_active_token(token.generation) {
+            self.armed = false;
+        }
+    }
+
+    pub(super) fn rollback_cancel(&mut self, token: TargetRecvToken) {
+        if self.is_active_token(token.generation) {
+            self.cancel_submitted = false;
         }
     }
 
@@ -665,7 +723,7 @@ impl<M> TargetRecvTable<M> {
         user_data: u64,
         more: bool,
         kind: TargetCqeKind,
-        budget_exceeded: bool,
+        policy: TargetRecvPolicy,
     ) -> TargetCqeAction {
         let Some(token) = decode_target_recv_user_data(user_data) else {
             return TargetCqeAction::IgnoreStale;
@@ -673,7 +731,7 @@ impl<M> TargetRecvTable<M> {
         let Some(entry) = self.entries.get_mut(token.slot_id as usize) else {
             return TargetCqeAction::IgnoreStale;
         };
-        let action = entry.state.on_cqe(token, more, kind, budget_exceeded);
+        let action = entry.state.on_cqe(token, more, kind, policy);
         if matches!(
             action,
             TargetCqeAction::Released | TargetCqeAction::DeliverFatalAndReleased
@@ -682,6 +740,40 @@ impl<M> TargetRecvTable<M> {
             self.free.push(token.slot_id);
         }
         action
+    }
+
+    pub(super) fn rollback_arm(&mut self, token: TargetRecvToken) {
+        if let Some(entry) = self.entries.get_mut(token.slot_id as usize) {
+            entry.state.rollback_arm(token);
+        }
+    }
+
+    pub(super) fn rollback_cancel(&mut self, token: TargetRecvToken) {
+        if let Some(entry) = self.entries.get_mut(token.slot_id as usize) {
+            entry.state.rollback_cancel(token);
+        }
+    }
+
+    pub(super) fn request_cancel_all(&mut self, out: &mut Vec<(TargetRecvToken, u64)>) {
+        out.clear();
+        for slot_id in 0..self.entries.len() {
+            let entry = &mut self.entries[slot_id];
+            if !entry.state.active {
+                continue;
+            }
+            let token = TargetRecvToken {
+                slot_id: slot_id as u32,
+                generation: entry.state.generation,
+            };
+            match entry.state.request_cancel(token) {
+                TargetCancelAction::Ignore => {}
+                TargetCancelAction::SubmitCancel(cancel_ud) => out.push((token, cancel_ud)),
+                TargetCancelAction::Released => {
+                    entry.meta = None;
+                    self.free.push(token.slot_id);
+                }
+            }
+        }
     }
 
     pub(super) fn try_rearm(&mut self, token: TargetRecvToken) -> Option<u64> {
