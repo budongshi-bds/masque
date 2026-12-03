@@ -2499,9 +2499,26 @@ mod tests {
             .pop()
             .expect("single shard metrics");
 
-        // 1. Failed arm_recv/arm_wake push leaves flags cleared and recovers on next ensure_armed.
-        uring.recv_armed = false;
-        uring.wake_armed = false;
+        // 1. Cancel the initial recv/wake requests and consume their terminal CQEs
+        // before injecting re-arm push failures so no duplicate user_data remains in flight.
+        for tag in [TAG_QUIC_RECV, TAG_WAKE_POLL] {
+            let cancel = opcode::AsyncCancel::new(tag).build().user_data(TAG_CANCEL);
+            assert!(uring.push_sqe(cancel));
+        }
+        uring.submit().unwrap();
+        let disarm_deadline = Instant::now() + Duration::from_secs(1);
+        while (uring.recv_armed || uring.wake_armed) && Instant::now() < disarm_deadline {
+            uring.submit_and_wait(Duration::from_millis(20)).unwrap();
+            uring.drain_completions(
+                &server,
+                &metrics,
+                RecvBudget::Discard,
+                RecvBudget::Discard,
+                |_| {},
+            );
+        }
+        assert!(!uring.recv_armed);
+        assert!(!uring.wake_armed);
         uring.fail_next_sqe_pushes = 2;
         uring.ensure_armed();
         assert!(!uring.recv_armed);
@@ -2509,6 +2526,7 @@ mod tests {
         uring.ensure_armed();
         assert!(uring.recv_armed);
         assert!(uring.wake_armed);
+        uring.submit().unwrap();
 
         // 2. Failing MORE SQEs than the QUIC send pool holds falls back cleanly without
         // leaking in-flight slots or stalling acquire_quic_slot.
