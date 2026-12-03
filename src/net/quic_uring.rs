@@ -8,7 +8,7 @@
 //! unsupported kernel or setup failure.
 
 use std::io;
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
@@ -29,12 +29,12 @@ mod state;
 mod wake_state;
 
 use state::{
-    SendPoolBookkeeping, TAG_CANCEL, TAG_MASK, TAG_QUIC_RECV, TAG_QUIC_SEND, TAG_QUIC_WRITABLE,
-    TAG_TARGET_RECV, TAG_TARGET_SEND, TAG_WAKE_POLL, TargetCancelAction, TargetCqeAction,
-    TargetCqeKind, TargetRecvTable, TargetRecvToken, buf_ring_layout, buf_ring_recycle_index,
-    buf_ring_slot_range, decode_slot_user_data, decode_target_recv_user_data,
-    encode_slot_user_data, encode_target_recv_user_data, quic_recv_ring_params,
-    target_recv_slot_stride,
+    RingRequests, SendPoolBookkeeping, TAG_CANCEL, TAG_MASK, TAG_QUIC_RECV, TAG_QUIC_SEND,
+    TAG_QUIC_WRITABLE, TAG_TARGET_RECV, TAG_TARGET_SEND, TAG_WAKE_POLL, TargetCancelAction,
+    TargetCqeAction, TargetCqeKind, TargetRecvTable, TargetRecvToken, buf_ring_layout,
+    buf_ring_recycle_index, buf_ring_slot_range, decode_slot_user_data,
+    decode_target_recv_user_data, encode_slot_user_data, encode_target_recv_user_data,
+    quic_recv_ring_params, target_recv_slot_stride,
 };
 use wake_state::WakeState;
 
@@ -419,7 +419,7 @@ impl QuicSendSlot {
 }
 
 struct QuicSendPool {
-    slots: Box<[QuicSendSlot]>,
+    slots: ManuallyDrop<Box<[QuicSendSlot]>>,
     bookkeeping: SendPoolBookkeeping,
     active_group_locked: bool,
     retry_scratch: Box<[u16]>,
@@ -438,7 +438,7 @@ impl QuicSendPool {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            slots,
+            slots: ManuallyDrop::new(slots),
             bookkeeping: SendPoolBookkeeping::new(slot_count),
             active_group_locked: false,
             retry_scratch: vec![0u16; slot_count].into_boxed_slice(),
@@ -492,7 +492,7 @@ impl TargetSendSlot {
 }
 
 struct TargetSendPool {
-    slots: Box<[TargetSendSlot]>,
+    slots: ManuallyDrop<Box<[TargetSendSlot]>>,
     bookkeeping: SendPoolBookkeeping,
 }
 
@@ -503,7 +503,7 @@ impl TargetSendPool {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            slots,
+            slots: ManuallyDrop::new(slots),
             bookkeeping: SendPoolBookkeeping::new(TARGET_SEND_SLOTS),
         }
     }
@@ -608,14 +608,14 @@ struct TargetRecvMeta {
 }
 
 /// Owns the per-shard `io_uring` instance and all kernel-referenced pinned
-/// buffers. `ring` MUST stay first so it is torn down before any pinned
-/// buffers, slots, or headers are dropped.
+/// storage. `Drop` releases that storage only after observing request
+/// retirement and unregistering the buffer rings.
 pub(crate) struct ShardUring {
     ring: IoUring,
-    recv_ring: ProvidedBufRing,
-    recv_hdr: Box<libc::msghdr>,
-    target_recv_ring: ProvidedBufRing,
-    target_recv_hdr: Box<libc::msghdr>,
+    recv_ring: ManuallyDrop<ProvidedBufRing>,
+    recv_hdr: ManuallyDrop<Box<libc::msghdr>>,
+    target_recv_ring: ManuallyDrop<ProvidedBufRing>,
+    target_recv_hdr: ManuallyDrop<Box<libc::msghdr>>,
     target_max_datagram_size: usize,
     target_recvs: TargetRecvTable<TargetRecvMeta>,
     target_recv_rearm: Vec<TargetRecvToken>,
@@ -636,7 +636,8 @@ pub(crate) struct ShardUring {
 }
 
 // SAFETY: `ShardUring` is moved once onto the dedicated shard OS thread and
-// used exclusively there; `ring` is dropped before its pinned buffers.
+// used exclusively there. Kernel-visible storage stays at stable addresses
+// and is released only after the issuing thread establishes quiescence.
 unsafe impl Send for ShardUring {}
 
 impl ShardUring {
@@ -738,10 +739,10 @@ impl ShardUring {
 
         let mut this = Self {
             ring,
-            recv_ring,
-            recv_hdr,
-            target_recv_ring,
-            target_recv_hdr,
+            recv_ring: ManuallyDrop::new(recv_ring),
+            recv_hdr: ManuallyDrop::new(recv_hdr),
+            target_recv_ring: ManuallyDrop::new(target_recv_ring),
+            target_recv_hdr: ManuallyDrop::new(target_recv_hdr),
             target_max_datagram_size,
             target_recvs: TargetRecvTable::with_capacity(16),
             target_recv_rearm: Vec::with_capacity(16),
@@ -1645,7 +1646,7 @@ impl ShardUring {
     }
 
     fn arm_recv(&mut self) {
-        let msg = &*self.recv_hdr as *const libc::msghdr;
+        let msg = ptr::from_ref::<libc::msghdr>(&self.recv_hdr);
         let sqe = if self.fixed_files {
             opcode::RecvMsgMulti::new(types::Fixed(QUIC_FIXED_FD), msg, QUIC_RECV_BGID)
         } else {
@@ -1664,7 +1665,7 @@ impl ShardUring {
         let fd = meta.socket.as_raw_fd();
         let sqe = opcode::RecvMsgMulti::new(
             types::Fd(fd),
-            &*self.target_recv_hdr as *const libc::msghdr,
+            ptr::from_ref::<libc::msghdr>(&self.target_recv_hdr),
             TARGET_RECV_BGID,
         )
         .build()
@@ -1701,6 +1702,17 @@ impl ShardUring {
                 let mut sq = self.ring.submission();
                 let _ = sq.push(&sqe);
             }
+        }
+    }
+
+    fn outstanding_requests(&self) -> RingRequests {
+        RingRequests {
+            recv_armed: self.recv_armed,
+            wake_armed: self.wake_armed,
+            writable_armed: self.quic_send.writable_armed,
+            quic_sends: self.quic_send.bookkeeping.in_flight_count(),
+            target_sends: self.target_send.bookkeeping.in_flight_count(),
+            target_recvs_armed: self.target_recvs.any_armed(),
         }
     }
 }
@@ -1795,7 +1807,7 @@ impl Drop for ShardUring {
         let ts = Timespec::from(Duration::from_millis(10));
         let args = SubmitArgs::new().timespec(&ts);
         let _ = self.ring.submit();
-        loop {
+        let outstanding = loop {
             for cqe in &mut self.ring.completion() {
                 let (tag, id) = decode_slot_user_data(cqe.user_data());
                 match tag {
@@ -1819,26 +1831,37 @@ impl Drop for ShardUring {
                     _ => {}
                 }
             }
-            if !self.recv_armed
-                && !self.wake_armed
-                && !self.quic_send.writable_armed
-                && self.quic_send.bookkeeping.in_flight_count() == 0
-                && self.target_send.bookkeeping.in_flight_count() == 0
-                && !self.target_recvs.any_armed()
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
+            let outstanding = self.outstanding_requests();
+            if outstanding.all_retired() || Instant::now() >= deadline {
+                break outstanding;
             }
             let _ = self.ring.submitter().submit_with_args(1, &args);
-        }
+        };
 
-        self.target_recvs.clear_all_meta();
-        let _ = self.ring.submitter().unregister_buf_ring(QUIC_RECV_BGID);
-        let _ = self.ring.submitter().unregister_buf_ring(TARGET_RECV_BGID);
-        if self.fixed_files {
-            let _ = self.ring.submitter().unregister_files();
+        // Closing an io_uring fd starts asynchronous kernel teardown. On a
+        // timeout or unregister failure, retain the kernel-visible allocations
+        // because closing the ring would leave no way to observe retirement.
+        let submitter = self.ring.submitter();
+        let quic_unregistered =
+            outstanding.all_retired() && submitter.unregister_buf_ring(QUIC_RECV_BGID).is_ok();
+        let target_unregistered =
+            outstanding.all_retired() && submitter.unregister_buf_ring(TARGET_RECV_BGID).is_ok();
+        if outstanding.can_reclaim_storage(quic_unregistered, target_unregistered) {
+            // SAFETY: Terminal CQEs retire all requests referencing the slots
+            // and templates, and both provided buffer rings are unregistered.
+            // Each allocation is dropped once and never accessed again.
+            unsafe {
+                ManuallyDrop::drop(&mut self.recv_ring);
+                ManuallyDrop::drop(&mut self.recv_hdr);
+                ManuallyDrop::drop(&mut self.target_recv_ring);
+                ManuallyDrop::drop(&mut self.target_recv_hdr);
+                ManuallyDrop::drop(&mut self.quic_send.slots);
+                ManuallyDrop::drop(&mut self.target_send.slots);
+            }
+        } else {
+            warn!(
+                "io_uring teardown could not confirm retirement; retaining kernel-visible storage"
+            );
         }
     }
 }

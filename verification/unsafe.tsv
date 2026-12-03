@@ -57,19 +57,20 @@ masque-server	masque-server	src/net/quic_uring.rs	278:9	ProvidedBufRing as Drop:
 masque-server	masque-server	src/net/quic_uring.rs	302:9	QuicSendSlot::empty	all	block	300
 masque-server	masque-server	src/net/quic_uring.rs	394:20	QuicSendSlot::prepare_sqe	all	block	392
 masque-server	masque-server	src/net/quic_uring.rs	467:9	TargetSendSlot::empty	all	block	465
-masque-server	masque-server	src/net/quic_uring.rs	640:1	ShardUring as Send	all	impl	638
-masque-server	masque-server	src/net/quic_uring.rs	685:9	ShardUring::try_new	all	block	683
-masque-server	masque-server	src/net/quic_uring.rs	696:37	ShardUring::try_new	all	block	694
-masque-server	masque-server	src/net/quic_uring.rs	719:35	ShardUring::try_new	all	block	717
-masque-server	masque-server	src/net/quic_uring.rs	733:40	ShardUring::try_new	all	block	731
-masque-server	masque-server	src/net/quic_uring.rs	1121:32	ShardUring::enqueue_target_udp_batch	all	block	1119
-masque-server	masque-server	src/net/quic_uring.rs	1696:9	ShardUring::push_sqe	all	block	1693
-masque-server	masque-server	src/net/quic_uring.rs	1906:48	parse_recv_msg	all	block	1904
-masque-server	masque-server	src/net/quic_uring.rs	1910:5	parse_recv_msg	all	block	1908
-masque-server	masque-server	src/net/quic_uring.rs	1932:9	parse_recv_msg	all	block	1930
-masque-server	masque-server	src/net/quic_uring.rs	1941:37	parse_recv_msg	all	block	1939
-masque-server	development	src/net/quic_uring.rs	1974:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	1973
-masque-server	development	src/net/quic_uring.rs	1987:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	1986
+masque-server	masque-server	src/net/quic_uring.rs	641:1	ShardUring as Send	all	impl	638
+masque-server	masque-server	src/net/quic_uring.rs	686:9	ShardUring::try_new	all	block	684
+masque-server	masque-server	src/net/quic_uring.rs	697:37	ShardUring::try_new	all	block	695
+masque-server	masque-server	src/net/quic_uring.rs	720:35	ShardUring::try_new	all	block	718
+masque-server	masque-server	src/net/quic_uring.rs	734:40	ShardUring::try_new	all	block	732
+masque-server	masque-server	src/net/quic_uring.rs	1122:32	ShardUring::enqueue_target_udp_batch	all	block	1120
+masque-server	masque-server	src/net/quic_uring.rs	1697:9	ShardUring::push_sqe	all	block	1694
+masque-server	masque-server	src/net/quic_uring.rs	1853:13	ShardUring as Drop::drop	all	block	1850
+masque-server	masque-server	src/net/quic_uring.rs	1929:48	parse_recv_msg	all	block	1927
+masque-server	masque-server	src/net/quic_uring.rs	1933:5	parse_recv_msg	all	block	1931
+masque-server	masque-server	src/net/quic_uring.rs	1955:9	parse_recv_msg	all	block	1953
+masque-server	masque-server	src/net/quic_uring.rs	1964:37	parse_recv_msg	all	block	1962
+masque-server	development	src/net/quic_uring.rs	1997:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	1996
+masque-server	development	src/net/quic_uring.rs	2010:19	tests::shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake	all (test , target_os = "linux")	block	2009
 masque-server	masque-server	src/net/target_udp.rs	44:22	prevent_fragmentation	any (target_os = "linux" , target_os = "macos")	block	42
 masque-server	masque-server	src/net/target_udp.rs	86:9	ControlBuffer::set_udp_segment	target_os = "linux"	block	84
 masque-server	masque-server	src/net/target_udp.rs	120:5	detect_udp_gso	target_os = "linux"	block	118

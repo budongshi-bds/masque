@@ -775,6 +775,24 @@
         "uring_target_recv_generation_and_lifecycle"
       ],
       "scope": "Kani proves layout/indexing bounds for production ring sizes {64, 128, 512} and 64B-aligned strides, 2-phase symbolic transitions on 2-slot SendPoolBookkeeping, and generation/ABA isolation on TargetRecvSlotState; 1024-step randomized unit traces check SendPoolBookkeeping and TargetRecvTable slot conservation, and Linux loopback unit tests exercise real kernel PBUF_RING and RecvMsgMulti syscalls."
+    },
+    {
+      "id": "uring.teardown-reclaim",
+      "source": "Linux io_uring request and provided buffer lifetime contract",
+      "strength": "MUST",
+      "role": "shard I/O pool",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "The shard stops submitting I/O and drains or cancels requests before tearing down the ring.",
+      "outcome": "Reclaim kernel-visible storage only after all tracked original requests have retired and both provided buffer groups have been unregistered.",
+      "owner": "network transport",
+      "implementation": "src/net/quic_uring.rs",
+      "tests": [],
+      "evidence": [
+        "uring_teardown_retains_kernel_owned_storage"
+      ],
+      "scope": "Kani invokes the production reclaim predicate with symbolic outstanding request counts, poll and receive flags, and independent unregister results. One canceled target receive remains armed without a terminal CQE for its current generation. Kernel completion and unregister semantics remain trusted."
     }
   ],
   "concurrency": [

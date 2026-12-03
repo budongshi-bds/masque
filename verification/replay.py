@@ -99,6 +99,7 @@ KANI_GROUPS = {
         "uring_buf_ring_layout_and_indexing",
         "uring_send_pool_slot_conservation",
         "uring_target_recv_generation_and_lifecycle",
+        "uring_teardown_retains_kernel_owned_storage",
     }),
 }
 KANI_COMPILER = r"rustc 1\.100\.0-nightly \(8925ea358 2026-08-20\)"

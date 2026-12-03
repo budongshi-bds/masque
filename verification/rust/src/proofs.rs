@@ -434,3 +434,64 @@ fn uring_target_recv_generation_and_lifecycle() {
     slot.check_invariants();
     sibling.check_invariants();
 }
+
+#[kani::proof]
+fn uring_teardown_retains_kernel_owned_storage() {
+    use uring_state::{RingRequests, TargetCancelAction, TargetRecvSlotState};
+
+    let mut target = TargetRecvSlotState::empty();
+    let token = target.activate(0);
+    assert!(matches!(
+        target.request_cancel(token),
+        TargetCancelAction::SubmitCancel(_)
+    ));
+
+    // A cancel acknowledgement or deadline does not retire the original
+    // operation. A nonterminal or stale original CQE also leaves it armed.
+    let original_cqe_observed: bool = kani::any();
+    let current_generation: bool = kani::any();
+    let more: bool = kani::any();
+    if original_cqe_observed {
+        let generation = if current_generation {
+            token.generation
+        } else {
+            0
+        };
+        target.on_drop_cqe(generation, more);
+    }
+    let target_retired = original_cqe_observed && current_generation && !more;
+    assert_eq!(target.is_armed(), !target_retired);
+
+    // All other outstanding requests and both unregister results vary
+    // independently, so each can prevent reclaim even when the rest succeed.
+    let recv_armed: bool = kani::any();
+    let wake_armed: bool = kani::any();
+    let writable_armed: bool = kani::any();
+    let quic_sends: usize = kani::any();
+    let target_sends: usize = kani::any();
+    let requests = RingRequests {
+        recv_armed,
+        wake_armed,
+        writable_armed,
+        quic_sends,
+        target_sends,
+        target_recvs_armed: target.is_armed(),
+    };
+    let unregistered: (bool, bool) = kani::any();
+    let all_retired = [
+        recv_armed,
+        wake_armed,
+        writable_armed,
+        quic_sends != 0,
+        target_sends != 0,
+        !target_retired,
+    ] == [false; 6];
+    assert_eq!(requests.all_retired(), all_retired);
+    let can_reclaim = requests.can_reclaim_storage(unregistered.0, unregistered.1);
+    assert_eq!(can_reclaim, all_retired && unregistered == (true, true));
+    kani::cover!(
+        can_reclaim,
+        "all requests have retired and both buffer groups are gone"
+    );
+    kani::cover!(!can_reclaim, "kernel ownership is still possible");
+}

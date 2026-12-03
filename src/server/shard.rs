@@ -679,16 +679,26 @@ impl Shard {
             handle: Option<std::thread::JoinHandle<()>>,
             abort: Arc<AtomicBool>,
             wake: Arc<crate::net::quic_uring::ShardWake>,
-            shutdown_watcher: tokio::task::JoinHandle<()>,
+            shutdown_watcher: Option<tokio::task::JoinHandle<()>>,
+        }
+
+        impl UringThreadGuard {
+            fn join(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
         }
 
         impl Drop for UringThreadGuard {
             fn drop(&mut self) {
-                self.shutdown_watcher.abort();
-                self.abort.store(true, Ordering::Release);
-                self.wake.wake_always();
-                if let Some(handle) = self.handle.take() {
-                    let _ = handle.join();
+                if let Some(watcher) = self.shutdown_watcher.take() {
+                    watcher.abort();
+                }
+                if self.handle.is_some() {
+                    self.abort.store(true, Ordering::Release);
+                    self.wake.wake_always();
+                    self.join();
                 }
             }
         }
@@ -731,13 +741,24 @@ impl Shard {
                         return;
                     }
                 };
-                let _ = startup_tx.send(UringStartup::Ready);
+                if startup_tx.send(UringStartup::Ready).is_err() {
+                    return;
+                }
                 let _rt_guard = rt.enter();
+                // Keep the raw QUIC fd valid while the ring drains on drop.
                 let outcome =
-                    self.run_uring_loop(uring, std_socket, &thread_shutdown, &thread_abort);
+                    self.run_uring_loop(uring, &std_socket, &thread_shutdown, &thread_abort);
                 let _ = done_tx.send(outcome);
             })
             .context("failed to spawn io_uring shard thread")?;
+        // Own the thread before the first await so cancellation during startup
+        // also stops and joins the dedicated shard.
+        let mut guard = UringThreadGuard {
+            handle: Some(handle),
+            abort: abort_flag,
+            wake,
+            shutdown_watcher: None,
+        };
 
         match startup_rx.await {
             Ok(UringStartup::Fallback {
@@ -745,7 +766,7 @@ impl Shard {
                 std_socket,
                 error,
             }) => {
-                let _ = handle.join();
+                guard.join();
                 warn!(
                     shard = shard.index,
                     %error,
@@ -763,25 +784,21 @@ impl Shard {
             }
             Ok(UringStartup::Ready) => {
                 let watcher_flag = Arc::clone(&shutdown_flag);
-                let watcher_wake = Arc::clone(&wake);
-                let shutdown_watcher = tokio::spawn(async move {
+                let watcher_wake = Arc::clone(&guard.wake);
+                guard.shutdown_watcher = Some(tokio::spawn(async move {
                     if shutdown.wait_for(|requested| *requested).await.is_ok() {
                         watcher_flag.store(true, Ordering::Release);
                         watcher_wake.wake_always();
                     }
-                });
-                let _guard = UringThreadGuard {
-                    handle: Some(handle),
-                    abort: abort_flag,
-                    wake,
-                    shutdown_watcher,
-                };
-                done_rx
+                }));
+                let outcome = done_rx
                     .await
-                    .map_err(|_| anyhow::anyhow!("io_uring shard thread exited unexpectedly"))?
+                    .map_err(|_| anyhow::anyhow!("io_uring shard thread exited unexpectedly"))?;
+                guard.join();
+                outcome
             }
             Err(_) => {
-                let _ = handle.join();
+                guard.join();
                 anyhow::bail!("io_uring shard thread exited during startup")
             }
         }
@@ -791,7 +808,7 @@ impl Shard {
     fn run_uring_loop(
         &mut self,
         mut uring: crate::net::quic_uring::ShardUring,
-        std_socket: std::net::UdpSocket,
+        std_socket: &std::net::UdpSocket,
         shutdown_flag: &std::sync::atomic::AtomicBool,
         abort_flag: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()> {
@@ -897,7 +914,7 @@ impl Shard {
                 udp_gso,
             };
             let recv_packets = uring.drain_completions(
-                &std_socket,
+                std_socket,
                 &metrics,
                 MAX_QUIC_RECV_BATCH,
                 max_target_recv,
@@ -1071,7 +1088,7 @@ impl Shard {
             }
 
             if !stateless_batch.is_empty() {
-                uring.start_quic_group(&std_socket, &metrics);
+                uring.start_quic_group(std_socket, &metrics);
                 stateless_batch.for_each_packet(|packet, from, to| {
                     let info = quiche::SendInfo {
                         from,
@@ -1083,11 +1100,11 @@ impl Shard {
                         info,
                         MAX_DATAGRAM_SIZE,
                         true,
-                        &std_socket,
+                        std_socket,
                         &metrics,
                     );
                 });
-                uring.finish_quic_group(&std_socket, &metrics);
+                uring.finish_quic_group(std_socket, &metrics);
                 self.metrics.record_quic_retries_sent(stateless_retries);
             }
 
@@ -1105,7 +1122,7 @@ impl Shard {
                 self.relay_client_datagrams_uring(
                     &serviced,
                     &mut uring,
-                    &std_socket,
+                    std_socket,
                     &mut target_stage_buf,
                 );
                 if uring.pending_sqes() > target_sqes_before {
@@ -1131,7 +1148,7 @@ impl Shard {
                 }
             }
 
-            self.drive_connections_uring(&serviced, &mut out, &mut uring, &std_socket);
+            self.drive_connections_uring(&serviced, &mut out, &mut uring, std_socket);
             self.remove_closed_connections(&serviced);
 
             if shutting_down {
@@ -1140,7 +1157,7 @@ impl Shard {
                     let flush_deadline = Instant::now() + Duration::from_millis(50);
                     while uring.has_in_flight_quic_sends() && Instant::now() < flush_deadline {
                         let _ = uring.submit_and_wait(Duration::from_millis(5));
-                        uring.drain_completions(&std_socket, &metrics, 0, 0, |_| {});
+                        uring.drain_completions(std_socket, &metrics, 0, 0, |_| {});
                     }
                     info!(shard = self.index, "all connections drained, exiting");
                     return Ok(());

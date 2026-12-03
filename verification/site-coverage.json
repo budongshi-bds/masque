@@ -17,7 +17,7 @@
   ],
   "src/net/quic_uring.rs": [
     "verification/rust/src/proofs.rs",
-    "Kani bounds on ProvidedBufRing layout/indexing, SendPoolBookkeeping, TargetRecvTable generations, and user_data encoding; Loom checks WakeState Dekker fences; Linux loopback unit tests exercise live kernel io_uring rings and teardown SQE cancellation. Kernel io_uring syscall semantics remain trusted."
+    "Kani checks buffer layout and indexing, send-slot conservation, target receive generations, user_data encoding, and the teardown storage release guard. Loom checks WakeState Dekker fences. Linux loopback covers submission and teardown when io_uring is available. Kernel CQE and buffer unregistration semantics remain trusted."
   ],
   "src/net/target_udp.rs": [
     "verification/rust/src/proofs.rs",

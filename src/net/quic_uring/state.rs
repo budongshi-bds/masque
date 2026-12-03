@@ -13,6 +13,38 @@ pub(super) const TAG_CANCEL: u64 = 6 << 56;
 pub(super) const TAG_TARGET_RECV: u64 = 7 << 56;
 pub(super) const TARGET_RECV_GEN_MASK: u32 = 0x00ff_ffff;
 
+/// Outstanding operations tracked while draining the ring during teardown.
+#[derive(Clone, Copy)]
+pub(super) struct RingRequests {
+    pub(super) recv_armed: bool,
+    pub(super) wake_armed: bool,
+    pub(super) writable_armed: bool,
+    pub(super) quic_sends: usize,
+    pub(super) target_sends: usize,
+    pub(super) target_recvs_armed: bool,
+}
+
+impl RingRequests {
+    pub(super) const fn all_retired(self) -> bool {
+        !self.recv_armed
+            && !self.wake_armed
+            && !self.writable_armed
+            && self.quic_sends == 0
+            && self.target_sends == 0
+            && !self.target_recvs_armed
+    }
+
+    /// Original requests must be retired and both buffer groups unregistered.
+    /// Cancellation acknowledgements and the drain deadline grant no ownership.
+    pub(super) const fn can_reclaim_storage(
+        self,
+        quic_buf_ring_unregistered: bool,
+        target_buf_ring_unregistered: bool,
+    ) -> bool {
+        self.all_retired() && quic_buf_ring_unregistered && target_buf_ring_unregistered
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TargetRecvToken {
     pub(super) slot_id: u32,
@@ -685,12 +717,6 @@ impl<M> TargetRecvTable<M> {
 
     pub(super) fn any_armed(&self) -> bool {
         self.entries.iter().any(|entry| entry.state.is_armed())
-    }
-
-    pub(super) fn clear_all_meta(&mut self) {
-        for entry in &mut self.entries {
-            entry.meta = None;
-        }
     }
 
     #[cfg(test)]
