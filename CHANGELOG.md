@@ -7,6 +7,28 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.1.4 - 2026-12-03
+
+### Added
+
+- Use a dedicated Linux `io_uring` HTTP/3 shard loop by default when supported.
+  Set `quic.enable_io_uring = false` to use the portable Tokio loop.
+  Unsupported or restricted kernels and CONNECT-IP TUN mode also use Tokio.
+
+### Changed
+
+- Reduce packet copies, allocations and syscalls in the HTTP/3 packet path and
+  the HTTP/2 CONNECT-UDP response path.
+- Extend verification of HTTP/3 stream cleanup, IP interval algorithms and
+  `io_uring` wakeup, slot and buffer lifetimes.
+
+### Fixed
+
+- Prepare HTTP/3 CONNECT-UDP receive sockets before sending a success response.
+- Recover from failed `io_uring` submissions without blocking on a full send
+  pool, preserve receive completion order, and retire kernel requests before
+  reclaiming their storage.
+
 ## 0.1.3 - 2026-12-02
 
 ### Fixed
