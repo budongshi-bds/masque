@@ -46,8 +46,8 @@ pub(super) struct Shard {
     pub(super) timers: TimerQueue,
     /// Reused snapshots of bounded, per-connection stream worklists.
     pub(super) stream_work: Vec<u64>,
-    /// Reusable slab for zero-copy HTTP/3 CONNECT TCP request body reads.
-    pub(super) tcp_body_scratch: bytes::BytesMut,
+    /// Reusable bounded pool for zero-copy HTTP/3 CONNECT TCP request body reads.
+    pub(super) tcp_body_pool: shard_tunnels::TcpUploadPool,
     /// Local generation-tracked routing view used by shard 0 when reading TUN.
     pub(super) routing_snapshot: RoutingSnapshot,
 }
@@ -199,7 +199,7 @@ impl Shard {
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
-            tcp_body_scratch: bytes::BytesMut::new(),
+            tcp_body_pool: shard_tunnels::TcpUploadPool::new(),
             routing_snapshot: RoutingSnapshot::default(),
         })
     }
@@ -209,7 +209,11 @@ impl Shard {
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut tun_recv = TunRecvBatch::new(self.config.ip_proxy.tun_mtu);
         let mut tun_send = TunSendBatch::new();
-        let mut recv_batch = RecvPacketBatch::new(MAX_QUIC_RECV_BATCH);
+        let mut recv_batch = RecvPacketBatch::for_socket(
+            MAX_QUIC_RECV_BATCH,
+            self.max_datagram_size,
+            self.socket.udp_gro_enabled(),
+        );
         let mut send_batch = SendPacketBatch::new();
         let mut stateless_out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut stateless_batch = SendPacketBatch::new();

@@ -42,6 +42,7 @@ impl Shard {
         let connections = &mut self.connections;
         let timers = &mut self.timers;
         let metrics = &self.metrics;
+        let max_datagram_size = self.max_datagram_size;
         let share_ready = cfg!(target_os = "linux") && dirty.len() > 1;
         batch.clear();
 
@@ -87,6 +88,9 @@ impl Shard {
                 let queued_before = batch.packet_count();
                 batch.start_group();
                 let max_packet_size = client.quic.max_send_udp_payload_size();
+                let write_cap = max_packet_size
+                    .max(max_datagram_size)
+                    .min(MAX_DATAGRAM_SIZE);
                 let send_quantum = client
                     .quic
                     .send_quantum()
@@ -95,13 +99,14 @@ impl Shard {
                 let mut generated_bytes = 0;
                 let mut quiche_done = false;
                 let mut pacing_blocked = false;
+                let mut quantum_now: Option<Instant> = None;
 
                 // `quiche::Connection::send()` serializes and accounts a
                 // packet before returning its desired release time. Resume a
                 // group retained by the previous loop once its first packet
                 // is due. Release up to one timer tick ahead to batch sends.
                 if let Some(deadline) = client.deferred_send.deadline() {
-                    let now = Instant::now();
+                    let now = *quantum_now.get_or_insert_with(Instant::now);
                     if deadline > now {
                         break;
                     }
@@ -124,40 +129,76 @@ impl Shard {
                     && generated_bytes < send_quantum
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
-                    let (write, send_info) = match client.quic.send(out) {
-                        Ok(v) => v,
+                    let quic = &mut client.quic;
+                    let deferred = &mut client.deferred_send;
+                    let mut handle_packet = |packet: &[u8], send_info: quiche::SendInfo| -> bool {
+                        // Serialize a bounded group ahead of its release time.
+                        // Packets within one timer tick can share this send; later
+                        // packets remain bounded in the deferred queue.
+                        let immediate = deferred.len() == 0 && {
+                            let cached = *quantum_now.get_or_insert_with(Instant::now);
+                            crate::connection::within_pacing_horizon(cached, send_info.at) || {
+                                let fresh = Instant::now();
+                                quantum_now = Some(fresh);
+                                crate::connection::within_pacing_horizon(fresh, send_info.at)
+                            }
+                        };
+                        if immediate {
+                            true
+                        } else {
+                            deferred.schedule(packet, send_info);
+                            if !deferred.can_prefetch() {
+                                pacing_blocked = true;
+                            }
+                            false
+                        }
+                    };
+
+                    let write = match batch.try_write_in_place(
+                        write_cap,
+                        socket.udp_gso_enabled(),
+                        send_quantum,
+                        |buf| quic.send(buf),
+                        |packet, send_info| handle_packet(packet, send_info),
+                    ) {
+                        Ok((write, _accepted)) => write,
+                        Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
+                            let (write, send_info) = match quic.send(out) {
+                                Ok(v) => v,
+                                Err(quiche::Error::Done) => {
+                                    quiche_done = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    error!(%e, "quiche send error");
+                                    quic.close(false, 0x1, b"send error").ok();
+                                    quiche_done = true;
+                                    break;
+                                }
+                            };
+                            if handle_packet(&out[..write], send_info) {
+                                batch.push(
+                                    &out[..write],
+                                    send_info,
+                                    socket.udp_gso_enabled(),
+                                    send_quantum,
+                                );
+                            }
+                            write
+                        }
                         Err(quiche::Error::Done) => {
                             quiche_done = true;
                             break;
                         }
                         Err(e) => {
                             error!(%e, "quiche send error");
-                            client.quic.close(false, 0x1, b"send error").ok();
+                            quic.close(false, 0x1, b"send error").ok();
                             quiche_done = true;
                             break;
                         }
                     };
 
                     generated_bytes += write;
-                    // Serialize a bounded group ahead of its release time.
-                    // Packets within one timer tick can share this send; later
-                    // packets remain bounded in the deferred queue.
-                    if !crate::connection::within_pacing_horizon(Instant::now(), send_info.at)
-                        || client.deferred_send.len() != 0
-                    {
-                        client.deferred_send.schedule(&out[..write], send_info);
-                        if !client.deferred_send.can_prefetch() {
-                            pacing_blocked = true;
-                        }
-                        continue;
-                    }
-
-                    batch.push(
-                        &out[..write],
-                        send_info,
-                        socket.udp_gso_enabled(),
-                        send_quantum,
-                    );
                 }
 
                 if batch.packet_count() == queued_before {

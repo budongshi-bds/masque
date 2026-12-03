@@ -21,6 +21,10 @@ struct PendingErrorResponse {
 }
 
 impl PendingErrorResponses {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.responses.is_empty()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.responses.len()
     }

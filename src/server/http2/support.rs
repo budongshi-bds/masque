@@ -4,10 +4,11 @@ use std::future::{Future, poll_fn};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{Buf as _, Bytes};
+use bytes::{Buf as _, Bytes, BytesMut};
 use h2::server::SendResponse;
 use h2::{Reason, SendStream};
 use http::{Response, StatusCode};
+use tokio::sync::mpsc;
 
 use crate::metrics::{ShardMetrics, TunnelProtocol};
 
@@ -138,5 +139,117 @@ impl TunnelMetricsGuard {
 impl Drop for TunnelMetricsGuard {
     fn drop(&mut self) {
         self.metrics.tunnel_closed(self.protocol);
+    }
+}
+
+const H2_CAPSULE_SLAB_POOL_SLOTS: usize = 4;
+const SMALL_COPY_SLAB_MIN: usize = 16 * 1024;
+
+struct CapsuleReturnPool {
+    returned: mpsc::Sender<BytesMut>,
+}
+
+struct PooledCapsuleSlab {
+    buffer: BytesMut,
+    pool: Arc<CapsuleReturnPool>,
+}
+
+impl AsRef<[u8]> for PooledCapsuleSlab {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer
+    }
+}
+
+impl Drop for PooledCapsuleSlab {
+    fn drop(&mut self) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.clear();
+        let _ = self.pool.returned.try_send(buffer);
+    }
+}
+
+/// Bounded 4-slot slab pool for HTTP/2 response capsule encoding.
+///
+/// Transfers finished slabs directly to `h2::SendStream` via `Bytes::from_owner`
+/// and returns them when dropped, copying out tiny chunks so they cannot pin
+/// a large slab.
+pub(super) struct CapsuleSlabPool {
+    available: mpsc::Receiver<BytesMut>,
+    pool: Arc<CapsuleReturnPool>,
+}
+
+impl CapsuleSlabPool {
+    pub(super) fn new() -> Self {
+        let (returned, available) = mpsc::channel(H2_CAPSULE_SLAB_POOL_SLOTS);
+        Self {
+            available,
+            pool: Arc::new(CapsuleReturnPool { returned }),
+        }
+    }
+
+    pub(super) fn prepare(&mut self, buf: &mut BytesMut, min_capacity: usize) {
+        if buf.capacity() >= min_capacity {
+            return;
+        }
+        *buf = if let Ok(mut recycled) = self.available.try_recv() {
+            recycled.clear();
+            if recycled.capacity() < min_capacity {
+                recycled.reserve(min_capacity);
+            }
+            recycled
+        } else {
+            BytesMut::with_capacity(min_capacity)
+        };
+    }
+
+    pub(super) fn take_chunk(&self, buf: &mut BytesMut) -> Bytes {
+        if buf.capacity() >= SMALL_COPY_SLAB_MIN && buf.len() < buf.capacity() / 4 {
+            let data = Bytes::copy_from_slice(buf);
+            buf.clear();
+            return data;
+        }
+        let buffer = std::mem::take(buf);
+        Bytes::from_owner(PooledCapsuleSlab {
+            buffer,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_slab_pool_recycles_slabs_and_copies_tiny_chunks() {
+        let mut pool = CapsuleSlabPool::new();
+        let mut buf = BytesMut::new();
+
+        pool.prepare(&mut buf, 32 * 1024);
+        let slab_ptr = buf.as_ptr();
+        let slab_cap = buf.capacity();
+        assert!(slab_cap >= 32 * 1024);
+
+        // A small write relative to slab capacity is copied out so the slab
+        // stays immediately available without waiting on h2 drop.
+        buf.extend_from_slice(&[0xab; 128]);
+        let small = pool.take_chunk(&mut buf);
+        assert_eq!(&small[..], &[0xab; 128]);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), slab_cap);
+        assert_eq!(buf.as_ptr(), slab_ptr);
+
+        // A substantial write hands ownership to h2 and returns the slab on Drop.
+        buf.extend_from_slice(&[0xcd; 16 * 1024]);
+        let large = pool.take_chunk(&mut buf);
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(large.len(), 16 * 1024);
+        assert_eq!(large.as_ptr(), slab_ptr);
+
+        drop(large);
+        pool.prepare(&mut buf, 16 * 1024);
+        assert_eq!(buf.as_ptr(), slab_ptr);
+        assert!(buf.capacity() >= slab_cap);
     }
 }

@@ -6,6 +6,7 @@ pub(crate) mod streams;
 
 pub(crate) use error_responses::PendingErrorResponses;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -205,6 +206,14 @@ impl DeferredSend {
 #[derive(Clone, Debug, Default)]
 pub struct ServerBufFactory;
 
+const DGRAM_SLAB_BYTES: usize = 64 * 1024;
+const MAX_SLAB_DGRAM_BYTES: usize = 4096;
+
+thread_local! {
+    static DGRAM_SLAB: RefCell<bytes::BytesMut> =
+        RefCell::new(bytes::BytesMut::with_capacity(DGRAM_SLAB_BYTES));
+}
+
 impl quiche::BufFactory for ServerBufFactory {
     type Buf = bytes::Bytes;
     type DgramBuf = bytes::Bytes;
@@ -214,8 +223,27 @@ impl quiche::BufFactory for ServerBufFactory {
     }
 
     fn dgram_buf_from_slice(data: &[u8]) -> Self::DgramBuf {
-        bytes::Bytes::copy_from_slice(data)
+        if data.len() > MAX_SLAB_DGRAM_BYTES {
+            return bytes::Bytes::copy_from_slice(data);
+        }
+        DGRAM_SLAB.with(|cell| {
+            let mut slab = cell.borrow_mut();
+            if slab.capacity() < data.len() {
+                *slab = bytes::BytesMut::with_capacity(DGRAM_SLAB_BYTES);
+            }
+            slab.extend_from_slice(data);
+            slab.split().freeze()
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeDatagramRoute {
+    Drop,
+    AbortRequest,
+    Udp(usize),
+    Ip(usize),
+    Pending,
 }
 
 pub type ServerQuic = quiche::Connection<ServerBufFactory>;
@@ -339,6 +367,35 @@ impl ClientConnection {
             },
         };
         association.native(association == Association::Active && self.quic.stream_readable(id))
+    }
+
+    /// Resolve native DATAGRAM ownership and routing for active UDP/IP tunnels
+    /// without repeating the `streams.by_id` lookup in `shard_datagrams`.
+    pub(crate) fn resolve_native_datagram(&self, id: u64) -> NativeDatagramRoute {
+        if let Some(pos) = self.streams.position_any(&id)
+            && matches!(pos.phase, streams::Phase::Udp | streams::Phase::Ip)
+        {
+            if !self.request_datagrams.contains_key(&id) || self.quic.stream_finished(id) {
+                return NativeDatagramRoute::Drop;
+            }
+            if !self.pending_error_responses.is_empty() && self.pending_error_responses.contains(id)
+            {
+                return NativeDatagramRoute::AbortRequest;
+            }
+            if !self.capsule_streams.contains_key(&id) || self.quic.stream_readable(id) {
+                return NativeDatagramRoute::Drop;
+            }
+            return match pos.phase {
+                streams::Phase::Udp => NativeDatagramRoute::Udp(pos.index),
+                streams::Phase::Ip => NativeDatagramRoute::Ip(pos.index),
+                _ => unreachable!(),
+            };
+        }
+        match self.native_input(id) {
+            datagram_input::Input::Drop => NativeDatagramRoute::Drop,
+            datagram_input::Input::AbortRequest => NativeDatagramRoute::AbortRequest,
+            datagram_input::Input::DecodeContext => NativeDatagramRoute::Pending,
+        }
     }
 
     pub(crate) fn source_ip(&self) -> std::net::IpAddr {

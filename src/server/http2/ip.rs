@@ -16,7 +16,10 @@ use super::super::tun_dispatch::{
 };
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
-use super::support::{Activity, TunnelMetricsGuard, send_data, send_error, wait_until_idle};
+use super::support::{
+    Activity, CapsuleSlabPool, TunnelMetricsGuard, send_data, send_error, wait_until_idle,
+};
+use crate::capsule::decoder::DecodeError;
 use crate::capsule::ip::{AddressRequests, IpCapsules, MAX_ADDRESS_REQUEST_IDS};
 use crate::capsule::{CapsuleFrame, encoder};
 use crate::client_identity::ClientIdentity;
@@ -197,6 +200,7 @@ pub(super) async fn serve(
     let (control_sender, mut control_receiver) = mpsc::channel(MAX_CONTROL_RESPONSES);
     let mut control_sender = Some(control_sender);
     let mut tun_send = TunSendBatch::new();
+    let mut capsule_pool = CapsuleSlabPool::new();
     let mut response_capsules = BytesMut::new();
 
     enum Completion {
@@ -211,6 +215,8 @@ pub(super) async fn serve(
     // frames accumulate. A single select loop whose return-path arm awaited
     // `send_data` could therefore reset an otherwise healthy bulk transfer.
     let client_to_tun = async {
+        let mut overflow_tun: Vec<Vec<u8>> = Vec::new();
+        let has_tun = context.shared.tun.is_some();
         loop {
             let Some(chunk) = body.data().await else {
                 if decoder.is_partial() {
@@ -220,63 +226,96 @@ pub(super) async fn serve(
                 return Ok::<_, anyhow::Error>(());
             };
             let chunk = chunk?;
-            let frames = decoder.decode(&chunk)?;
+            let mut datagram_error: Option<anyhow::Error> = None;
+            let mut control_error: Option<anyhow::Error> = None;
+            let mut datagram_activity = false;
+            let mut control_activity = false;
+            overflow_tun.clear();
+            let decode_result = decoder.decode_with(
+                &chunk,
+                |payload| {
+                    let packet = match capsule_mode.decode_packet(payload) {
+                        Ok(Some(packet)) => packet,
+                        Ok(None) => return Ok(()),
+                        Err(error) => {
+                            datagram_error = Some(error);
+                            return Err(DecodeError::Malformed(String::new()));
+                        }
+                    };
+                    if packet.len() > max_ip_packet {
+                        debug!(
+                            stream_id,
+                            packet_len = packet.len(),
+                            max_ip_packet,
+                            "dropping oversized HTTP/2 IP packet"
+                        );
+                        return Ok(());
+                    }
+                    if !validate_client_ip_packet(
+                        packet,
+                        &addresses,
+                        &context.shared.ip_policy,
+                        stream_id,
+                        "http2",
+                    ) {
+                        return Ok(());
+                    }
+
+                    datagram_activity = true;
+                    if has_tun {
+                        if !tun_send.is_full() {
+                            tun_send.push(packet);
+                        } else {
+                            overflow_tun.push(packet.to_vec());
+                        }
+                    }
+                    Ok(())
+                },
+                |frame| {
+                    let CapsuleFrame::AddressRequest(requests) = frame else {
+                        return Ok(());
+                    };
+                    let reply = address_requests.respond(&requests, &addresses)?;
+                    let mut output = Vec::new();
+                    encoder::encode(&reply, &mut output);
+                    // Never block request consumption behind a peer that
+                    // withholds response credit. Excess control output
+                    // resets this stream instead of growing a retry queue.
+                    if control_sender
+                        .as_ref()
+                        .unwrap()
+                        .try_send(Bytes::from(output))
+                        .is_err()
+                    {
+                        control_error = Some(anyhow::anyhow!("CONNECT-IP control queue full"));
+                        return Err(DecodeError::Malformed(String::new()));
+                    }
+                    control_activity = true;
+                    Ok(())
+                },
+            );
+            if let Some(error) = datagram_error.or(control_error) {
+                return Err(error);
+            }
+            decode_result?;
             body.flow_control().release_capacity(chunk.len())?;
 
-            for frame in frames {
-                let payload = match frame {
-                    CapsuleFrame::Datagram(payload) => payload,
-                    CapsuleFrame::AddressRequest(requests) => {
-                        let reply = address_requests.respond(&requests, &addresses)?;
-                        let mut output = Vec::new();
-                        encoder::encode(&reply, &mut output);
-                        // Never block request consumption behind a peer that
-                        // withholds response credit. Excess control output
-                        // resets this stream instead of growing a retry queue.
-                        control_sender
-                            .as_ref()
-                            .unwrap()
-                            .try_send(Bytes::from(output))
-                            .map_err(|_| anyhow::anyhow!("CONNECT-IP control queue full"))?;
-                        activity.touch();
-                        continue;
-                    }
-                    _ => continue,
-                };
-                let Some(packet) = capsule_mode.decode_packet(&payload)? else {
-                    continue;
-                };
-                if packet.len() > max_ip_packet {
-                    debug!(
-                        stream_id,
-                        packet_len = packet.len(),
-                        max_ip_packet,
-                        "dropping oversized HTTP/2 IP packet"
-                    );
-                    continue;
-                }
-                if !validate_client_ip_packet(
-                    packet,
-                    &addresses,
-                    &context.shared.ip_policy,
-                    stream_id,
-                    "http2",
-                ) {
-                    continue;
-                }
-
+            if datagram_activity || control_activity {
                 activity.touch();
-                if let Some(tun) = &context.shared.tun {
+            }
+            if let Some(tun) = &context.shared.tun {
+                if !tun_send.is_empty() {
+                    tun.send_batch(&mut tun_send).await?;
+                }
+                for packet in overflow_tun.drain(..) {
                     if tun_send.is_full() {
                         tun.send_batch(&mut tun_send).await?;
                     }
-                    tun_send.push(packet);
+                    tun_send.push(&packet);
                 }
-            }
-            if let Some(tun) = &context.shared.tun
-                && !tun_send.is_empty()
-            {
-                tun.send_batch(&mut tun_send).await?;
+                if !tun_send.is_empty() {
+                    tun.send_batch(&mut tun_send).await?;
+                }
             }
         }
     };
@@ -297,6 +336,7 @@ pub(super) async fn serve(
                 }
             };
             if packet.len() <= max_ip_packet {
+                capsule_pool.prepare(&mut response_capsules, packet.len().saturating_add(16));
                 capsule_mode.encode_packet(&packet, &mut response_capsules);
             }
             while response_capsules.len() < RESPONSE_BATCH_SIZE {
@@ -308,6 +348,10 @@ pub(super) async fn serve(
                     }
                 };
                 if packet.len() <= max_ip_packet {
+                    if response_capsules.is_empty() {
+                        capsule_pool
+                            .prepare(&mut response_capsules, packet.len().saturating_add(16));
+                    }
                     capsule_mode.encode_packet(&packet, &mut response_capsules);
                 }
             }
@@ -315,7 +359,12 @@ pub(super) async fn serve(
                 continue;
             }
             activity.touch();
-            send_data(&mut send, response_capsules.split().freeze(), false).await?;
+            send_data(
+                &mut send,
+                capsule_pool.take_chunk(&mut response_capsules),
+                false,
+            )
+            .await?;
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())

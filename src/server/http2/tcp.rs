@@ -9,7 +9,7 @@ use h2::Reason;
 use h2::server::SendResponse;
 use http::{Response, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::{info, warn};
 
 use super::ConnectionContext;
@@ -22,6 +22,30 @@ use crate::tunnel::tcp::{TcpSetupFailure, resolve_and_connect};
 use crate::uri::TcpTarget;
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
+const H2_READ_BUFFERS: usize = 4;
+
+struct H2ReadPool {
+    returned: mpsc::Sender<BytesMut>,
+}
+
+struct H2TcpReadChunk {
+    buffer: BytesMut,
+    pool: Arc<H2ReadPool>,
+}
+
+impl AsRef<[u8]> for H2TcpReadChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer
+    }
+}
+
+impl Drop for H2TcpReadChunk {
+    fn drop(&mut self) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.clear();
+        let _ = self.pool.returned.try_send(buffer);
+    }
+}
 
 enum RelayError {
     Target(std::io::Error),
@@ -34,12 +58,16 @@ impl From<h2::Error> for RelayError {
     }
 }
 
-fn take_response_chunk(buf: &mut BytesMut) -> Bytes {
+fn take_response_chunk(buf: &mut BytesMut, pool: &Arc<H2ReadPool>) -> Bytes {
     // h2 charges the queued payload length. Hand off the slab directly when
-    // the payload accounts for at least half of it so Bytes stays unshared
-    // Vec storage; copy short reads so the slab remains reusable.
+    // the payload accounts for at least half of it and return it when h2 drops
+    // the buffer; copy short reads so the slab remains reusable.
     if buf.len() >= READ_CHUNK_SIZE / 2 {
-        std::mem::take(buf).freeze()
+        let buffer = std::mem::take(buf);
+        Bytes::from_owner(H2TcpReadChunk {
+            buffer,
+            pool: Arc::clone(pool),
+        })
     } else {
         let data = Bytes::copy_from_slice(buf);
         buf.clear();
@@ -103,10 +131,16 @@ pub(super) async fn serve(
         tokio::pin!(client_to_target);
         {
             let target_to_client = async {
+                let (returned, mut recycled) = mpsc::channel(H2_READ_BUFFERS);
+                let pool = Arc::new(H2ReadPool { returned });
                 let mut buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
                 loop {
                     if buf.capacity() < READ_CHUNK_SIZE {
-                        buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
+                        buf = recycled
+                            .try_recv()
+                            .ok()
+                            .filter(|slab| slab.capacity() >= READ_CHUNK_SIZE)
+                            .unwrap_or_else(|| BytesMut::with_capacity(READ_CHUNK_SIZE));
                     }
                     let mut chunk = (&mut buf).limit(READ_CHUNK_SIZE);
                     let read = tokio::select! {
@@ -122,7 +156,7 @@ pub(super) async fn serve(
                         return Ok(());
                     }
                     activity.touch();
-                    send_data(&mut send, take_response_chunk(&mut buf), false).await?;
+                    send_data(&mut send, take_response_chunk(&mut buf, &pool), false).await?;
                 }
             };
             tokio::pin!(target_to_client);
@@ -169,23 +203,32 @@ mod tests {
 
     #[test]
     fn queued_short_reads_leave_the_slab_available_for_bulk_reads() {
+        let (returned, mut recycled) = mpsc::channel(H2_READ_BUFFERS);
+        let pool = Arc::new(H2ReadPool { returned });
         let mut buf = BytesMut::with_capacity(READ_CHUNK_SIZE);
         let slab = buf.as_ptr();
         let mut queued = Vec::new();
         for (byte, len) in [(1, 1), (2, 64), (3, READ_CHUNK_SIZE / 2 - 1)] {
             buf.reserve(READ_CHUNK_SIZE);
             buf.resize(len, byte);
-            queued.push(take_response_chunk(&mut buf));
+            queued.push(take_response_chunk(&mut buf, &pool));
             assert!(buf.is_empty());
             assert_eq!(buf.as_ptr(), slab);
             assert_eq!(buf.capacity(), READ_CHUNK_SIZE);
         }
 
         buf.resize(READ_CHUNK_SIZE, 4);
-        let bulk = take_response_chunk(&mut buf);
+        let bulk = take_response_chunk(&mut buf, &pool);
         assert_eq!(buf.capacity(), 0);
         assert_eq!(bulk.as_ptr(), slab);
         assert_eq!(bulk.len(), READ_CHUNK_SIZE);
+        assert!(recycled.try_recv().is_err());
+
+        drop(bulk);
+        let reused = recycled.try_recv().unwrap();
+        assert_eq!(reused.as_ptr(), slab);
+        assert_eq!(reused.capacity(), READ_CHUNK_SIZE);
+
         assert_eq!(&queued[0][..], &[1]);
         assert_eq!(&queued[1][..], &[2; 64]);
         assert_eq!(&queued[2][..], &[3; READ_CHUNK_SIZE / 2 - 1]);

@@ -17,9 +17,9 @@ pub(crate) enum Phase {
 }
 
 #[derive(Clone, Copy)]
-struct Position {
-    phase: Phase,
-    index: usize,
+pub(crate) struct Position {
+    pub(crate) phase: Phase,
+    pub(crate) index: usize,
 }
 
 pub(crate) trait Owner: Sized + 'static {
@@ -56,6 +56,18 @@ phases! {
 impl Streams {
     pub(crate) fn phase(&self, id: &u64) -> Option<Phase> {
         self.by_id.get(id).map(|pos| pos.phase)
+    }
+
+    pub(crate) fn position_any(&self, id: &u64) -> Option<Position> {
+        self.by_id.get(id).copied()
+    }
+
+    pub(crate) fn udp_at_mut(&mut self, index: usize) -> &mut UdpTunnel {
+        &mut self.udp[index].1
+    }
+
+    pub(crate) fn ip_at_mut(&mut self, index: usize) -> &mut IpTunnel {
+        &mut self.ip[index].1
     }
 
     pub(crate) fn tunnel_count(&self) -> usize {

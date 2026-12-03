@@ -75,6 +75,7 @@ impl Shard {
                 continue;
             }
 
+            let now = Instant::now();
             staged_udp_tunnels.clear();
 
             loop {
@@ -107,12 +108,12 @@ impl Shard {
                         break;
                     }
                 };
-                if !from_capsule {
-                    use crate::connection::datagram_input::Input;
-                    match client.native_input(stream_id) {
-                        Input::Drop => continue,
-                        Input::DecodeContext => {}
-                        Input::AbortRequest => {
+                let native_route = if !from_capsule {
+                    use crate::connection::NativeDatagramRoute;
+                    let route = client.resolve_native_datagram(stream_id);
+                    match route {
+                        NativeDatagramRoute::Drop => continue,
+                        NativeDatagramRoute::AbortRequest => {
                             for direction in [quiche::Shutdown::Read, quiche::Shutdown::Write] {
                                 let _ = client.quic.stream_shutdown(
                                     stream_id,
@@ -127,60 +128,118 @@ impl Shard {
                             client.tcp_read_resumes.remove(&stream_id);
                             continue;
                         }
+                        NativeDatagramRoute::Udp(_)
+                        | NativeDatagramRoute::Ip(_)
+                        | NativeDatagramRoute::Pending => Some(route),
                     }
-                }
+                } else {
+                    None
+                };
                 let Ok((0, context_len)) = masque_wire::varint::decode(&wire[header_len..]) else {
                     continue;
                 };
                 let payload_offset = header_len + context_len;
 
-                // Check UDP tunnels first. Datagrams are staged and written
-                // as a batch once the connection's queue is drained, so a
-                // client burst costs one syscall rather than one per datagram.
-                if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
-                    if !staged_udp_tunnels.contains(&stream_id) {
-                        staged_udp_tunnels.push(stream_id);
-                    }
-                    // A full stage is written straight away so a long burst
-                    // does not grow the staging buffer without bound.
-                    if tunnel.stage_to_target(advance_datagram_payload(wire, payload_offset))
-                        && let Err(e) = tunnel.flush_to_target_with_metrics(&self.metrics)
-                    {
-                        debug!(stream_id, %e, "send to target failed");
-                    }
-                    continue;
-                }
+                // Active native UDP/IP datagrams reuse the resolved row index directly.
+                if let Some(route) = native_route {
+                    use crate::connection::NativeDatagramRoute;
+                    match route {
+                        NativeDatagramRoute::Udp(row_index) => {
+                            let tunnel = client.streams.udp_at_mut(row_index);
+                            if !tunnel.in_flush_list {
+                                tunnel.in_flush_list = true;
+                                staged_udp_tunnels.push(stream_id);
+                            }
+                            if tunnel
+                                .stage_to_target(advance_datagram_payload(wire, payload_offset))
+                                && let Err(e) =
+                                    tunnel.flush_to_target_with_metrics_at(&self.metrics, now)
+                            {
+                                debug!(stream_id, %e, "send to target failed");
+                            }
+                            continue;
+                        }
+                        NativeDatagramRoute::Ip(row_index) => {
+                            let payload = &wire[payload_offset..];
+                            let tunnel = client.streams.ip_at_mut(row_index);
+                            if !super::tun_dispatch::validate_client_ip_packet(
+                                payload,
+                                &tunnel.assigned_addrs,
+                                &self.shared.ip_policy,
+                                stream_id,
+                                "http3",
+                            ) {
+                                continue;
+                            }
 
-                let payload = &wire[payload_offset..];
-
-                // Check IP tunnels — validate source and destination before TUN.
-                if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                    if !super::tun_dispatch::validate_client_ip_packet(
-                        payload,
-                        &tunnel.assigned_addrs,
-                        &self.shared.ip_policy,
-                        stream_id,
-                        "http3",
-                    ) {
+                            tunnel.last_activity = now;
+                            if let Some(tun) = &self.shared.tun {
+                                if tun_send.is_full()
+                                    && let Err(e) = tun.send_batch(tun_send).await
+                                {
+                                    debug!(%e, "TUN batch write failed");
+                                }
+                                tun_send.push(payload);
+                            }
+                            continue;
+                        }
+                        NativeDatagramRoute::Pending => {}
+                        NativeDatagramRoute::Drop | NativeDatagramRoute::AbortRequest => {
+                            unreachable!()
+                        }
+                    }
+                } else {
+                    // Check UDP tunnels first. Datagrams are staged and written
+                    // as a batch once the connection's queue is drained, so a
+                    // client burst costs one syscall rather than one per datagram.
+                    if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
+                        if !tunnel.in_flush_list {
+                            tunnel.in_flush_list = true;
+                            staged_udp_tunnels.push(stream_id);
+                        }
+                        // A full stage is written straight away so a long burst
+                        // does not grow the staging buffer without bound.
+                        if tunnel.stage_to_target(advance_datagram_payload(wire, payload_offset))
+                            && let Err(e) =
+                                tunnel.flush_to_target_with_metrics_at(&self.metrics, now)
+                        {
+                            debug!(stream_id, %e, "send to target failed");
+                        }
                         continue;
                     }
 
-                    tunnel.last_activity = std::time::Instant::now();
+                    let payload = &wire[payload_offset..];
 
-                    // Stage for the TUN device rather than writing each packet
-                    // on its own, so the offload path can coalesce them into
-                    // one write instead of a syscall per packet.
-                    if let Some(tun) = &self.shared.tun {
-                        if tun_send.is_full()
-                            && let Err(e) = tun.send_batch(tun_send).await
-                        {
-                            debug!(%e, "TUN batch write failed");
+                    // Check IP tunnels — validate source and destination before TUN.
+                    if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
+                        if !super::tun_dispatch::validate_client_ip_packet(
+                            payload,
+                            &tunnel.assigned_addrs,
+                            &self.shared.ip_policy,
+                            stream_id,
+                            "http3",
+                        ) {
+                            continue;
                         }
-                        tun_send.push(payload);
+
+                        tunnel.last_activity = now;
+
+                        // Stage for the TUN device rather than writing each packet
+                        // on its own, so the offload path can coalesce them into
+                        // one write instead of a syscall per packet.
+                        if let Some(tun) = &self.shared.tun {
+                            if tun_send.is_full()
+                                && let Err(e) = tun.send_batch(tun_send).await
+                            {
+                                debug!(%e, "TUN batch write failed");
+                            }
+                            tun_send.push(payload);
+                        }
+                        continue;
                     }
-                    continue;
                 }
 
+                let payload = &wire[payload_offset..];
                 match client.buffer_early_udp_datagram(stream_id, payload) {
                     EarlyUdpDatagramResult::Buffered => {
                         debug!(
@@ -210,10 +269,11 @@ impl Shard {
                 let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(stream_id) else {
                     continue;
                 };
+                tunnel.in_flush_list = false;
                 if !tunnel.has_staged() {
                     continue;
                 }
-                if let Err(e) = tunnel.flush_to_target_with_metrics(&self.metrics) {
+                if let Err(e) = tunnel.flush_to_target_with_metrics_at(&self.metrics, now) {
                     debug!(stream_id, %e, "send to target failed");
                 }
             }
@@ -226,6 +286,7 @@ impl Shard {
     /// Forward a bounded batch of target responses before servicing other events.
     pub(super) fn relay_target_datagrams(&mut self, first: UdpResponse) {
         let mut first = Some(first);
+        let now = Instant::now();
 
         for _ in 0..MAX_UDP_RESPONSES_PER_ROUND {
             let Some(batch) = first
@@ -235,52 +296,53 @@ impl Shard {
                 break;
             };
             let mut queue_full = false;
-            if let Some(client) = self.connections.get_mut(&batch.connection_index)
-                && let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&batch.stream_id)
-            {
-                self.dirty.mark(batch.connection_index);
-                let datagrams = match batch.datagrams {
-                    Ok(datagrams) => datagrams,
-                    Err(error) => {
-                        debug!(stream_id = batch.stream_id, %error, "target recv failed");
-                        Self::reset_udp_stream(client, batch.stream_id);
-                        continue;
-                    }
-                };
-                tunnel.last_activity = Instant::now();
+            if let Some(client) = self.connections.get_mut(&batch.connection_index) {
+                let native = client.native_datagrams();
+                if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&batch.stream_id) {
+                    self.dirty.mark(batch.connection_index);
+                    let datagrams = match batch.datagrams {
+                        Ok(datagrams) => datagrams,
+                        Err(error) => {
+                            debug!(stream_id = batch.stream_id, %error, "target recv failed");
+                            Self::reset_udp_stream(client, batch.stream_id);
+                            continue;
+                        }
+                    };
+                    tunnel.last_activity = now;
 
-                let datagram_count = datagrams.len();
-                let mut oversize = 0;
-                for (index, datagram) in datagrams.into_packets().enumerate() {
-                    if !client.native_datagrams() {
-                        if let Ok(decoded) = datagram::decode_ref(&datagram)
-                            && !client.queue_datagram_capsule(batch.stream_id, decoded.payload)
-                        {
-                            self.metrics.record_datagram_queue_drop(1);
+                    let datagram_count = datagrams.len();
+                    let mut oversize = 0;
+                    for (index, datagram) in datagrams.into_packets().enumerate() {
+                        if !native {
+                            if let Ok(decoded) = datagram::decode_ref(&datagram)
+                                && !client.queue_datagram_capsule(batch.stream_id, decoded.payload)
+                            {
+                                self.metrics.record_datagram_queue_drop(1);
+                            }
+                            continue;
                         }
-                        continue;
+                        match client.quic.dgram_send_buf(datagram) {
+                            Ok(()) => {}
+                            // The send queue is full: stop draining and let the
+                            // flush at the end of the loop make room.
+                            Err(quiche::Error::Done) => {
+                                queue_full = true;
+                                self.metrics
+                                    .record_datagram_queue_drop(datagram_count - index);
+                                break;
+                            }
+                            Err(quiche::Error::BufferTooShort) => oversize += 1,
+                            Err(e) => {
+                                debug!(
+                                    stream_id = batch.stream_id,
+                                    %e,
+                                    "dgram_send failed"
+                                );
+                            }
+                        }
                     }
-                    match client.quic.dgram_send_buf(datagram) {
-                        Ok(()) => {}
-                        // The send queue is full: stop draining and let the
-                        // flush at the end of the loop make room.
-                        Err(quiche::Error::Done) => {
-                            queue_full = true;
-                            self.metrics
-                                .record_datagram_queue_drop(datagram_count - index);
-                            break;
-                        }
-                        Err(quiche::Error::BufferTooShort) => oversize += 1,
-                        Err(e) => {
-                            debug!(
-                                stream_id = batch.stream_id,
-                                %e,
-                                "dgram_send failed"
-                            );
-                        }
-                    }
+                    self.metrics.record_udp_quic_oversize(oversize);
                 }
-                self.metrics.record_udp_quic_oversize(oversize);
             }
 
             if queue_full {
@@ -312,6 +374,7 @@ impl Shard {
         segments: usize,
         pending: &mut [PendingTunBatch],
     ) {
+        let now = Instant::now();
         for (index, target) in self
             .shared
             .tun_targets(&mut self.routing_snapshot, batch, segments)
@@ -323,7 +386,7 @@ impl Shard {
             };
             match target {
                 RouteTarget::Http3 { owner, shard } if shard == self.index => {
-                    self.relay_local_tun_packet(owner, packet);
+                    self.relay_local_tun_packet(owner, packet, now);
                 }
                 RouteTarget::Http3 { owner, shard } => {
                     let Ok(permit) = Arc::clone(&self.shared.tun_slots[shard]).try_acquire_owned()
@@ -367,11 +430,12 @@ impl Shard {
         &mut self,
         mut batch: ForwardedTunBatch,
     ) -> Option<ForwardedTunBatch> {
+        let now = Instant::now();
         let mut remaining = MAX_TUN_RECV_BATCH;
         loop {
             let count = remaining.min(batch.packets.len());
             for (owner, packet) in batch.packets.by_ref().take(count) {
-                self.relay_local_tun_packet(owner, &packet);
+                self.relay_local_tun_packet(owner, &packet, now);
             }
             remaining -= count;
             if batch.packets.len() != 0 {
@@ -384,14 +448,14 @@ impl Shard {
         }
     }
 
-    fn relay_local_tun_packet(&mut self, owner: TunnelOwner, pkt: &[u8]) {
+    fn relay_local_tun_packet(&mut self, owner: TunnelOwner, pkt: &[u8], now: Instant) {
         let Some(client) = self.connections.get_mut(&owner.conn_id) else {
             return;
         };
 
         if !client.native_datagrams() {
             if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
-                tunnel.last_activity = Instant::now();
+                tunnel.last_activity = now;
                 self.dirty.mark(owner.conn_id);
                 if !client.queue_datagram_capsule(owner.stream_id, pkt) {
                     self.metrics.record_datagram_queue_drop(1);
@@ -409,7 +473,7 @@ impl Shard {
                 return;
             }
 
-            tunnel.last_activity = Instant::now();
+            tunnel.last_activity = now;
             self.dirty.mark(owner.conn_id);
 
             match client.quic.dgram_send_buf(tunnel.header.encode_bytes(pkt)) {

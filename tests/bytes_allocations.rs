@@ -41,10 +41,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static ALLOC: CountingAlloc = CountingAlloc;
 
 #[test]
-fn dgram_buf_advance_performs_one_allocation_per_datagram() {
+fn dgram_buf_advance_amortizes_allocations_with_rolling_slab() {
     let frame = [0x01_u8; 1_202];
 
-    // Warm allocator/thread state once before measuring exact counts.
+    // Warm thread-local slab once before measuring exact allocation counts.
     black_box(ServerBufFactory::dgram_buf_from_slice(&frame));
 
     ALLOCATIONS.store(0, Ordering::SeqCst);
@@ -53,15 +53,30 @@ fn dgram_buf_advance_performs_one_allocation_per_datagram() {
         wire.advance(2);
         black_box(&wire[..]);
     }
+    // 64 KiB holds 54 * 1,202 B frames (ceil(10_000 / 54) = 186 slab refills, each
+    // performing 1 backing Vec allocation + 1 Shared promotion header = ~370 allocs).
     let advance_allocs = ALLOCATIONS.load(Ordering::SeqCst);
-    assert_eq!(advance_allocs, 10_000);
+    assert!(
+        advance_allocs < 450,
+        "rolling slab expected <450 allocations for 10,000 datagrams, got {advance_allocs}"
+    );
 
     ALLOCATIONS.store(0, Ordering::SeqCst);
     for _ in 0..10_000 {
-        let wire = ServerBufFactory::dgram_buf_from_slice(&frame);
-        let sliced = wire.slice(2..);
+        let mut wire = ServerBufFactory::dgram_buf_from_slice(&frame);
+        wire.advance(2);
+        let sliced = wire.slice(..);
         black_box(&sliced[..]);
     }
     let slice_allocs = ALLOCATIONS.load(Ordering::SeqCst);
-    assert_eq!(slice_allocs, 20_000);
+    assert!(
+        slice_allocs < 450,
+        "rolling slab expected <450 allocations, got {slice_allocs}"
+    );
+
+    let jumbo = [0x02_u8; 5_000];
+    ALLOCATIONS.store(0, Ordering::SeqCst);
+    let wire = ServerBufFactory::dgram_buf_from_slice(&jumbo);
+    black_box(&wire[..]);
+    assert_eq!(ALLOCATIONS.load(Ordering::SeqCst), 1);
 }

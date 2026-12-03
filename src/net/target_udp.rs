@@ -257,38 +257,41 @@ impl TargetRecvBatch {
 /// passed to it are constructed and retained inside this function.
 #[cfg(target_os = "linux")]
 pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io::Result<usize> {
+    use std::mem::MaybeUninit;
     use std::os::raw::c_void;
 
     // Rebuilt per call because these hold raw pointers into `batch`.
-    // SAFETY: Zero is a valid initial representation for these C I/O structs.
-    let mut iovecs: [libc::iovec; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    // SAFETY: See above; every submitted header is filled in below.
-    let mut headers: [libc::mmsghdr; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let mut iovecs: [MaybeUninit<libc::iovec>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
+    let mut headers: [MaybeUninit<libc::mmsghdr>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
 
     let recv_capacity = batch.recv_capacity();
     let slot_stride = batch.slot_stride();
     let slot_count = batch.slot_count;
     for (index, slot) in batch.storage.chunks_exact_mut(slot_stride).enumerate() {
-        batch.lengths[index] = 0;
-        batch.truncated[index] = false;
-        iovecs[index] = libc::iovec {
+        let iovec = iovecs[index].write(libc::iovec {
             iov_base: slot.as_mut_ptr().cast::<c_void>(),
             iov_len: recv_capacity,
-        };
-        let header = &mut headers[index].msg_hdr;
-        header.msg_iov = &mut iovecs[index];
-        header.msg_iovlen = 1;
-        header.msg_flags = 0;
+        });
+        // SAFETY: Zero is a valid initial representation for `mmsghdr`; every
+        // field read by `recvmmsg` is assigned explicitly below.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        header.msg_hdr.msg_iov = iovec;
+        header.msg_hdr.msg_iovlen = 1;
+        header.msg_hdr.msg_flags = 0;
+        headers[index].write(header);
     }
 
-    // SAFETY: Every header points at live storage above for the duration of
-    // this nonblocking call. `recvmmsg` is a real syscall in musl, but this
-    // goes direct for the same reason the send side does.
+    // SAFETY: Every header in `headers[..slot_count]` points at initialized
+    // iovec and slot storage above for the duration of this nonblocking call.
+    // `recvmmsg` is a real syscall in musl, but this goes direct for the same
+    // reason the send side does.
     let result = unsafe {
         libc::syscall(
             libc::SYS_recvmmsg,
             fd as libc::c_long,
-            headers.as_mut_ptr() as usize as libc::c_long,
+            headers.as_mut_ptr().cast::<libc::mmsghdr>() as usize as libc::c_long,
             slot_count as libc::c_long,
             libc::MSG_DONTWAIT as libc::c_long,
             0_i64,
@@ -300,6 +303,9 @@ pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io
 
     let received = (result as usize).min(slot_count);
     for (index, header) in headers.iter().take(received).enumerate() {
+        // SAFETY: `received` is bounded by the initialized `slot_count` prefix,
+        // and the kernel populated length and flags for each received message.
+        let header = unsafe { header.assume_init_ref() };
         batch.lengths[index] = (header.msg_len as usize).min(recv_capacity);
         batch.truncated[index] = header.msg_hdr.msg_flags & libc::MSG_TRUNC != 0;
     }
@@ -307,23 +313,23 @@ pub fn recv_mmsg(fd: std::os::fd::RawFd, batch: &mut TargetRecvBatch) -> std::io
 }
 
 /// # Safety
-/// All buffers referenced by the initialized header prefix must remain valid
-/// for the synchronous syscall, including iovecs and ancillary storage.
+/// `headers` must point to at least `count` initialized `mmsghdr` values whose
+/// interior iovec and payload buffers remain valid for the synchronous syscall.
 #[cfg(target_os = "linux")]
 unsafe fn raw_send_mmsg(
     fd: std::os::fd::RawFd,
-    headers: &mut [libc::mmsghdr; TARGET_BATCH_SIZE],
+    headers: *mut libc::mmsghdr,
     count: usize,
 ) -> std::io::Result<usize> {
     let count = count.min(TARGET_BATCH_SIZE);
-    // SAFETY: The caller keeps every buffer referenced by `headers` alive for
-    // this nonblocking call. Issued as a raw syscall because musl's `sendmmsg`
-    // wrapper degrades into a loop of `sendmsg`.
+    // SAFETY: The caller keeps every buffer referenced by the first `count`
+    // headers alive for this nonblocking call. Issued as a raw syscall because
+    // musl's `sendmmsg` wrapper degrades into a loop of `sendmsg`.
     let result = unsafe {
         libc::syscall(
             libc::SYS_sendmmsg,
             fd as libc::c_long,
-            headers.as_mut_ptr() as usize as libc::c_long,
+            headers as usize as libc::c_long,
             count as libc::c_long,
             libc::MSG_DONTWAIT as libc::c_long,
         )
@@ -340,28 +346,56 @@ fn send_mmsg_plain<T: AsRef<[u8]>>(
     fd: std::os::fd::RawFd,
     payloads: &[T],
 ) -> std::io::Result<usize> {
+    use std::mem::MaybeUninit;
     use std::os::raw::c_void;
+
+    let count = payloads.len().min(TARGET_BATCH_SIZE);
+    if count == 0 {
+        return Ok(0);
+    }
+    if count == 1 {
+        let bytes = payloads[0].as_ref();
+        // SAFETY: `fd` is a live connected nonblocking UDP socket and `bytes`
+        // stays readable across this synchronous `send` syscall.
+        let result = unsafe {
+            libc::send(
+                fd,
+                bytes.as_ptr().cast::<c_void>(),
+                bytes.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        return if result < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(1)
+        };
+    }
 
     // Keep the disabled and small-datagram path equivalent to the original
     // sendmmsg adapter: one setup pass and no GSO planning or control buffers.
-    // SAFETY: Zero is a valid initial representation for these C I/O structs.
-    let mut iovecs: [libc::iovec; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    // SAFETY: See above.
-    let mut headers: [libc::mmsghdr; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let mut iovecs: [MaybeUninit<libc::iovec>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
+    let mut headers: [MaybeUninit<libc::mmsghdr>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
 
-    let count = payloads.len().min(TARGET_BATCH_SIZE);
     for (index, payload) in payloads.iter().take(count).enumerate() {
         let bytes = payload.as_ref();
-        iovecs[index] = libc::iovec {
+        let iovec = iovecs[index].write(libc::iovec {
             iov_base: bytes.as_ptr().cast_mut().cast::<c_void>(),
             iov_len: bytes.len(),
-        };
-        headers[index].msg_hdr.msg_iov = &mut iovecs[index];
-        headers[index].msg_hdr.msg_iovlen = 1;
+        });
+        // SAFETY: Zero is a valid initial representation for `mmsghdr`; every
+        // field read by `sendmmsg` is assigned explicitly below.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        header.msg_hdr.msg_iov = iovec;
+        header.msg_hdr.msg_iovlen = 1;
+        headers[index].write(header);
     }
 
-    // SAFETY: Every header points at the live iovec and payload storage above.
-    unsafe { raw_send_mmsg(fd, &mut headers, count) }
+    // SAFETY: Every header in `headers[..count]` points at the live iovec and
+    // payload storage above for the duration of `raw_send_mmsg`.
+    unsafe { raw_send_mmsg(fd, headers.as_mut_ptr().cast::<libc::mmsghdr>(), count) }
 }
 
 /// Send a batch of datagrams on a connected socket in one syscall.
@@ -379,6 +413,7 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
     payloads: &[T],
     enable_gso: bool,
 ) -> std::io::Result<usize> {
+    use std::mem::MaybeUninit;
     use std::os::raw::c_void;
 
     let count = payloads.len().min(TARGET_BATCH_SIZE);
@@ -396,24 +431,64 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
 
     let (groups, group_count) = plan_send(payloads, true);
 
-    // SAFETY: Zero is a valid initial representation for these C I/O structs.
-    let mut iovecs: [libc::iovec; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    // SAFETY: See above.
-    let mut headers: [libc::mmsghdr; TARGET_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    let mut controls = [ControlBuffer::default(); TARGET_BATCH_SIZE];
-
+    let mut iovecs: [MaybeUninit<libc::iovec>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
     for (index, payload) in payloads.iter().take(count).enumerate() {
         let bytes = payload.as_ref();
-        iovecs[index] = libc::iovec {
+        iovecs[index].write(libc::iovec {
             iov_base: bytes.as_ptr().cast_mut().cast::<c_void>(),
             iov_len: bytes.len(),
-        };
+        });
     }
 
+    if group_count == 1 {
+        let group = &groups[0];
+        let mut control = ControlBuffer::default();
+        // SAFETY: Zero is a valid initial representation for `msghdr`; every
+        // field read by `sendmsg` is initialized below.
+        let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+        header.msg_iov = iovecs[group.first].as_mut_ptr();
+        #[cfg(target_env = "musl")]
+        {
+            header.msg_iovlen = group
+                .segments
+                .try_into()
+                .expect("target UDP send batch fits msg_iovlen");
+        }
+        #[cfg(not(target_env = "musl"))]
+        {
+            header.msg_iovlen = group.segments;
+        }
+        if group.segments > 1 {
+            let control_len = control.set_udp_segment(group.segment_size as u16);
+            header.msg_control = control.words.as_mut_ptr().cast::<c_void>();
+            header.msg_controllen = control_len as _;
+        }
+        // SAFETY: `header` references initialized iovecs (`group.first..group.first + group.segments`),
+        // live payload slices, and `ControlBuffer` for the duration of this nonblocking `sendmsg`.
+        let sent = unsafe { libc::sendmsg(fd, &header, libc::MSG_DONTWAIT) };
+        let result = if sent < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(1)
+        };
+        return plan::sent_datagrams(&groups[..1], result, is_message_too_large, || {
+            send_mmsg_plain(fd, payloads)
+        });
+    }
+
+    let mut headers: [MaybeUninit<libc::mmsghdr>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
+    let mut controls: [MaybeUninit<ControlBuffer>; TARGET_BATCH_SIZE] =
+        [const { MaybeUninit::uninit() }; TARGET_BATCH_SIZE];
+
     for (index, group) in groups.iter().take(group_count).enumerate() {
-        let header = &mut headers[index].msg_hdr;
+        // SAFETY: Zero is a valid initial representation for `mmsghdr`; every
+        // field read by `sendmmsg` is assigned explicitly below.
+        let mut mmsghdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        let header = &mut mmsghdr.msg_hdr;
         // Connected socket, so the destination is implicit.
-        header.msg_iov = &mut iovecs[group.first];
+        header.msg_iov = iovecs[group.first].as_mut_ptr();
         // glibc exposes msg_iovlen as size_t while musl uses the kernel ABI's
         // int. Keep the assignments separate so each target sees its native
         // type and glibc Clippy does not flag an identity conversion.
@@ -429,15 +504,25 @@ pub fn send_mmsg<T: AsRef<[u8]>>(
             header.msg_iovlen = group.segments;
         }
         if group.segments > 1 {
-            let control_len = controls[index].set_udp_segment(group.segment_size as u16);
-            header.msg_control = controls[index].words.as_mut_ptr().cast::<c_void>();
+            let control = controls[index].write(ControlBuffer::default());
+            let control_len = control.set_udp_segment(group.segment_size as u16);
+            header.msg_control = control.words.as_mut_ptr().cast::<c_void>();
             header.msg_controllen = control_len as _;
         }
         header.msg_flags = 0;
+        headers[index].write(mmsghdr);
     }
 
-    // SAFETY: Every header points at live iovec, payload, and control storage.
-    let result = unsafe { raw_send_mmsg(fd, &mut headers, group_count) };
+    // SAFETY: Every header in `headers[..group_count]` points at initialized
+    // iovecs (`0..count`), live payload slices, and initialized control storage
+    // above.
+    let result = unsafe {
+        raw_send_mmsg(
+            fd,
+            headers.as_mut_ptr().cast::<libc::mmsghdr>(),
+            group_count,
+        )
+    };
     plan::sent_datagrams(&groups[..group_count], result, is_message_too_large, || {
         send_mmsg_plain(fd, payloads)
     })
