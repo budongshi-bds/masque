@@ -172,7 +172,7 @@ impl ProvidedBufRing {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_size = usize::try_from(page_size).unwrap_or(4096).max(4096);
         let ring_bytes = (ring_entries as usize) * size_of::<BufRingEntry>();
-        let ring_mmap_len = ((ring_bytes + page_size - 1) / page_size) * page_size;
+        let ring_mmap_len = ring_bytes.div_ceil(page_size) * page_size;
 
         // SAFETY: Anonymous private mapping with zeroed readable/writable memory;
         // checked for `MAP_FAILED` immediately below and unmapped in `Drop`.
@@ -1069,6 +1069,7 @@ impl ShardUring {
 
     /// Submit a staged target-UDP batch into `io_uring`, splitting by `plan_send`
     /// so equal-sized payloads coalesce into a single `UDP_SEGMENT` `SendMsg`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_target_udp_batch(
         &mut self,
         socket: &Arc<std::net::UdpSocket>,
