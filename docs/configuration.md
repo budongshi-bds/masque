@@ -834,9 +834,9 @@ Important relationships:
   super-packets. Enable it only after an external-path A/B test.
 - `enable_io_uring` enables the dedicated Linux per-shard `io_uring` loop
   (multishot `recvmsg` with a provided buffer ring and batched completion-driven
-  sends) when no shared TUN device is attached. If the kernel rejects the ring
-  or probes fail at startup, the shard logs a warning and falls back
-  automatically to the Tokio `recvmmsg`/`sendmmsg` loop. Set
+  sends), including when CONNECT-IP attaches a shared TUN device. If the kernel
+  rejects the ring or probes fail at startup, the shard logs a warning and
+  falls back automatically to the Tokio `recvmmsg`/`sendmmsg` loop. Set
   `enable_io_uring = false` to force the Tokio path.
 - `udp_recv_buffer_size` and `udp_send_buffer_size` request `SO_RCVBUF` and
   `SO_SNDBUF` once per QUIC shard socket, in bytes. On Linux, each

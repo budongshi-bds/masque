@@ -8,7 +8,8 @@
 // in one write. That mode changes the wire format on the device fd — every
 // datagram is prefixed with a `virtio_net_hdr` — so it is all-or-nothing:
 // the plain `send`/`recv` helpers must not be used once it is on, and every
-// caller goes through [`TunManager::recv_batch`] and [`TunManager::send_batch`].
+// caller goes through [`TunManager::recv_batch`], [`TunManager::send_batch`],
+// and [`TunManager::try_send_batch`].
 
 use std::sync::Arc;
 
@@ -53,6 +54,15 @@ impl TunRecvBatch {
     pub fn packet(&self, index: usize) -> Option<&[u8]> {
         let len = *self.sizes.get(index)?;
         self.packets.get(index).map(|packet| &packet[..len])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_packet(&mut self, index: usize, packet: &[u8]) {
+        if self.packets[index].len() < packet.len() {
+            self.packets[index].resize(packet.len(), 0);
+        }
+        self.packets[index][..packet.len()].copy_from_slice(packet);
+        self.sizes[index] = packet.len();
     }
 }
 
@@ -196,6 +206,29 @@ impl TunManager {
     /// Write a staged batch of IP packets, coalescing them where the device
     /// supports it. The batch is left empty.
     pub async fn send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<usize> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.try_send_batch(batch)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if batch.used == 0 {
+                return Ok(0);
+            }
+            let packets = &mut batch.packets[..batch.used];
+            let result = self
+                .device
+                .send_multiple(&mut batch.gro_table, packets, TUN_SEND_OFFSET)
+                .await;
+            batch.clear();
+            result
+        }
+    }
+
+    /// Non-blocking batched write for dedicated synchronous event loops (such as
+    /// Linux `io_uring` shard threads). `WouldBlock` drops the batch cleanly so
+    /// the shard loop never stalls on TUN backpressure. The batch is left empty.
+    pub fn try_send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<usize> {
         if batch.used == 0 {
             return Ok(0);
         }
@@ -204,9 +237,14 @@ impl TunManager {
             #[cfg(target_os = "linux")]
             {
                 let packets = &mut batch.packets[..batch.used];
-                self.device
-                    .send_multiple(&mut batch.gro_table, packets, TUN_SEND_OFFSET)
-                    .await
+                match std::ops::Deref::deref(self.device.as_ref()).send_multiple(
+                    &mut batch.gro_table,
+                    packets,
+                    TUN_SEND_OFFSET,
+                ) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+                    other => other,
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {

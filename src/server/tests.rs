@@ -627,3 +627,44 @@ fn automatic_shard_count_is_within_bounds() {
         assert_eq!(shards, 1, "sharding needs SO_REUSEPORT, so Linux only");
     }
 }
+
+#[test]
+fn uses_dedicated_tun_dispatcher_preserves_single_reader_invariant() {
+    for has_tun in [false, true] {
+        for http3_shards in [0, 1, 4] {
+            for any_io_uring_shard in [false, true] {
+                let expected = has_tun && (http3_shards == 0 || any_io_uring_shard);
+                assert_eq!(
+                    super::uses_dedicated_tun_dispatcher(has_tun, http3_shards, any_io_uring_shard),
+                    expected,
+                    "has_tun={has_tun} http3_shards={http3_shards} any_io_uring_shard={any_io_uring_shard}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recommended_tokio_worker_threads_supports_ip_proxy_with_io_uring() {
+    let mut config = ServerConfig::default();
+    config.ip_proxy.enabled = true;
+    config.quic.enable_io_uring = true;
+
+    let supported = crate::net::quic_uring::is_supported();
+    let workers = super::recommended_tokio_worker_threads(&config);
+    if supported {
+        assert!(workers.is_some_and(|count| count >= 1));
+    } else {
+        assert_eq!(workers, None);
+    }
+
+    config.quic.enable_io_uring = false;
+    assert_eq!(super::recommended_tokio_worker_threads(&config), None);
+
+    config.quic.enable_io_uring = true;
+    let mut h2 = listener("127.0.0.1:8443", AuthMode::Basic);
+    h2.transport = ListenerTransport::Http2;
+    config.listeners.push(h2);
+    assert_eq!(super::recommended_tokio_worker_threads(&config), None);
+}

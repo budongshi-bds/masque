@@ -6,12 +6,14 @@ cd "$(dirname "$0")/.."
 if [ "${1:-}" = --inside ]; then
     ip link set lo up
     ip -6 addr add 2001:db8::1/128 dev lo
-    exec "$2" ip_fragments::ipv6_fragments_reach_udp_target --ignored --exact --nocapture
+    exec "$2" "$3" --ignored --exact --nocapture
 fi
 bin="${MASQUE_TEST_BIN_DIR:?set MASQUE_TEST_BIN_DIR to the compiled test executables}"
 for offload in 0 1; do
     for test in http2_connect client_cert_connect_ip; do
         unshare --net -- env MASQUE_TEST_NETNS=1 MASQUE_IP_TEST_TUN_OFFLOAD="$offload" \
-            bash "$0" --inside "$bin/$test"
+            bash "$0" --inside "$bin/$test" ip_fragments::ipv6_fragments_reach_udp_target
     done
+    unshare --net -- env MASQUE_TEST_NETNS=1 MASQUE_IP_TEST_TUN_OFFLOAD="$offload" \
+        bash "$0" --inside "$bin/client_cert_connect_ip" ip_fragments::io_uring_connect_ip_roundtrip
 done

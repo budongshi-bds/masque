@@ -9,13 +9,44 @@ use super::*;
 use crate::connection::EarlyUdpDatagramResult;
 use crate::datagram;
 use crate::routing::RouteTarget;
-use crate::server::tun_dispatch::relay_http2_tun_packet;
+use crate::server::tun_dispatch::{
+    flush_pending_tun_batches, relay_http2_tun_packet, stage_forwarded_tun_packet,
+};
 use crate::tunnel::udp::UdpTunnel;
 
 #[inline]
 pub(crate) fn advance_datagram_payload(mut wire: Bytes, payload_offset: usize) -> Bytes {
     bytes::Buf::advance(&mut wire, payload_offset);
     wire
+}
+
+#[cfg(target_os = "linux")]
+fn stage_validated_ip_to_tun(
+    shared: &Shared,
+    tunnel: &mut IpTunnel,
+    payload: &[u8],
+    stream_id: u64,
+    now: Instant,
+    tun_send: &mut TunSendBatch,
+) {
+    if !super::tun_dispatch::validate_client_ip_packet(
+        payload,
+        &tunnel.assigned_addrs,
+        &shared.ip_policy,
+        stream_id,
+        "http3",
+    ) {
+        return;
+    }
+    tunnel.last_activity = now;
+    if let Some(tun) = &shared.tun {
+        if tun_send.is_full()
+            && let Err(e) = tun.try_send_batch(tun_send)
+        {
+            debug!(%e, "TUN batch write failed");
+        }
+        tun_send.push(payload);
+    }
 }
 
 impl Shard {
@@ -284,7 +315,7 @@ impl Shard {
     }
 
     /// Relay QUIC DATAGRAMs and HTTP Capsules from clients to target UDP sockets
-    /// using `io_uring` `TargetSendPool` submissions.
+    /// and the TUN device using `io_uring` `TargetSendPool` submissions.
     #[cfg(target_os = "linux")]
     pub(super) fn relay_client_datagrams_uring(
         &mut self,
@@ -292,6 +323,7 @@ impl Shard {
         uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
         stage_buf: &mut Vec<Bytes>,
+        tun_send: &mut TunSendBatch,
     ) {
         let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
 
@@ -398,15 +430,14 @@ impl Shard {
                         NativeDatagramRoute::Ip(row_index) => {
                             let payload = &wire[payload_offset..];
                             let tunnel = client.streams.ip_at_mut(row_index);
-                            if super::tun_dispatch::validate_client_ip_packet(
+                            stage_validated_ip_to_tun(
+                                &self.shared,
+                                tunnel,
                                 payload,
-                                &tunnel.assigned_addrs,
-                                &self.shared.ip_policy,
                                 stream_id,
-                                "http3",
-                            ) {
-                                tunnel.last_activity = now;
-                            }
+                                now,
+                                tun_send,
+                            );
                             continue;
                         }
                         NativeDatagramRoute::Pending => {}
@@ -437,15 +468,14 @@ impl Shard {
 
                     let payload = &wire[payload_offset..];
                     if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                        if super::tun_dispatch::validate_client_ip_packet(
+                        stage_validated_ip_to_tun(
+                            &self.shared,
+                            tunnel,
                             payload,
-                            &tunnel.assigned_addrs,
-                            &self.shared.ip_policy,
                             stream_id,
-                            "http3",
-                        ) {
-                            tunnel.last_activity = now;
-                        }
+                            now,
+                            tun_send,
+                        );
                         continue;
                     }
                 }
@@ -621,40 +651,20 @@ impl Shard {
                 RouteTarget::Http3 { owner, shard } if shard == self.index => {
                     self.relay_local_tun_packet(owner, packet, now);
                 }
-                RouteTarget::Http3 { owner, shard } => {
-                    let Ok(permit) = Arc::clone(&self.shared.tun_slots[shard]).try_acquire_owned()
-                    else {
-                        self.shared.record_tun_queue_drop(shard, 1);
-                        continue;
-                    };
-                    let pending = &mut pending[shard];
-                    if let Some(slots) = &mut pending.slots {
-                        slots.merge(permit);
-                    } else {
-                        pending.slots = Some(permit);
-                    }
-                    pending
-                        .packets
-                        .push((owner, Bytes::copy_from_slice(packet)));
-                }
+                RouteTarget::Http3 { owner, shard } => stage_forwarded_tun_packet(
+                    &self.shared.tun_slots,
+                    shard,
+                    owner,
+                    packet,
+                    pending,
+                    |dropped_shard, count| self.shared.record_tun_queue_drop(dropped_shard, count),
+                ),
                 RouteTarget::Http2 { route, .. } => relay_http2_tun_packet(&route, packet),
             }
         }
-        for (shard, pending) in pending.iter_mut().enumerate() {
-            if let Some(slots) = pending.slots.take() {
-                let packets = std::mem::take(&mut pending.packets).into_iter();
-                let count = packets.len();
-                if self.shared.tun_tx[shard]
-                    .try_send(ForwardedTunBatch {
-                        packets,
-                        _slots: slots,
-                    })
-                    .is_err()
-                {
-                    self.shared.record_tun_queue_drop(shard, count);
-                }
-            }
-        }
+        flush_pending_tun_batches(&self.shared.tun_tx, pending, |dropped_shard, count| {
+            self.shared.record_tun_queue_drop(dropped_shard, count);
+        });
     }
 
     /// Drain no more than one device batch worth of packets per loop round.

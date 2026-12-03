@@ -41,7 +41,7 @@ use self::reload::{ConfigReload, config_reload_settings};
 use self::request::{PendingAuth, PendingConnectSetups};
 use self::shard::Shard;
 use self::tun_dispatch::{
-    ForwardedTunBatch, PendingTunBatch, build_tun, connect_ip_capability, run_http2_tun_dispatcher,
+    ForwardedTunBatch, PendingTunBatch, build_tun, connect_ip_capability, run_tun_dispatcher,
 };
 use self::udp_response::UdpResponse;
 pub use self::validation::validate_config;
@@ -461,7 +461,7 @@ impl Server {
         let mut tun_slots = Vec::with_capacity(total_shards);
         let mut tun_rx = Vec::with_capacity(total_shards);
         #[cfg(target_os = "linux")]
-        let use_io_uring_wakes = config.quic.enable_io_uring && tun.is_none();
+        let use_io_uring_wakes = config.quic.enable_io_uring;
         #[cfg(target_os = "linux")]
         let mut shard_wakes = Vec::with_capacity(total_shards);
         for _ in 0..total_shards {
@@ -488,6 +488,12 @@ impl Server {
             #[cfg(target_os = "linux")]
             shard_wakes.push(wake);
         }
+        #[cfg(target_os = "linux")]
+        let any_io_uring_shard = shard_wakes.iter().any(Option::is_some);
+        #[cfg(not(target_os = "linux"))]
+        let any_io_uring_shard = false;
+        let dedicated_tun_dispatcher =
+            uses_dedicated_tun_dispatcher(tun.is_some(), total_shards, any_io_uring_shard);
 
         // Listener authentication modes stay fixed because changing whether a
         // socket requests client certificates changes its trust boundary.
@@ -536,6 +542,7 @@ impl Server {
                 config.server.max_pending_auth_per_ip,
             ),
             tun,
+            dedicated_tun_dispatcher,
             forward_tx,
             forward_slots,
             tun_tx,
@@ -760,8 +767,12 @@ impl Server {
         // Preserve the hot-path shape used by the common one-listener,
         // one-shard HTTP/3 deployment. Running that shard on the caller avoids
         // an otherwise unnecessary Tokio task boundary and keeps HTTP/2 support
-        // from perturbing existing throughput.
-        if self.http2_listeners.is_empty() && self.shards.len() == 1 {
+        // from perturbing existing throughput. A dedicated TUN dispatcher still
+        // needs JoinSet supervision alongside a single `io_uring` shard.
+        if self.http2_listeners.is_empty()
+            && self.shards.len() == 1
+            && !self.shared.dedicated_tun_dispatcher
+        {
             let outcome = self.shards.remove(0).run(shutdown_rx).await;
             if self.metrics.begin_shutdown()
                 && let Err(error) = systemd::notify("STOPPING=1\nSTATUS=Stopping")
@@ -781,12 +792,12 @@ impl Server {
         }
 
         let mut tasks = tokio::task::JoinSet::new();
-        if self.shards.is_empty() && self.shared.tun.is_some() {
+        if self.shared.dedicated_tun_dispatcher {
             let shared = Arc::clone(&self.shared);
             let shutdown_rx = shutdown_rx.clone();
             tasks.spawn(async move {
-                let result = run_http2_tun_dispatcher(shared, shutdown_rx).await;
-                ("HTTP/2 TUN dispatcher".to_string(), result)
+                let result = run_tun_dispatcher(shared, shutdown_rx).await;
+                ("TUN dispatcher".to_string(), result)
             });
         }
         for shard in self.shards.drain(..) {
@@ -969,13 +980,22 @@ fn spawn_shutdown_notifier(
     }))
 }
 
+fn uses_dedicated_tun_dispatcher(
+    has_tun: bool,
+    http3_shards: usize,
+    any_io_uring_shard: bool,
+) -> bool {
+    has_tun && (http3_shards == 0 || any_io_uring_shard)
+}
+
 /// Recommend Tokio worker threads to avoid oversubscribing cores when
-/// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively.
+/// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively
+/// (while retaining at least one Tokio worker for background tasks and any
+/// shared TUN dispatcher).
 pub fn recommended_tokio_worker_threads(config: &ServerConfig) -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         if !config.quic.enable_io_uring
-            || config.ip_proxy.enabled
             || config.listeners.is_empty()
             || config
                 .listeners
@@ -1134,6 +1154,10 @@ struct Shared {
     auth_source_admissions: SourceAdmissionLimiter,
     /// Shared TUN device for CONNECT-IP tunnels (None if IP proxy disabled).
     tun: Option<TunManager>,
+    /// True when a dedicated Tokio task reads `tun` instead of shard 0 inline
+    /// (HTTP/2-only deployments or Linux `io_uring` HTTP/3 shards, preserved
+    /// even if an `io_uring` shard falls back to Tokio at runtime).
+    dedicated_tun_dispatcher: bool,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the

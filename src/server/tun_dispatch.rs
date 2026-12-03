@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::{debug, error, warn};
 
 use super::request::{self, ConnectRequest};
-use super::{MAX_TUN_RECV_BATCH, Shared};
+use super::{MAX_TUN_RECV_BATCH, Shared, WakeSender};
 use crate::address_pool::PoolError;
 use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress, IpAddressRange};
 use crate::client_identity::ClientIdentity;
@@ -264,23 +264,93 @@ pub(super) fn finish_tun_setup<T>(
     }
 }
 
-/// Own the shared TUN read side when a process has HTTP/2 listeners but no
-/// HTTP/3 shard. In a mixed deployment HTTP/3 shard zero already performs this
-/// job and dispatches HTTP/2-owned packets to the same bounded return channels.
-pub(super) async fn run_http2_tun_dispatcher(
+pub(super) fn stage_forwarded_tun_packet(
+    tun_slots: &[Arc<Semaphore>],
+    shard: usize,
+    owner: TunnelOwner,
+    packet: &[u8],
+    pending: &mut [PendingTunBatch],
+    on_drop: impl FnOnce(usize, usize),
+) {
+    let Ok(permit) = Arc::clone(&tun_slots[shard]).try_acquire_owned() else {
+        on_drop(shard, 1);
+        return;
+    };
+    let batch = &mut pending[shard];
+    if let Some(slots) = &mut batch.slots {
+        slots.merge(permit);
+    } else {
+        batch.slots = Some(permit);
+    }
+    batch.packets.push((owner, Bytes::copy_from_slice(packet)));
+}
+
+pub(super) fn flush_pending_tun_batches(
+    tun_tx: &[WakeSender<ForwardedTunBatch>],
+    pending: &mut [PendingTunBatch],
+    mut on_drop: impl FnMut(usize, usize),
+) {
+    for (shard, batch) in pending.iter_mut().enumerate() {
+        if let Some(slots) = batch.slots.take() {
+            let packets = std::mem::take(&mut batch.packets).into_iter();
+            let count = packets.len();
+            if tun_tx[shard]
+                .try_send(ForwardedTunBatch {
+                    packets,
+                    _slots: slots,
+                })
+                .is_err()
+            {
+                on_drop(shard, count);
+            }
+        }
+    }
+}
+
+pub(super) fn dispatch_tun_targets(
+    targets: impl IntoIterator<Item = Option<RouteTarget>>,
+    batch: &TunRecvBatch,
+    tun_slots: &[Arc<Semaphore>],
+    tun_tx: &[WakeSender<ForwardedTunBatch>],
+    pending: &mut [PendingTunBatch],
+    mut on_drop: impl FnMut(usize, usize),
+) {
+    for (index, target) in targets.into_iter().enumerate() {
+        let (Some(target), Some(packet)) = (target, batch.packet(index)) else {
+            continue;
+        };
+        match target {
+            RouteTarget::Http3 { owner, shard } => {
+                stage_forwarded_tun_packet(tun_slots, shard, owner, packet, pending, &mut on_drop);
+            }
+            RouteTarget::Http2 { route, .. } => relay_http2_tun_packet(&route, packet),
+        }
+    }
+    flush_pending_tun_batches(tun_tx, pending, on_drop);
+}
+
+/// Own the shared TUN read side in HTTP/2-only processes and whenever Linux
+/// HTTP/3 shards run on dedicated `io_uring` threads, delivering packets to both
+/// bounded HTTP/3 shard inboxes (and waking sleeping rings) and HTTP/2 routes.
+/// On portable Tokio HTTP/3 deployments without a dedicated dispatcher, shard 0
+/// performs this read inline.
+pub(super) async fn run_tun_dispatcher(
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let tun = shared
         .tun
         .as_ref()
-        .expect("HTTP/2 TUN dispatcher requires a configured device");
+        .expect("TUN dispatcher requires a configured device");
     let device = tun.device();
     let mut batch = TunRecvBatch::new(tun.mtu());
     let mut routing_snapshot = RoutingSnapshot::default();
+    let mut pending = Vec::new();
+    pending.resize_with(shared.tun_tx.len(), PendingTunBatch::default);
 
     loop {
         let received = tokio::select! {
+            biased;
             result = shutdown.wait_for(|requested| *requested) => {
                 let _ = result;
                 return Ok(());
@@ -291,21 +361,18 @@ pub(super) async fn run_http2_tun_dispatcher(
         let segments = match received {
             Ok(segments) => segments,
             Err(error) => {
-                error!(%error, "HTTP/2 TUN receive failed");
+                error!(%error, "TUN receive failed");
                 continue;
             }
         };
-        for (index, target) in shared
-            .tun_targets(&mut routing_snapshot, &batch, segments)
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(RouteTarget::Http2 { route, .. }) = target
-                && let Some(packet) = batch.packet(index)
-            {
-                relay_http2_tun_packet(&route, packet);
-            }
-        }
+        dispatch_tun_targets(
+            shared.tun_targets(&mut routing_snapshot, &batch, segments),
+            &batch,
+            &shared.tun_slots,
+            &shared.tun_tx,
+            &mut pending,
+            |shard, count| shared.record_tun_queue_drop(shard, count),
+        );
     }
 }
 
@@ -313,5 +380,154 @@ pub(super) fn relay_http2_tun_packet(route: &Http2TunRoute, packet: &[u8]) {
     match route.sender.try_reserve() {
         Ok(permit) => permit.send(Bytes::copy_from_slice(packet)),
         Err(_) => route.metrics.record_tun_queue_drop(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn dispatch_tun_targets_routes_http3_and_http2_and_enforces_permits() {
+        let h2_metrics = Metrics::new(false)
+            .register_listener(
+                "127.0.0.1:10000".parse().unwrap(),
+                "http2",
+                "none",
+                1,
+                false,
+                false,
+            )
+            .remove(0);
+        let (h2_tx, mut h2_rx) = mpsc::channel(4);
+        let h2_route = Arc::new(Http2TunRoute {
+            sender: h2_tx,
+            metrics: h2_metrics,
+        });
+
+        let (tx0, mut rx0) = mpsc::channel(4);
+        let (tx1, mut rx1) = mpsc::channel(4);
+        let tun_tx = vec![WakeSender::from(tx0), WakeSender::from(tx1)];
+        let tun_slots = vec![Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(0))];
+        let mut pending = vec![PendingTunBatch::default(), PendingTunBatch::default()];
+
+        let mut batch = TunRecvBatch::new(1280);
+        batch.set_test_packet(0, b"pkt-s0-a");
+        batch.set_test_packet(1, b"pkt-s1-drop");
+        batch.set_test_packet(2, b"pkt-h2");
+        batch.set_test_packet(3, b"pkt-s0-b");
+
+        let owner0 = TunnelOwner {
+            conn_id: 10,
+            stream_id: 4,
+        };
+        let owner1 = TunnelOwner {
+            conn_id: 11,
+            stream_id: 8,
+        };
+        let owner2 = TunnelOwner {
+            conn_id: 12,
+            stream_id: 12,
+        };
+        let targets = [
+            Some(RouteTarget::Http3 {
+                owner: owner0,
+                shard: 0,
+            }),
+            Some(RouteTarget::Http3 {
+                owner: owner1,
+                shard: 1,
+            }),
+            Some(RouteTarget::Http2 {
+                owner: owner2,
+                route: Arc::clone(&h2_route),
+            }),
+            Some(RouteTarget::Http3 {
+                owner: owner0,
+                shard: 0,
+            }),
+        ];
+
+        let mut drops = Vec::new();
+        dispatch_tun_targets(
+            targets,
+            &batch,
+            &tun_slots,
+            &tun_tx,
+            &mut pending,
+            |shard, count| drops.push((shard, count)),
+        );
+
+        assert_eq!(drops, vec![(1, 1)]);
+        assert_eq!(tun_slots[0].available_permits(), 0);
+        assert!(rx1.try_recv().is_err());
+        assert_eq!(h2_rx.try_recv().unwrap().as_ref(), b"pkt-h2");
+
+        let forwarded = rx0.try_recv().unwrap();
+        let packets: Vec<_> = forwarded.packets.collect();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].0, owner0);
+        assert_eq!(packets[0].1.as_ref(), b"pkt-s0-a");
+        assert_eq!(packets[1].0, owner0);
+        assert_eq!(packets[1].1.as_ref(), b"pkt-s0-b");
+        drop(packets);
+        drop(forwarded._slots);
+        assert_eq!(tun_slots[0].available_permits(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dispatch_tun_targets_wakes_sleeping_io_uring_shard() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let wake = Arc::new(crate::net::quic_uring::ShardWake::new().unwrap());
+        let mut uring = match crate::net::quic_uring::ShardUring::try_new(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            Arc::clone(&wake),
+            1350,
+            false,
+            false,
+        ) {
+            Ok(uring) => uring,
+            Err(_) => return,
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let tun_tx = vec![WakeSender::with_wake(tx, Some(Arc::clone(&wake)))];
+        let tun_slots = vec![Arc::new(Semaphore::new(2))];
+        let mut pending = vec![PendingTunBatch::default()];
+
+        let mut batch = TunRecvBatch::new(1280);
+        batch.set_test_packet(0, b"wake-pkt");
+        let owner = TunnelOwner {
+            conn_id: 1,
+            stream_id: 0,
+        };
+
+        wake.enter_sleep();
+        dispatch_tun_targets(
+            [Some(RouteTarget::Http3 { owner, shard: 0 })],
+            &batch,
+            &tun_slots,
+            &tun_tx,
+            &mut pending,
+            |_, _| panic!("unexpected drop"),
+        );
+
+        let started = std::time::Instant::now();
+        uring
+            .submit_and_wait(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "io_uring submit_and_wait should wake immediately on TUN dispatch"
+        );
+        assert!(uring.has_completions());
+        wake.leave_sleep();
+        wake.drain();
+        assert!(rx.try_recv().is_ok());
+        // Drop `uring` before `socket` so the registered QUIC fd stays live during ring teardown.
+        drop(uring);
     }
 }

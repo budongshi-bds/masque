@@ -7,6 +7,12 @@ pre-1.0.
 
 ## Unreleased
 
+### Added
+
+- Support the Linux `io_uring` HTTP/3 shard event loop alongside CONNECT-IP TUN
+  mode, routing TUN ingress through a dedicated Tokio dispatcher and staging
+  egress through non-blocking batched TUN writes.
+
 ## 0.1.4 - 2026-12-03
 
 ### Added

@@ -230,7 +230,6 @@ impl Shard {
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         if self.config.quic.enable_io_uring
-            && self.shared.tun.is_none()
             && let Some(wake) = self.wake.clone()
         {
             return self.run_uring(shutdown, wake).await;
@@ -257,7 +256,7 @@ impl Shard {
         let mut forward_batches: Vec<PendingForwardBatch> = (0..self.shared.forward_tx.len())
             .map(|_| PendingForwardBatch::default())
             .collect();
-        let tun_device = if self.index == 0 {
+        let tun_device = if self.index == 0 && !self.shared.dedicated_tun_dispatcher {
             self.shared.tun.as_ref().map(TunManager::device)
         } else {
             None
@@ -819,6 +818,7 @@ impl Shard {
             udp_response: Option<UdpResponse>,
             tcp_event: Option<TcpRelayEvent>,
             forwarded: Option<ForwardedPacketBatch>,
+            tun_inbound: Option<ForwardedTunBatch>,
             udp_setup: Option<UdpSetupResult>,
             auth_outcome: Option<AuthOutcome>,
         }
@@ -828,6 +828,7 @@ impl Shard {
                 self.udp_response.is_some()
                     || self.tcp_event.is_some()
                     || self.forwarded.is_some()
+                    || self.tun_inbound.is_some()
                     || self.udp_setup.is_some()
                     || self.auth_outcome.is_some()
             }
@@ -837,10 +838,13 @@ impl Shard {
         info!(
             shard = self.index,
             udp_gso = uring.udp_gso_enabled(),
+            tun = self.shared.tun.is_some(),
             "shard io_uring active"
         );
 
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+        let mut tun_send = TunSendBatch::new();
+        let mut tun_remainder: Option<ForwardedTunBatch> = None;
         let mut stateless_out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut stateless_batch = SendPacketBatch::new();
         let mut forward_batches: Vec<PendingForwardBatch> = (0..self.shared.forward_tx.len())
@@ -887,6 +891,8 @@ impl Shard {
                 shutting_down = true;
                 drain_deadline = Some(Instant::now() + DRAIN_TIMEOUT);
                 pending = PendingUringChannels::default();
+                tun_remainder = None;
+                tun_send.clear();
                 uring.cancel_all_target_recvs();
                 for client in self.connections.values_mut() {
                     if let Some(h3) = &mut client.h3 {
@@ -1053,6 +1059,15 @@ impl Shard {
                         );
                     }
                 }
+                if self.shared.tun.is_some()
+                    && let Some(batch) = tun_remainder
+                        .take()
+                        .or_else(|| pending.tun_inbound.take())
+                        .or_else(|| self.tun_rx.try_recv().ok())
+                {
+                    debug_assert!(pending.tun_inbound.is_none());
+                    tun_remainder = self.handle_forwarded_tun(batch);
+                }
                 for _ in 0..16 {
                     let Some(result) = pending
                         .udp_setup
@@ -1126,11 +1141,18 @@ impl Shard {
                     &mut uring,
                     std_socket,
                     &mut target_stage_buf,
+                    &mut tun_send,
                 );
                 if uring.pending_sqes() > target_sqes_before {
                     let _ = uring.submit();
                 }
                 self.finish_capsule_bodies(&serviced);
+                if let Some(tun) = &self.shared.tun
+                    && !tun_send.is_empty()
+                    && let Err(e) = tun.try_send_batch(&mut tun_send)
+                {
+                    debug!(%e, "TUN batch write failed");
+                }
             }
 
             let now = Instant::now();
@@ -1207,6 +1229,7 @@ impl Shard {
             if (!shutting_down && shutdown_flag.load(Ordering::Acquire))
                 || uring.has_completions()
                 || pending.has_any()
+                || tun_remainder.is_some()
                 || next_wakeup <= now
             {
                 let _ = uring.submit();
@@ -1231,6 +1254,12 @@ impl Shard {
                     && let Ok(v) = self.forward_rx.try_recv()
                 {
                     pending.forwarded = Some(v);
+                }
+                if self.shared.tun.is_some()
+                    && pending.tun_inbound.is_none()
+                    && let Ok(v) = self.tun_rx.try_recv()
+                {
+                    pending.tun_inbound = Some(v);
                 }
                 if pending.udp_setup.is_none()
                     && let Ok(v) = self.udp_setup_rx.try_recv()
