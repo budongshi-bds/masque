@@ -96,7 +96,10 @@ impl ControlBuffer {
 }
 
 #[cfg(target_os = "linux")]
-fn plan_send<T: AsRef<[u8]>>(
+pub(crate) use plan::UDP_MIN_GSO_SEGMENT_SIZE;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn plan_send<T: AsRef<[u8]>>(
     payloads: &[T],
     enable_gso: bool,
 ) -> ([plan::SendGroup; TARGET_BATCH_SIZE], usize) {

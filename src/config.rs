@@ -348,6 +348,9 @@ pub struct QuicSection {
     pub enable_udp_gso: bool,
     /// Use UDP generic receive offload for QUIC receives when Linux supports it.
     pub enable_udp_gro: bool,
+    /// Use Linux `io_uring` for HTTP/3 shard packet and target-UDP I/O when
+    /// supported by the host kernel. Falls back automatically when unavailable.
+    pub enable_io_uring: bool,
     /// Requested SO_RCVBUF bytes per QUIC shard socket. Defaults to 8 MiB.
     /// Zero keeps the OS default.
     pub udp_recv_buffer_size: usize,
@@ -607,6 +610,7 @@ impl Default for QuicSection {
             // opt-in until an operator has verified the actual egress path.
             enable_udp_gso: false,
             enable_udp_gro: true,
+            enable_io_uring: true,
             udp_recv_buffer_size: 8 * 1024 * 1024,
             udp_send_buffer_size: 8 * 1024 * 1024,
             // BBR2 can improve cold-connection throughput on long, lossy
@@ -763,6 +767,7 @@ enabled = false
         assert!(cfg.quic.enable_dgram);
         assert!(!cfg.quic.enable_udp_gso);
         assert!(cfg.quic.enable_udp_gro);
+        assert!(cfg.quic.enable_io_uring);
         assert_eq!(cfg.quic.udp_recv_buffer_size, 8 * 1024 * 1024);
         assert_eq!(cfg.quic.udp_send_buffer_size, 8 * 1024 * 1024);
         assert_eq!(cfg.quic.cc_algorithm, "bbr2");
@@ -1120,6 +1125,7 @@ initial_max_streams_bidi = 64
 enable_dgram = false
 enable_udp_gso = true
 enable_udp_gro = false
+enable_io_uring = false
 "#,
         );
         assert_eq!(cfg.quic.max_datagram_size, 1200);
@@ -1127,6 +1133,7 @@ enable_udp_gro = false
         assert!(!cfg.quic.enable_dgram);
         assert!(cfg.quic.enable_udp_gso);
         assert!(!cfg.quic.enable_udp_gro);
+        assert!(!cfg.quic.enable_io_uring);
         // Tuning knobs absent from the file keep their defaults.
         assert_eq!(cfg.quic.cc_algorithm, "bbr2");
         assert_eq!(cfg.quic.dgram_send_queue_len, 2048);

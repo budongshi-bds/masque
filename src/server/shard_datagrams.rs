@@ -283,12 +283,244 @@ impl Shard {
         self.stream_work = staged_udp_tunnels;
     }
 
+    /// Relay QUIC DATAGRAMs and HTTP Capsules from clients to target UDP sockets
+    /// using `io_uring` `TargetSendPool` submissions.
+    #[cfg(target_os = "linux")]
+    pub(super) fn relay_client_datagrams_uring(
+        &mut self,
+        dirty: &[u64],
+        uring: &mut crate::net::quic_uring::ShardUring,
+        std_socket: &std::net::UdpSocket,
+        stage_buf: &mut Vec<Bytes>,
+    ) {
+        let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
+
+        for index in dirty {
+            let Some(client) = self.connections.get_mut(index) else {
+                continue;
+            };
+
+            if client.quic.local_error().is_some()
+                || client.quic.is_draining()
+                || client.quic.is_closed()
+            {
+                continue;
+            }
+
+            let now = Instant::now();
+            staged_udp_tunnels.clear();
+
+            loop {
+                let (wire, from_capsule) =
+                    if let Some(capsule) = client.received_capsules.pop_front() {
+                        client.received_capsule_bytes -= capsule.len();
+                        (capsule, true)
+                    } else {
+                        match client.quic.dgram_recv_buf() {
+                            Ok(dgram) => (dgram, false),
+                            Err(quiche::Error::Done) => break,
+                            Err(e) => {
+                                debug!(%e, "dgram_recv error");
+                                break;
+                            }
+                        }
+                    };
+
+                let (stream_id, header_len) = match datagram::decode_stream_id(&wire) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        debug!(%error, "invalid datagram stream association");
+                        let _ = client.quic.close(
+                            true,
+                            datagram::H3_DATAGRAM_ERROR,
+                            b"invalid HTTP Datagram quarter stream id",
+                        );
+                        break;
+                    }
+                };
+                let native_route = if !from_capsule {
+                    use crate::connection::NativeDatagramRoute;
+                    let route = client.resolve_native_datagram(stream_id);
+                    match route {
+                        NativeDatagramRoute::Drop => continue,
+                        NativeDatagramRoute::AbortRequest => {
+                            for direction in [quiche::Shutdown::Read, quiche::Shutdown::Write] {
+                                let _ = client.quic.stream_shutdown(
+                                    stream_id,
+                                    direction,
+                                    datagram::H3_DATAGRAM_ERROR,
+                                );
+                            }
+                            client.pending_error_responses.remove(stream_id);
+                            client.streams.remove::<AwaitingAuth>(&stream_id);
+                            client.streams.remove::<PendingTcpTunnel>(&stream_id);
+                            client.streams.remove::<TcpTunnel>(&stream_id);
+                            client.tcp_read_resumes.remove(&stream_id);
+                            continue;
+                        }
+                        NativeDatagramRoute::Udp(_)
+                        | NativeDatagramRoute::Ip(_)
+                        | NativeDatagramRoute::Pending => Some(route),
+                    }
+                } else {
+                    None
+                };
+                let Ok((0, context_len)) = masque_wire::varint::decode(&wire[header_len..]) else {
+                    continue;
+                };
+                let payload_offset = header_len + context_len;
+
+                if let Some(route) = native_route {
+                    use crate::connection::NativeDatagramRoute;
+                    match route {
+                        NativeDatagramRoute::Udp(row_index) => {
+                            let tunnel = client.streams.udp_at_mut(row_index);
+                            if !tunnel.in_flush_list {
+                                tunnel.in_flush_list = true;
+                                staged_udp_tunnels.push(stream_id);
+                            }
+                            if tunnel
+                                .stage_to_target(advance_datagram_payload(wire, payload_offset))
+                            {
+                                tunnel.take_staged_into(now, stage_buf);
+                                uring.enqueue_target_udp_batch(
+                                    tunnel.send_socket_arc(),
+                                    *index,
+                                    stream_id,
+                                    tunnel.udp_gso_enabled(),
+                                    stage_buf,
+                                    std_socket,
+                                    &self.metrics,
+                                );
+                            }
+                            continue;
+                        }
+                        NativeDatagramRoute::Ip(row_index) => {
+                            let payload = &wire[payload_offset..];
+                            let tunnel = client.streams.ip_at_mut(row_index);
+                            if super::tun_dispatch::validate_client_ip_packet(
+                                payload,
+                                &tunnel.assigned_addrs,
+                                &self.shared.ip_policy,
+                                stream_id,
+                                "http3",
+                            ) {
+                                tunnel.last_activity = now;
+                            }
+                            continue;
+                        }
+                        NativeDatagramRoute::Pending => {}
+                        NativeDatagramRoute::Drop | NativeDatagramRoute::AbortRequest => {
+                            unreachable!()
+                        }
+                    }
+                } else {
+                    if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
+                        if !tunnel.in_flush_list {
+                            tunnel.in_flush_list = true;
+                            staged_udp_tunnels.push(stream_id);
+                        }
+                        if tunnel.stage_to_target(advance_datagram_payload(wire, payload_offset)) {
+                            tunnel.take_staged_into(now, stage_buf);
+                            uring.enqueue_target_udp_batch(
+                                tunnel.send_socket_arc(),
+                                *index,
+                                stream_id,
+                                tunnel.udp_gso_enabled(),
+                                stage_buf,
+                                std_socket,
+                                &self.metrics,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let payload = &wire[payload_offset..];
+                    if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
+                        if super::tun_dispatch::validate_client_ip_packet(
+                            payload,
+                            &tunnel.assigned_addrs,
+                            &self.shared.ip_policy,
+                            stream_id,
+                            "http3",
+                        ) {
+                            tunnel.last_activity = now;
+                        }
+                        continue;
+                    }
+                }
+
+                let payload = &wire[payload_offset..];
+
+                match client.buffer_early_udp_datagram(stream_id, payload) {
+                    EarlyUdpDatagramResult::Buffered => {
+                        debug!(
+                            stream_id,
+                            bytes = payload.len(),
+                            "buffered early UDP datagram"
+                        );
+                        continue;
+                    }
+                    EarlyUdpDatagramResult::CapacityExceeded => {
+                        debug!(
+                            stream_id,
+                            bytes = payload.len(),
+                            "early UDP datagram buffer full, dropping packet"
+                        );
+                        continue;
+                    }
+                    EarlyUdpDatagramResult::UnknownTunnel => {}
+                }
+
+                debug!(stream_id, "datagram for unknown tunnel");
+            }
+
+            for stream_id in &staged_udp_tunnels {
+                let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(stream_id) else {
+                    continue;
+                };
+                tunnel.in_flush_list = false;
+                if !tunnel.has_staged() {
+                    continue;
+                }
+                tunnel.take_staged_into(now, stage_buf);
+                uring.enqueue_target_udp_batch(
+                    tunnel.send_socket_arc(),
+                    *index,
+                    *stream_id,
+                    tunnel.udp_gso_enabled(),
+                    stage_buf,
+                    std_socket,
+                    &self.metrics,
+                );
+            }
+        }
+
+        staged_udp_tunnels.clear();
+        self.stream_work = staged_udp_tunnels;
+    }
+
     /// Forward a bounded batch of target responses before servicing other events.
     pub(super) fn relay_target_datagrams(&mut self, first: UdpResponse) {
+        self.relay_target_datagrams_bounded(first, usize::MAX);
+    }
+
+    /// Forward target responses up to both `MAX_UDP_RESPONSES_PER_ROUND` batches
+    /// and `max_datagrams` total datagrams.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn relay_target_datagrams_bounded(
+        &mut self,
+        first: UdpResponse,
+        max_datagrams: usize,
+    ) {
         let mut first = Some(first);
         let now = Instant::now();
+        let mut delivered_datagrams = 0usize;
 
         for _ in 0..MAX_UDP_RESPONSES_PER_ROUND {
+            if delivered_datagrams >= max_datagrams {
+                break;
+            }
             let Some(batch) = first
                 .take()
                 .or_else(|| self.udp_response_rx.try_recv().ok())
@@ -311,6 +543,7 @@ impl Shard {
                     tunnel.last_activity = now;
 
                     let datagram_count = datagrams.len();
+                    delivered_datagrams = delivered_datagrams.saturating_add(datagram_count);
                     let mut oversize = 0;
                     for (index, datagram) in datagrams.into_packets().enumerate() {
                         if !native {
@@ -525,7 +758,7 @@ mod tests {
             ResolverBudget::default().connection(),
         );
         let mut tunnel = UdpTunnel::new(0, peer).await.unwrap();
-        let socket = Arc::downgrade(&tunnel.socket);
+        let socket = Arc::downgrade(tunnel.socket.as_ref().unwrap());
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();
         tunnel.recv_task = Some(task);

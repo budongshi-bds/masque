@@ -15,6 +15,10 @@
     "verification/check-abi.sh",
     "Kernel UDP loopback, partial shared send, Miri control-buffer cases and ABI layout checks. The kernel writes only the reported initialized prefix."
   ],
+  "src/net/quic_uring.rs": [
+    "verification/rust/src/proofs.rs",
+    "Kani checks buffer layout and indexing, send-slot conservation, target receive generations, user_data encoding, and the teardown storage release guard. Loom checks WakeState Dekker fences. Linux loopback covers submission and teardown when io_uring is available. Kernel CQE and buffer unregistration semantics remain trusted."
+  ],
   "src/net/target_udp.rs": [
     "verification/rust/src/proofs.rs",
     "Bounded GSO grouping and kernel tests. Separate C/Rust layout checks cover linked libc."

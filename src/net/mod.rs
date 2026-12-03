@@ -5,5 +5,7 @@
 //! other platforms keep portable Tokio fallbacks.
 
 pub(crate) mod quic;
+#[cfg(target_os = "linux")]
+pub(crate) mod quic_uring;
 pub(crate) mod target_udp;
 pub(crate) mod timer;

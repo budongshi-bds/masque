@@ -727,6 +727,72 @@
       ],
       "evidence": [],
       "scope": "Resolver fixture with local endpoints."
+    },
+    {
+      "id": "uring.wake-dekker",
+      "source": "Linux shard wakeup contract",
+      "strength": "MUST",
+      "role": "shard wake bridge",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "A Tokio worker or shutdown watcher publishes queue/shutdown state and invokes notify/wake_always concurrently with enter_sleep.",
+      "outcome": "If the shard misses any published item after enter_sleep, an eventfd notification is delivered without lost wakeups.",
+      "owner": "network transport",
+      "implementation": "src/net/quic_uring/wake_state.rs",
+      "tests": [
+        "shard_wake_eventfd_notifies_when_sleeping_and_skips_when_awake"
+      ],
+      "evidence": [
+        "dekker_single_producer_never_loses_wakeup",
+        "dekker_two_producers_never_lose_wakeup",
+        "wake_always_never_loses_shutdown_notification"
+      ],
+      "scope": "Loom checks single- and two-producer Dekker wakeups and unconditional shutdown wakeups under bound max_threads=3, preemption_bound=2. Kernel eventfd delivery remains trusted."
+    },
+    {
+      "id": "uring.slot-state",
+      "source": "Linux io_uring buffer and slot lifecycle",
+      "strength": "MUST",
+      "role": "shard I/O pool",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "A shard drives ProvidedBufRing indexing, send-slot pooling, and generation-tagged target UDP multishot receives.",
+      "outcome": "user_data tags and generation tokens round-trip injectively, buffer-ring slices are disjoint and within storage bounds, send slots conserve capacity without double-free, and stale TargetRecvToken operations cannot affect reused slots.",
+      "owner": "network transport",
+      "implementation": "src/net/quic_uring/state.rs",
+      "tests": [
+        "shard_uring_loopback_recv_multi_send_and_timeout",
+        "shard_uring_target_recv_cancel_guard_ignores_stale_generation",
+        "send_pool_bookkeeping_conserves_slots_across_randomized_traces",
+        "target_recv_table_conserves_slots_and_blocks_stale_tokens"
+      ],
+      "evidence": [
+        "uring_user_data_roundtrip_and_disjoint",
+        "uring_buf_ring_layout_and_indexing",
+        "uring_send_pool_slot_conservation",
+        "uring_target_recv_generation_and_lifecycle"
+      ],
+      "scope": "Kani proves layout/indexing bounds for production ring sizes {64, 128, 512} and 64B-aligned strides, 2-phase symbolic transitions on 2-slot SendPoolBookkeeping, and generation/ABA isolation on TargetRecvSlotState; 1024-step randomized unit traces check SendPoolBookkeeping and TargetRecvTable slot conservation, and Linux loopback unit tests exercise real kernel PBUF_RING and RecvMsgMulti syscalls."
+    },
+    {
+      "id": "uring.teardown-reclaim",
+      "source": "Linux io_uring request and provided buffer lifetime contract",
+      "strength": "MUST",
+      "role": "shard I/O pool",
+      "transport": [
+        "HTTP/3"
+      ],
+      "precondition": "The shard stops submitting I/O and drains or cancels requests before tearing down the ring.",
+      "outcome": "Reclaim kernel-visible storage only after all tracked original requests have retired and both provided buffer groups have been unregistered.",
+      "owner": "network transport",
+      "implementation": "src/net/quic_uring.rs",
+      "tests": [],
+      "evidence": [
+        "uring_teardown_retains_kernel_owned_storage"
+      ],
+      "scope": "Kani invokes the production reclaim predicate with symbolic outstanding request counts, poll and receive flags, and independent unregister results. One canceled target receive remains armed without a terminal CQE for its current generation. Kernel completion and unregister semantics remain trusted."
     }
   ],
   "concurrency": [
@@ -876,6 +942,26 @@
         "precise_timer_survives_cancellation_and_rearming"
       ],
       "scope": "real Linux timerfd"
+    },
+    {
+      "source": "src/net/quic_uring/wake_state.rs",
+      "component": "ShardWake / WakeState",
+      "contract": "Dekker SeqCst sleep/notify handshake with producer channels and eventfd wakeup.",
+      "tests": [
+        "dekker_single_producer_never_loses_wakeup",
+        "dekker_two_producers_never_lose_wakeup",
+        "wake_always_never_loses_shutdown_notification"
+      ],
+      "scope": "bounded Loom"
+    },
+    {
+      "source": "src/net/quic_uring.rs",
+      "component": "TargetRecvCancelQueue",
+      "contract": "Cross-thread target-UDP cancel token queueing and generation-guarded slot reclamation.",
+      "tests": [
+        "shard_uring_target_recv_cancel_guard_ignores_stale_generation"
+      ],
+      "scope": "production queue and Linux loopback tests"
     }
   ],
   "trusted_components": {
@@ -883,7 +969,7 @@
     "h2": "HTTP/2 framing and flow control",
     "tokio": "Scheduling, task cancellation, channels and Tokio time",
     "boring-sys / BoringSSL": "TLS, random bytes, AEAD and ABI",
-    "tun-rs / OS kernel": "TUN and socket semantics, clocks and ABI",
+    "tun-rs / io-uring / OS kernel": "TUN, socket and io_uring semantics, clocks and ABI",
     "compiler and verifiers": "Rust/LLVM, Kani/CBMC, Lean kernel, Z3, Tamarin/Maude",
     "specification mapping": "Human translation and model-to-production correspondence"
   }

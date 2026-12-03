@@ -126,6 +126,9 @@ enable_dgram = true
 # enabling this: some virtual NICs advertise support and then drop them.
 enable_udp_gso = false
 enable_udp_gro = true
+# Use Linux io_uring for HTTP/3 shard packet and target-UDP I/O when supported;
+# falls back automatically to the portable Tokio/recvmmsg loop otherwise.
+enable_io_uring = true
 # Request 8 MiB per direction per QUIC shard for burst tolerance. Linux permits
 # configuration up to the greater of 16 MiB and its per-direction sysctl
 # limit. The kernel still caps the actual request at that sysctl limit and

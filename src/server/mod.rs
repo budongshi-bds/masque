@@ -79,6 +79,66 @@ use crate::tunnel::resolver::ResolverBudget;
 use crate::tunnel::tcp::TcpRelayEvent;
 use crate::tunnel::udp::UdpSetupResult;
 
+/// MPSC sender wrapper that wakes a sleeping Linux `io_uring` shard thread via
+/// Dekker-synchronized `eventfd` after queuing an item.
+pub(crate) struct WakeSender<T> {
+    tx: mpsc::Sender<T>,
+    #[cfg(target_os = "linux")]
+    wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
+}
+
+impl<T> Clone for WakeSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            #[cfg(target_os = "linux")]
+            wake: self.wake.clone(),
+        }
+    }
+}
+
+impl<T> From<mpsc::Sender<T>> for WakeSender<T> {
+    fn from(tx: mpsc::Sender<T>) -> Self {
+        Self {
+            tx,
+            #[cfg(target_os = "linux")]
+            wake: None,
+        }
+    }
+}
+
+impl<T> WakeSender<T> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_wake(
+        tx: mpsc::Sender<T>,
+        wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
+    ) -> Self {
+        Self { tx, wake }
+    }
+
+    pub(crate) async fn send(&self, value: T) -> Result<(), mpsc::error::SendError<T>> {
+        let res = self.tx.send(value).await;
+        #[cfg(target_os = "linux")]
+        if res.is_ok()
+            && let Some(wake) = &self.wake
+        {
+            wake.notify();
+        }
+        res
+    }
+
+    pub(crate) fn try_send(&self, value: T) -> Result<(), mpsc::error::TrySendError<T>> {
+        let res = self.tx.try_send(value);
+        #[cfg(target_os = "linux")]
+        if res.is_ok()
+            && let Some(wake) = &self.wake
+        {
+            wake.notify();
+        }
+        res
+    }
+}
+
 /// Bounded queue used by per-tunnel receive tasks to wake the main loop.
 ///
 /// Counted in batches, so the datagram bound is this times
@@ -400,15 +460,33 @@ impl Server {
         let mut tun_tx = Vec::with_capacity(total_shards);
         let mut tun_slots = Vec::with_capacity(total_shards);
         let mut tun_rx = Vec::with_capacity(total_shards);
+        #[cfg(target_os = "linux")]
+        let use_io_uring_wakes = config.quic.enable_io_uring && tun.is_none();
+        #[cfg(target_os = "linux")]
+        let mut shard_wakes = Vec::with_capacity(total_shards);
         for _ in 0..total_shards {
+            #[cfg(target_os = "linux")]
+            let wake = if use_io_uring_wakes {
+                crate::net::quic_uring::ShardWake::new().ok().map(Arc::new)
+            } else {
+                None
+            };
             let (tx, rx) = mpsc::channel(SHARD_FORWARD_QUEUE_CAPACITY);
-            forward_tx.push(tx);
+            #[cfg(target_os = "linux")]
+            forward_tx.push(WakeSender::with_wake(tx, wake.clone()));
+            #[cfg(not(target_os = "linux"))]
+            forward_tx.push(WakeSender::from(tx));
             forward_rx.push(rx);
             forward_slots.push(Arc::new(Semaphore::new(SHARD_FORWARD_QUEUE_CAPACITY)));
             let (tx, rx) = mpsc::channel(SHARD_FORWARD_QUEUE_CAPACITY);
-            tun_tx.push(tx);
+            #[cfg(target_os = "linux")]
+            tun_tx.push(WakeSender::with_wake(tx, wake.clone()));
+            #[cfg(not(target_os = "linux"))]
+            tun_tx.push(WakeSender::from(tx));
             tun_rx.push(rx);
             tun_slots.push(Arc::new(Semaphore::new(SHARD_FORWARD_QUEUE_CAPACITY)));
+            #[cfg(target_os = "linux")]
+            shard_wakes.push(wake);
         }
 
         // Listener authentication modes stay fixed because changing whether a
@@ -476,6 +554,8 @@ impl Server {
         let mut http2_listeners = Vec::new();
         let mut listen_addrs = Vec::with_capacity(total_shards + listeners.len());
         let mut inboxes = forward_rx.into_iter().zip(tun_rx);
+        #[cfg(target_os = "linux")]
+        let mut shard_wakes = shard_wakes.into_iter();
         // Ephemeral listeners must avoid not only sockets that are already up,
         // but fixed listeners that have not been reached yet. Otherwise an
         // early `:0` listener can take a later port and, under SO_REUSEPORT,
@@ -544,6 +624,10 @@ impl Server {
             let (forward_rx, tun_rx) = inboxes
                 .next()
                 .expect("one inbox pair was created per planned shard");
+            #[cfg(target_os = "linux")]
+            let wake = shard_wakes
+                .next()
+                .expect("one wake handle was created per planned shard");
             shards.push(Shard::from_socket(
                 shards.len(),
                 0,
@@ -555,6 +639,8 @@ impl Server {
                 Arc::clone(&listener_metrics[0]),
                 forward_rx,
                 tun_rx,
+                #[cfg(target_os = "linux")]
+                wake,
             )?);
 
             for (listener_shard_index, shard_metrics) in listener_metrics.iter().enumerate().skip(1)
@@ -562,6 +648,10 @@ impl Server {
                 let (forward_rx, tun_rx) = inboxes
                     .next()
                     .expect("one inbox pair was created per planned shard");
+                #[cfg(target_os = "linux")]
+                let wake = shard_wakes
+                    .next()
+                    .expect("one wake handle was created per planned shard");
                 shards.push(
                     Shard::bind(
                         shards.len(),
@@ -573,6 +663,8 @@ impl Server {
                         Arc::clone(shard_metrics),
                         forward_rx,
                         tun_rx,
+                        #[cfg(target_os = "linux")]
+                        wake,
                     )
                     .await?,
                 );
@@ -670,7 +762,7 @@ impl Server {
         // an otherwise unnecessary Tokio task boundary and keeps HTTP/2 support
         // from perturbing existing throughput.
         if self.http2_listeners.is_empty() && self.shards.len() == 1 {
-            let outcome = self.shards[0].run(shutdown_rx).await;
+            let outcome = self.shards.remove(0).run(shutdown_rx).await;
             if self.metrics.begin_shutdown()
                 && let Err(error) = systemd::notify("STOPPING=1\nSTATUS=Stopping")
             {
@@ -697,7 +789,7 @@ impl Server {
                 ("HTTP/2 TUN dispatcher".to_string(), result)
             });
         }
-        for mut shard in self.shards.drain(..) {
+        for shard in self.shards.drain(..) {
             let shutdown_rx = shutdown_rx.clone();
             tasks.spawn(async move {
                 let index = shard.index;
@@ -877,6 +969,42 @@ fn spawn_shutdown_notifier(
     }))
 }
 
+/// Recommend Tokio worker threads to avoid oversubscribing cores when
+/// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively.
+pub fn recommended_tokio_worker_threads(config: &ServerConfig) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        if !config.quic.enable_io_uring
+            || config.ip_proxy.enabled
+            || config.listeners.is_empty()
+            || config
+                .listeners
+                .iter()
+                .any(|listener| listener.transport != ListenerTransport::Http3)
+            || !crate::net::quic_uring::is_supported()
+        {
+            return None;
+        }
+        let uring_shards: usize = config
+            .listeners
+            .iter()
+            .map(|listener| resolve_shard_count(listener.shards))
+            .sum();
+        if uring_shards == 0 {
+            return None;
+        }
+        let cores = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        Some(cores.saturating_sub(uring_shards).max(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        None
+    }
+}
+
 /// Resolve the configured shard count, where 0 means "one per core".
 fn resolve_shard_count(configured: usize) -> usize {
     if configured > 0 {
@@ -954,6 +1082,7 @@ pub(super) struct PacketOutput<'a> {
     pub(super) stateless_batch: &'a mut SendPacketBatch,
     pub(super) stateless_retries: &'a mut usize,
     pub(super) forward_batches: &'a mut [PendingForwardBatch],
+    pub(super) udp_gso: bool,
 }
 
 pub(crate) fn runtime_tls_fingerprints(
@@ -1006,12 +1135,12 @@ struct Shared {
     /// Shared TUN device for CONNECT-IP tunnels (None if IP proxy disabled).
     tun: Option<TunManager>,
     /// Inbox per shard for packets forwarded after a migration.
-    forward_tx: Vec<mpsc::Sender<ForwardedPacketBatch>>,
+    forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
     /// number of channel items but must not increase queued packet memory.
     forward_slots: Vec<Arc<Semaphore>>,
     /// Bounded TUN inboxes charged by packet count even when batched.
-    tun_tx: Vec<mpsc::Sender<ForwardedTunBatch>>,
+    tun_tx: Vec<WakeSender<ForwardedTunBatch>>,
     tun_slots: Vec<Arc<Semaphore>>,
     /// Bounds how many password verifications run at once.
     ///

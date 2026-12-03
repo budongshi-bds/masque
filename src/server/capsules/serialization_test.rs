@@ -221,7 +221,7 @@ async fn shard_request_reset_preserves_unacknowledged_tcp_response_fin() {
     let addr = target.local_addr().unwrap();
     let socket = TcpStream::connect(addr).await.unwrap();
     let (_upstream, _) = target.accept().await.unwrap();
-    let mut tunnel = TcpTunnel::from_stream(
+    let mut tunnel = TcpTunnel::from_stream_with_wake(
         0,
         id,
         addr,
