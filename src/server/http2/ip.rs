@@ -16,7 +16,9 @@ use super::super::tun_dispatch::{
 };
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
-use super::support::{Activity, TunnelMetricsGuard, send_data, send_error, wait_until_idle};
+use super::support::{
+    Activity, CapsuleSlabPool, TunnelMetricsGuard, send_data, send_error, wait_until_idle,
+};
 use crate::capsule::decoder::DecodeError;
 use crate::capsule::ip::{AddressRequests, IpCapsules, MAX_ADDRESS_REQUEST_IDS};
 use crate::capsule::{CapsuleFrame, encoder};
@@ -198,6 +200,7 @@ pub(super) async fn serve(
     let (control_sender, mut control_receiver) = mpsc::channel(MAX_CONTROL_RESPONSES);
     let mut control_sender = Some(control_sender);
     let mut tun_send = TunSendBatch::new();
+    let mut capsule_pool = CapsuleSlabPool::new();
     let mut response_capsules = BytesMut::new();
 
     enum Completion {
@@ -333,6 +336,7 @@ pub(super) async fn serve(
                 }
             };
             if packet.len() <= max_ip_packet {
+                capsule_pool.prepare(&mut response_capsules, packet.len().saturating_add(16));
                 capsule_mode.encode_packet(&packet, &mut response_capsules);
             }
             while response_capsules.len() < RESPONSE_BATCH_SIZE {
@@ -344,6 +348,10 @@ pub(super) async fn serve(
                     }
                 };
                 if packet.len() <= max_ip_packet {
+                    if response_capsules.is_empty() {
+                        capsule_pool
+                            .prepare(&mut response_capsules, packet.len().saturating_add(16));
+                    }
                     capsule_mode.encode_packet(&packet, &mut response_capsules);
                 }
             }
@@ -351,7 +359,12 @@ pub(super) async fn serve(
                 continue;
             }
             activity.touch();
-            send_data(&mut send, response_capsules.split().freeze(), false).await?;
+            send_data(
+                &mut send,
+                capsule_pool.take_chunk(&mut response_capsules),
+                false,
+            )
+            .await?;
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())

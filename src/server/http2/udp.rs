@@ -17,6 +17,8 @@ use tracing::{info, warn};
 
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
+#[cfg(target_os = "linux")]
+use super::support::CapsuleSlabPool;
 use super::support::{
     Activity, TunnelMetricsGuard, send_data, send_error_with_proxy_status, until_reset,
     wait_until_idle,
@@ -79,6 +81,37 @@ impl From<std::io::Error> for RelayError {
 impl From<h2::Error> for RelayError {
     fn from(error: h2::Error) -> Self {
         Self::Stream(error)
+    }
+}
+
+enum StagedDatagram {
+    Chunk { start: usize, end: usize },
+    Owned { data: Vec<u8>, offset: usize },
+}
+
+impl StagedDatagram {
+    fn from_cow(chunk: &[u8], payload: Cow<'_, [u8]>, context_len: usize, udp_len: usize) -> Self {
+        match payload {
+            Cow::Borrowed(slice) => {
+                let base = slice.as_ptr() as usize - chunk.as_ptr() as usize;
+                let start = base + context_len;
+                let end = start + udp_len;
+                debug_assert!(end <= chunk.len());
+                Self::Chunk { start, end }
+            }
+            Cow::Owned(data) => Self::Owned {
+                data,
+                offset: context_len,
+            },
+        }
+    }
+
+    #[inline]
+    fn as_slice<'a>(&'a self, chunk: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Chunk { start, end } => &chunk[*start..*end],
+            Self::Owned { data, offset } => &data[*offset..],
+        }
     }
 }
 
@@ -189,15 +222,12 @@ pub(super) async fn serve(
                         max: max_payload,
                     });
                 }
-                let udp_bytes = match payload {
-                    Cow::Borrowed(slice) => chunk.slice_ref(&slice[context_len..]),
-                    Cow::Owned(owned) => {
-                        let mut bytes = Bytes::from(owned);
-                        bytes::Buf::advance(&mut bytes, context_len);
-                        bytes
-                    }
-                };
-                stage.push(udp_bytes);
+                stage.push(StagedDatagram::from_cow(
+                    &chunk,
+                    payload,
+                    context_len,
+                    udp_len,
+                ));
                 Ok(())
             });
             if missing_context {
@@ -217,13 +247,25 @@ pub(super) async fn serve(
                 {
                     use std::os::fd::AsRawFd;
                     let batch_end = (idx + target_udp::TARGET_BATCH_SIZE).min(stage.len());
-                    let batch = &stage[idx..batch_end];
-                    match target_udp::send_mmsg(send_socket.as_raw_fd(), batch, udp_gso) {
+                    let batch_len = batch_end - idx;
+                    let mut batch = [b"".as_slice(); target_udp::TARGET_BATCH_SIZE];
+                    for (dst, staged) in batch[..batch_len].iter_mut().zip(&stage[idx..batch_end]) {
+                        *dst = staged.as_slice(&chunk);
+                    }
+                    match target_udp::send_mmsg(
+                        send_socket.as_raw_fd(),
+                        &batch[..batch_len],
+                        udp_gso,
+                    ) {
                         Ok(sent) => {
                             idx += sent;
-                            if sent < batch.len() {
-                                send_target_datagram(&socket, &stage[idx], &context.metrics)
-                                    .await?;
+                            if sent < batch_len {
+                                send_target_datagram(
+                                    &socket,
+                                    stage[idx].as_slice(&chunk),
+                                    &context.metrics,
+                                )
+                                .await?;
                                 idx += 1;
                             }
                             continue;
@@ -243,7 +285,12 @@ pub(super) async fn serve(
                             continue;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            send_target_datagram(&socket, &stage[idx], &context.metrics).await?;
+                            send_target_datagram(
+                                &socket,
+                                stage[idx].as_slice(&chunk),
+                                &context.metrics,
+                            )
+                            .await?;
                             idx += 1;
                             continue;
                         }
@@ -252,7 +299,8 @@ pub(super) async fn serve(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    send_target_datagram(&socket, &stage[idx], &context.metrics).await?;
+                    send_target_datagram(&socket, stage[idx].as_slice(&chunk), &context.metrics)
+                        .await?;
                     idx += 1;
                 }
             }
@@ -276,6 +324,7 @@ pub(super) async fn serve(
             let (recv_slots, _batch_permit) =
                 plan_recv_batch(max_payload, &context.shared.http2_udp_batch_budget);
             let mut batch = target_udp::TargetRecvBatch::with_slots(max_payload, recv_slots);
+            let mut capsule_pool = CapsuleSlabPool::new();
             let mut capsules = BytesMut::new();
             loop {
                 // Observe error-only readiness too: a connected UDP socket
@@ -315,12 +364,12 @@ pub(super) async fn serve(
                         chunk_bytes += next_bytes;
                         end += 1;
                     }
-                    capsules.reserve(chunk_bytes);
+                    capsule_pool.prepare(&mut capsules, chunk_bytes);
                     for payload in &slots[start..end] {
                         encoder::encode_datagram_context_zero(payload, &mut capsules);
                     }
                     activity.touch();
-                    send_data(&mut send, std::mem::take(&mut capsules).freeze(), false).await?;
+                    send_data(&mut send, capsule_pool.take_chunk(&mut capsules), false).await?;
                     start = end;
                 }
             }
@@ -461,5 +510,60 @@ mod tests {
                 "len={len}"
             );
         }
+    }
+
+    #[test]
+    fn staged_datagram_borrows_chunk_slices_and_handles_split_owned_payloads() {
+        let mut first = BytesMut::new();
+        encoder::encode_datagram_context_zero(b"hello", &mut first);
+        encoder::encode_datagram_context_zero(b"", &mut first);
+        let first_chunk = first.freeze();
+
+        let mut split = BytesMut::new();
+        encoder::encode_datagram_context_zero(b"split-datagram", &mut split);
+        let split_chunk = split.freeze();
+        let head = split_chunk.slice(..4);
+        let tail = split_chunk.slice(4..);
+
+        let mut decoder = DatagramCapsules::new(MAX_UDP_PAYLOAD + 8);
+        let mut decoded_first = Vec::new();
+        decoder
+            .decode_cow_with(&first_chunk, |_, payload| {
+                let (context_id, context_len) = varint::decode(payload.as_ref()).unwrap();
+                assert_eq!(context_id, 0);
+                let udp_len = payload.len() - context_len;
+                decoded_first.push(StagedDatagram::from_cow(
+                    &first_chunk,
+                    payload,
+                    context_len,
+                    udp_len,
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(decoded_first.len(), 2);
+        assert_eq!(decoded_first[0].as_slice(&first_chunk), b"hello");
+        assert_eq!(decoded_first[1].as_slice(&first_chunk), b"");
+
+        let mut decoded_split = Vec::new();
+        decoder
+            .decode_cow_with(&head, |_, _| unreachable!("head is incomplete"))
+            .unwrap();
+        decoder
+            .decode_cow_with(&tail, |_, payload| {
+                let (context_id, context_len) = varint::decode(payload.as_ref()).unwrap();
+                assert_eq!(context_id, 0);
+                let udp_len = payload.len() - context_len;
+                decoded_split.push(StagedDatagram::from_cow(
+                    &tail,
+                    payload,
+                    context_len,
+                    udp_len,
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(decoded_split.len(), 1);
+        assert_eq!(decoded_split[0].as_slice(&tail), b"split-datagram");
     }
 }
