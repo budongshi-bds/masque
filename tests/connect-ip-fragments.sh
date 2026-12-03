@@ -16,4 +16,6 @@ for offload in 0 1; do
     done
     unshare --net -- env MASQUE_TEST_NETNS=1 MASQUE_IP_TEST_TUN_OFFLOAD="$offload" \
         bash "$0" --inside "$bin/client_cert_connect_ip" ip_fragments::io_uring_connect_ip_roundtrip
+    unshare --net -- env MASQUE_TEST_NETNS=1 MASQUE_IP_TEST_TUN_OFFLOAD="$offload" \
+        bash "$0" --inside "$bin/client_cert_connect_ip" ip_fragments::io_uring_startup_fallback_keeps_single_tun_reader_and_forwards
 done

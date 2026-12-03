@@ -42,6 +42,8 @@ pub(super) struct Shard {
     pub(super) auth_rx: mpsc::Receiver<AuthOutcome>,
     #[cfg(target_os = "linux")]
     pub(super) wake: Option<Arc<crate::net::quic_uring::ShardWake>>,
+    #[cfg(target_os = "linux")]
+    pub(super) force_io_uring_init_failure: bool,
     /// Connections with work pending in the current event-loop round.
     pub(super) dirty: DirtySet,
     /// Connections ordered by their next QUIC or pacing deadline.
@@ -218,6 +220,8 @@ impl Shard {
             auth_rx,
             #[cfg(target_os = "linux")]
             wake,
+            #[cfg(target_os = "linux")]
+            force_io_uring_init_failure: false,
             dirty: DirtySet::default(),
             timers: TimerQueue::default(),
             stream_work: Vec::new(),
@@ -261,6 +265,7 @@ impl Shard {
         } else {
             None
         };
+        let _tun_reader = tun_device.as_ref().map(|_| self.shared.enter_tun_reader());
 
         let mut tun_batches = Vec::new();
         if tun_device.is_some() {
@@ -277,6 +282,7 @@ impl Shard {
         let mut applied_roster_generation = self.shared.clients.generation();
         let mut serviced: Vec<u64> = Vec::new();
         let mut deadline_timer = DeadlineTimer::new();
+        self.shared.record_shard_started();
 
         loop {
             self.dirty.end_round();
@@ -723,13 +729,21 @@ impl Shard {
             .spawn(move || {
                 // `IORING_SETUP_SINGLE_ISSUER` binds to the OS thread that creates
                 // and submits on the ring, so `ShardUring::try_new` must run here.
-                let uring = match ShardUring::try_new(
-                    std_socket.as_raw_fd(),
-                    Arc::clone(&thread_wake),
-                    self.max_datagram_size,
-                    udp_gro,
-                    udp_gso,
-                ) {
+                let uring_result = if self.force_io_uring_init_failure {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "forced io_uring startup failure for test",
+                    ))
+                } else {
+                    ShardUring::try_new(
+                        std_socket.as_raw_fd(),
+                        Arc::clone(&thread_wake),
+                        self.max_datagram_size,
+                        udp_gro,
+                        udp_gso,
+                    )
+                };
+                let uring = match uring_result {
                     Ok(uring) => uring,
                     Err(error) => {
                         let _ = startup_tx.send(UringStartup::Fallback {
@@ -779,6 +793,7 @@ impl Shard {
                     reuseport_cid_steering,
                 )?;
                 shard.socket = Some(socket);
+                shard.metrics.set_io_uring_active(false);
                 shard.run_tokio(shutdown).await
             }
             Ok(UringStartup::Ready) => {
@@ -841,6 +856,8 @@ impl Shard {
             tun = self.shared.tun.is_some(),
             "shard io_uring active"
         );
+        self.metrics.set_io_uring_active(true);
+        self.shared.record_shard_started();
 
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut tun_send = TunSendBatch::new();
@@ -1149,9 +1166,8 @@ impl Shard {
                 self.finish_capsule_bodies(&serviced);
                 if let Some(tun) = &self.shared.tun
                     && !tun_send.is_empty()
-                    && let Err(e) = tun.try_send_batch(&mut tun_send)
                 {
-                    debug!(%e, "TUN batch write failed");
+                    shard_datagrams::flush_tun_send_nonblocking(tun, &mut tun_send, &self.metrics);
                 }
             }
 

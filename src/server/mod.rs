@@ -23,7 +23,7 @@ mod validation;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use std::sync::{Mutex, RwLock};
@@ -543,6 +543,9 @@ impl Server {
             ),
             tun,
             dedicated_tun_dispatcher,
+            tun_readers_active: AtomicUsize::new(0),
+            tun_readers_peak: AtomicUsize::new(0),
+            started_shards: AtomicUsize::new(0),
             forward_tx,
             forward_slots,
             tun_tx,
@@ -714,6 +717,27 @@ impl Server {
         self.observability
             .as_ref()
             .and_then(|server| server.local_addr().ok())
+    }
+
+    /// Observe shard startup and concurrent TUN readers in integration tests.
+    #[doc(hidden)]
+    pub fn runtime_handle_for_test(&self) -> ServerRuntimeHandle {
+        ServerRuntimeHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Force `io_uring` initialization to fall back to Tokio at shard startup
+    /// in integration tests (`None` targets every shard, `Some(index)` targets
+    /// one shard).
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn force_io_uring_fallback_for_test(&mut self, shard_index: Option<usize>) {
+        for shard in &mut self.shards {
+            if shard_index.is_none_or(|target| shard.index == target) {
+                shard.force_io_uring_init_failure = true;
+            }
+        }
     }
 
     /// Run every shard until they all stop.
@@ -988,6 +1012,18 @@ fn uses_dedicated_tun_dispatcher(
     has_tun && (http3_shards == 0 || any_io_uring_shard)
 }
 
+/// Whether this kernel supports the dedicated Linux `io_uring` shard loop.
+pub fn io_uring_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::net::quic_uring::is_supported()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Recommend Tokio worker threads to avoid oversubscribing cores when
 /// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively
 /// (while retaining at least one Tokio worker for background tasks and any
@@ -1158,6 +1194,12 @@ struct Shared {
     /// (HTTP/2-only deployments or Linux `io_uring` HTTP/3 shards, preserved
     /// even if an `io_uring` shard falls back to Tokio at runtime).
     dedicated_tun_dispatcher: bool,
+    /// Number of TUN read loops currently active in this server instance.
+    tun_readers_active: AtomicUsize,
+    /// Peak concurrent TUN read loops observed over this server's lifetime.
+    tun_readers_peak: AtomicUsize,
+    /// Number of HTTP/3 shards that finished backend startup and entered their loop.
+    started_shards: AtomicUsize,
     /// Inbox per shard for packets forwarded after a migration.
     forward_tx: Vec<WakeSender<ForwardedPacketBatch>>,
     /// Packet-count permits for each forward inbox. Batching changes the
@@ -1233,5 +1275,51 @@ impl Shared {
         {
             metrics.record_tun_queue_drop(packets);
         }
+    }
+
+    pub(super) fn enter_tun_reader(self: &Arc<Self>) -> TunReaderGuard {
+        let active = self.tun_readers_active.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tun_readers_peak.fetch_max(active, Ordering::AcqRel);
+        debug_assert_eq!(active, 1, "more than one TUN reader active concurrently");
+        TunReaderGuard {
+            shared: Arc::clone(self),
+        }
+    }
+
+    pub(super) fn record_shard_started(&self) {
+        self.started_shards.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(super) struct TunReaderGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for TunReaderGuard {
+    fn drop(&mut self) {
+        self.shared
+            .tun_readers_active
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Test-only handle for observing shard startup and concurrent TUN readers.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ServerRuntimeHandle {
+    shared: Arc<Shared>,
+}
+
+impl ServerRuntimeHandle {
+    pub fn active_tun_readers(&self) -> usize {
+        self.shared.tun_readers_active.load(Ordering::Acquire)
+    }
+
+    pub fn peak_tun_readers(&self) -> usize {
+        self.shared.tun_readers_peak.load(Ordering::Acquire)
+    }
+
+    pub fn started_shards(&self) -> usize {
+        self.shared.started_shards.load(Ordering::Acquire)
     }
 }

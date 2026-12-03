@@ -20,9 +20,34 @@ pub(crate) fn advance_datagram_payload(mut wire: Bytes, payload_offset: usize) -
     wire
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn record_tun_write_outcome(
+    result: std::io::Result<crate::tun::TunWriteOutcome>,
+    metrics: &ShardMetrics,
+) {
+    match result {
+        Ok(crate::tun::TunWriteOutcome::Written(_)) => {}
+        Ok(crate::tun::TunWriteOutcome::Backpressured) => {
+            metrics.record_tun_write_backpressure_batch();
+            debug!("TUN batch write encountered WouldBlock backpressure");
+        }
+        Err(error) => debug!(%error, "TUN batch write failed"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn flush_tun_send_nonblocking(
+    tun: &TunManager,
+    tun_send: &mut TunSendBatch,
+    metrics: &ShardMetrics,
+) {
+    record_tun_write_outcome(tun.try_send_batch(tun_send), metrics);
+}
+
 #[cfg(target_os = "linux")]
 fn stage_validated_ip_to_tun(
     shared: &Shared,
+    metrics: &ShardMetrics,
     tunnel: &mut IpTunnel,
     payload: &[u8],
     stream_id: u64,
@@ -40,10 +65,8 @@ fn stage_validated_ip_to_tun(
     }
     tunnel.last_activity = now;
     if let Some(tun) = &shared.tun {
-        if tun_send.is_full()
-            && let Err(e) = tun.try_send_batch(tun_send)
-        {
-            debug!(%e, "TUN batch write failed");
+        if tun_send.is_full() {
+            flush_tun_send_nonblocking(tun, tun_send, metrics);
         }
         tun_send.push(payload);
     }
@@ -432,6 +455,7 @@ impl Shard {
                             let tunnel = client.streams.ip_at_mut(row_index);
                             stage_validated_ip_to_tun(
                                 &self.shared,
+                                &self.metrics,
                                 tunnel,
                                 payload,
                                 stream_id,
@@ -470,6 +494,7 @@ impl Shard {
                     if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
                         stage_validated_ip_to_tun(
                             &self.shared,
+                            &self.metrics,
                             tunnel,
                             payload,
                             stream_id,
@@ -809,5 +834,33 @@ mod tests {
         let advanced = advance_datagram_payload(wire, 2);
         assert_eq!(&advanced[..], &[0xaa, 0xbb, 0xcc]);
         assert_eq!(advanced.as_ptr(), base_ptr.wrapping_add(2));
+    }
+
+    #[test]
+    fn record_tun_write_outcome_counts_backpressure_batches_without_packet_drops() {
+        let metrics = Metrics::new(true);
+        let shard = metrics
+            .register_listener(
+                "127.0.0.1:10000".parse().unwrap(),
+                "http3",
+                "none",
+                1,
+                false,
+                false,
+            )
+            .remove(0);
+
+        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Written(1280)), &shard);
+        record_tun_write_outcome(
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            &shard,
+        );
+        let before = metrics.render();
+        assert!(before.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 0\n"));
+
+        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Backpressured), &shard);
+        let after = metrics.render();
+        assert!(after.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 1\n"));
+        assert!(after.contains("masque_packets_dropped_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\",reason=\"tun_queue\"} 0\n"));
     }
 }

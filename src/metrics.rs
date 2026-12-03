@@ -417,6 +417,15 @@ impl ListenerMetrics {
             )
         )
         .unwrap();
+        writeln!(
+            out,
+            "masque_quic_io_uring_shards{{{label}}} {}",
+            self.shards
+                .iter()
+                .filter(|shard| shard.quic_io_uring_active.load(RELAXED))
+                .count()
+        )
+        .unwrap();
         for (index, shard) in self.shards.iter().enumerate() {
             for (direction, bytes) in [
                 ("receive", shard.quic_udp_recv_buffer_bytes.load(RELAXED)),
@@ -578,6 +587,9 @@ impl ListenerMetrics {
             ("masque_tcp_relay_bytes_total", |shard| {
                 &shard.tcp_relay_bytes
             }),
+            ("masque_tun_write_backpressure_batches_total", |shard| {
+                &shard.tun_write_backpressure_batches
+            }),
         ] {
             render_value(out, name, label, self.sum(field));
         }
@@ -675,6 +687,7 @@ macro_rules! define_shard_metrics {
             last_heartbeat_millis: CachePadded<AtomicU64>,
             quic_udp_gso_enabled: AtomicBool,
             quic_udp_gro_enabled: AtomicBool,
+            quic_io_uring_active: AtomicBool,
             tunnels_active: [AtomicU64; 3],
             tunnels_active_max: [AtomicU64; 3],
             $( $local: AtomicU64, )*
@@ -688,6 +701,7 @@ macro_rules! define_shard_metrics {
                     last_heartbeat_millis: CachePadded::new(AtomicU64::new(now_millis)),
                     quic_udp_gso_enabled: AtomicBool::new(udp_gso),
                     quic_udp_gro_enabled: AtomicBool::new(udp_gro),
+                    quic_io_uring_active: AtomicBool::new(false),
                     tunnels_active: std::array::from_fn(|_| AtomicU64::new(0)),
                     tunnels_active_max: std::array::from_fn(|_| AtomicU64::new(0)),
                     $( $local: AtomicU64::new(0), )*
@@ -728,6 +742,7 @@ define_shard_metrics! {
         tcp_relay_batches,
         tcp_relay_events,
         tcp_relay_bytes,
+        tun_write_backpressure_batches,
         dropped_datagram_queue,
         dropped_udp_quic_oversize,
         dropped_udp_target_send_oversize,
@@ -760,6 +775,12 @@ impl ShardMetrics {
     pub(crate) fn set_udp_offload_state(&self, udp_gso: bool, udp_gro: bool) {
         self.quic_udp_gso_enabled.store(udp_gso, RELAXED);
         self.quic_udp_gro_enabled.store(udp_gro, RELAXED);
+    }
+
+    /// Record whether this shard is running on the Linux `io_uring` loop.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn set_io_uring_active(&self, active: bool) {
+        self.quic_io_uring_active.store(active, RELAXED);
     }
 
     /// Publish getsockopt readback once at startup, outside the packet path.
@@ -1012,6 +1033,14 @@ impl ShardMetrics {
         }
         self.dropped_tun_queue.fetch_add(packets as u64, RELAXED);
     }
+
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn record_tun_write_backpressure_batch(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.tun_write_backpressure_batches.fetch_add(1, RELAXED);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1112,6 +1141,11 @@ const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
         "gauge"
     ),
     (
+        "masque_quic_io_uring_shards",
+        "HTTP/3 shards currently running the Linux io_uring event loop.",
+        "gauge"
+    ),
+    (
         "masque_quic_udp_socket_buffer_bytes",
         "QUIC shard socket buffer size reported by the OS, including Linux's doubled accounting allowance.",
         "gauge"
@@ -1199,6 +1233,11 @@ const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
     (
         "masque_quic_send_bytes_total",
         "QUIC UDP bytes sent to the network.",
+        "counter"
+    ),
+    (
+        "masque_tun_write_backpressure_batches_total",
+        "Non-blocking TUN write batches that encountered WouldBlock backpressure.",
         "counter"
     ),
     (
@@ -1426,6 +1465,31 @@ mod tests {
                 "masque_quic_udp_gso_enabled{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 0"
             )
         );
+        assert!(after_fallback.contains(
+            "masque_quic_io_uring_shards{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 0"
+        ));
+
+        listener.set_io_uring_active(true);
+        assert!(metrics.render().contains(
+            "masque_quic_io_uring_shards{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 1"
+        ));
+        shards[1].set_io_uring_active(true);
+        assert!(metrics.render().contains(
+            "masque_quic_io_uring_shards{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 2"
+        ));
+        listener.set_io_uring_active(false);
+        assert!(metrics.render().contains(
+            "masque_quic_io_uring_shards{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 1"
+        ));
+
+        listener.record_tun_write_backpressure_batch();
+        let after_backpressure = metrics.render();
+        assert!(after_backpressure.contains(
+            "masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\"} 1"
+        ));
+        assert!(after_backpressure.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"tun_queue\"} 0"
+        ));
     }
 
     #[test]
@@ -1468,6 +1532,7 @@ mod tests {
         shard.record_receive_batch(8, 9600);
         shard.record_send_batch(8, 9600);
         shard.record_tcp_relay_batch(4, 256 * 1024);
+        shard.record_tun_write_backpressure_batch();
         shard.connection_rejected_source_limit();
         shard.record_quic_retries_sent(2);
         shard.record_quic_retry_invalid();
@@ -1481,6 +1546,7 @@ mod tests {
         assert_eq!(shard.quic_receive_packets.load(RELAXED), 0);
         assert_eq!(shard.quic_send_packets.load(RELAXED), 0);
         assert_eq!(shard.tcp_relay_events.load(RELAXED), 0);
+        assert_eq!(shard.tun_write_backpressure_batches.load(RELAXED), 0);
         assert_eq!(shard.connections_rejected_source_limit.load(RELAXED), 0);
         assert_eq!(shard.quic_retries_sent.load(RELAXED), 0);
         assert_eq!(shard.quic_retries_invalid.load(RELAXED), 0);

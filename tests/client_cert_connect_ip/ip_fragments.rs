@@ -213,7 +213,12 @@ fn recv_tun_reply(
     panic!("TUN reply did not reach client within deadline (native={native})");
 }
 
-fn run_connect_ip_roundtrip(enable_io_uring: bool, tun_name: &str) {
+fn run_connect_ip_roundtrip(
+    enable_io_uring: bool,
+    tun_name: &str,
+    force_fallback: Option<Option<usize>>,
+    expected_io_uring_shards: usize,
+) {
     let dir = TempDir::new("connect-ip-roundtrip");
     let key = p256_key();
     let (cert, key) = write_pem(dir.path(), "server", &key, &self_signed(&key, None));
@@ -221,10 +226,40 @@ fn run_connect_ip_roundtrip(enable_io_uring: bool, tun_name: &str) {
     config.listeners[0].auth.enabled = false;
     config.listeners[0].shards = 2;
     config.quic.enable_io_uring = enable_io_uring;
+    config.observability.listen_addr = Some(ephemeral_addr());
     fragments::configure(&mut config);
     config.ip_proxy.tun_name = tun_name.to_string();
 
-    let server = spawn_server(config);
+    let server = match force_fallback {
+        Some(shard_index) => spawn_server_with_uring_fallback(config, shard_index),
+        None => spawn_server_with_observability(config),
+    };
+    let runtime = server.runtime().clone();
+    let observability = server.observability().unwrap();
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.started_shards() < 2 || runtime.active_tun_readers() != 1 {
+        assert!(
+            runtime.peak_tun_readers() <= 1,
+            "multiple TUN readers observed during startup (peak={})",
+            runtime.peak_tun_readers()
+        );
+        assert!(
+            Instant::now() < start_deadline,
+            "shards did not finish startup (started={}, active_tun_readers={})",
+            runtime.started_shards(),
+            runtime.active_tun_readers()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let startup_metrics = scrape_metrics(observability);
+    assert_eq!(
+        metric_total(&startup_metrics, "masque_quic_io_uring_shards{"),
+        expected_io_uring_shards as u64,
+        "unexpected active io_uring shard count (enable_io_uring={enable_io_uring}, force_fallback={force_fallback:?}):\n{startup_metrics}"
+    );
+    assert_eq!(runtime.active_tun_readers(), 1);
+    assert_eq!(runtime.peak_tun_readers(), 1);
+
     let peer = server.addr();
     let target_ip: Ipv6Addr = fragments::TARGET.parse().unwrap();
     let target = UdpSocket::bind((target_ip, 0)).unwrap();
@@ -298,11 +333,40 @@ fn run_connect_ip_roundtrip(enable_io_uring: bool, tun_name: &str) {
         target.send_to(pong, client_peer).unwrap();
         recv_tun_reply(&mut client, stream, native, target_port, client_port, pong);
     }
+
+    let steady_metrics = scrape_metrics(observability);
+    assert_eq!(
+        metric_total(&steady_metrics, "masque_quic_io_uring_shards{"),
+        expected_io_uring_shards as u64
+    );
+    assert_eq!(runtime.active_tun_readers(), 1);
+    assert_eq!(runtime.peak_tun_readers(), 1);
+
+    drop(server);
+    assert_eq!(runtime.active_tun_readers(), 0);
+    assert_eq!(runtime.peak_tun_readers(), 1);
 }
 
 #[test]
 #[ignore = "requires an isolated Linux network namespace and TUN; run tests/connect-ip-fragments.sh"]
 fn io_uring_connect_ip_roundtrip() {
-    run_connect_ip_roundtrip(true, "masque0");
-    run_connect_ip_roundtrip(false, "masque1");
+    let expected_uring = if masque::server::io_uring_supported() {
+        2
+    } else {
+        0
+    };
+    run_connect_ip_roundtrip(true, "masque0", None, expected_uring);
+    run_connect_ip_roundtrip(false, "masque1", None, 0);
+}
+
+#[test]
+#[ignore = "requires an isolated Linux network namespace and TUN; run tests/connect-ip-fragments.sh"]
+fn io_uring_startup_fallback_keeps_single_tun_reader_and_forwards() {
+    run_connect_ip_roundtrip(true, "masque0", Some(None), 0);
+    let expected_partial = if masque::server::io_uring_supported() {
+        1
+    } else {
+        0
+    };
+    run_connect_ip_roundtrip(true, "masque1", Some(Some(0)), expected_partial);
 }

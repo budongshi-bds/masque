@@ -140,6 +140,29 @@ impl Default for TunSendBatch {
     }
 }
 
+/// Result of a non-blocking batched TUN write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunWriteOutcome {
+    /// Every staged buffer in the batch was written.
+    Written(usize),
+    /// At least one write returned `WouldBlock`; earlier buffers in the batch
+    /// may still have been written.
+    Backpressured,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn classify_nonblocking_write_result(
+    result: std::io::Result<usize>,
+) -> std::io::Result<TunWriteOutcome> {
+    match result {
+        Ok(written) => Ok(TunWriteOutcome::Written(written)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Ok(TunWriteOutcome::Backpressured)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Wraps the async TUN device with server-specific configuration.
 pub struct TunManager {
     device: Arc<AsyncDevice>,
@@ -208,7 +231,10 @@ impl TunManager {
     pub async fn send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<usize> {
         #[cfg(not(target_os = "linux"))]
         {
-            self.try_send_batch(batch)
+            match self.try_send_batch(batch)? {
+                TunWriteOutcome::Written(written) => Ok(written),
+                TunWriteOutcome::Backpressured => Ok(0),
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -226,41 +252,50 @@ impl TunManager {
     }
 
     /// Non-blocking batched write for dedicated synchronous event loops (such as
-    /// Linux `io_uring` shard threads). `WouldBlock` drops the batch cleanly so
-    /// the shard loop never stalls on TUN backpressure. The batch is left empty.
-    pub fn try_send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<usize> {
+    /// Linux `io_uring` shard threads). `WouldBlock` drops remaining buffered
+    /// writes cleanly so the shard loop never stalls on TUN backpressure. The
+    /// batch is left empty.
+    pub fn try_send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<TunWriteOutcome> {
         if batch.used == 0 {
-            return Ok(0);
+            return Ok(TunWriteOutcome::Written(0));
         }
 
         let result = {
             #[cfg(target_os = "linux")]
             {
                 let packets = &mut batch.packets[..batch.used];
-                match std::ops::Deref::deref(self.device.as_ref()).send_multiple(
-                    &mut batch.gro_table,
-                    packets,
-                    TUN_SEND_OFFSET,
-                ) {
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
-                    other => other,
-                }
+                classify_nonblocking_write_result(
+                    std::ops::Deref::deref(self.device.as_ref()).send_multiple(
+                        &mut batch.gro_table,
+                        packets,
+                        TUN_SEND_OFFSET,
+                    ),
+                )
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let mut total = 0;
-                let mut result = Ok(0);
+                let mut backpressured = false;
+                let mut result = Ok(());
                 for packet in batch.packets[..batch.used].iter() {
                     match self.device.try_send(&packet[TUN_SEND_OFFSET..]) {
                         Ok(written) => total += written,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            backpressured = true;
+                        }
                         Err(error) => {
                             result = Err(error);
                             break;
                         }
                     }
                 }
-                result.map(|_: usize| total)
+                result.map(|()| {
+                    if backpressured {
+                        TunWriteOutcome::Backpressured
+                    } else {
+                        TunWriteOutcome::Written(total)
+                    }
+                })
             }
         };
 
@@ -276,5 +311,30 @@ impl TunManager {
     /// Get a clone of the underlying device Arc (for use in separate tasks).
     pub fn device(&self) -> Arc<AsyncDevice> {
         Arc::clone(&self.device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_nonblocking_write_result_distinguishes_would_block_from_errors() {
+        assert_eq!(
+            classify_nonblocking_write_result(Ok(128)).unwrap(),
+            TunWriteOutcome::Written(128)
+        );
+        assert_eq!(
+            classify_nonblocking_write_result(Err(std::io::Error::from(
+                std::io::ErrorKind::WouldBlock
+            )))
+            .unwrap(),
+            TunWriteOutcome::Backpressured
+        );
+        let err = classify_nonblocking_write_result(Err(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        )))
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

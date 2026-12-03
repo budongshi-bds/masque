@@ -347,6 +347,7 @@ pub(super) async fn run_tun_dispatcher(
     let mut routing_snapshot = RoutingSnapshot::default();
     let mut pending = Vec::new();
     pending.resize_with(shared.tun_tx.len(), PendingTunBatch::default);
+    let _tun_reader = shared.enter_tun_reader();
 
     loop {
         let received = tokio::select! {
