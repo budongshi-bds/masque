@@ -18,6 +18,11 @@ pre-1.0.
   `masque_tun_write_backpressure_batches_total` Prometheus metrics to report
   the active HTTP/3 event-loop backend and non-blocking TUN write backpressure.
 
+### Fixed
+
+- Release the Linux `io_uring` listener registration after draining so a
+  restarted server can bind the same HTTP/3 port immediately.
+
 ## 0.1.4 - 2026-12-03
 
 ### Added

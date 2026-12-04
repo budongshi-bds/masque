@@ -2117,6 +2117,15 @@ impl Drop for ShardUring {
         // timeout or unregister failure, retain the kernel-visible allocations
         // because closing the ring would leave no way to observe retirement.
         let submitter = self.ring.submitter();
+        // Drop the ring's reference to the listening socket before returning
+        // so the next server can bind the same address immediately. Only
+        // unregister after retirement because it can wait on fixed-file users.
+        if self.fixed_files
+            && outstanding.all_retired()
+            && let Err(error) = submitter.unregister_files()
+        {
+            warn!(%error, "could not unregister io_uring fixed files");
+        }
         let quic_unregistered =
             outstanding.all_retired() && submitter.unregister_buf_ring(QUIC_RECV_BGID).is_ok();
         let target_unregistered =
