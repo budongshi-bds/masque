@@ -9,13 +9,67 @@ use super::*;
 use crate::connection::EarlyUdpDatagramResult;
 use crate::datagram;
 use crate::routing::RouteTarget;
-use crate::server::tun_dispatch::relay_http2_tun_packet;
+use crate::server::tun_dispatch::{
+    flush_pending_tun_batches, relay_http2_tun_packet, stage_forwarded_tun_packet,
+};
 use crate::tunnel::udp::UdpTunnel;
 
 #[inline]
 pub(crate) fn advance_datagram_payload(mut wire: Bytes, payload_offset: usize) -> Bytes {
     bytes::Buf::advance(&mut wire, payload_offset);
     wire
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn record_tun_write_outcome(
+    result: std::io::Result<crate::tun::TunWriteOutcome>,
+    metrics: &ShardMetrics,
+) {
+    match result {
+        Ok(crate::tun::TunWriteOutcome::Written(_)) => {}
+        Ok(crate::tun::TunWriteOutcome::Backpressured(_)) => {
+            metrics.record_tun_write_backpressure_batch();
+            debug!("TUN batch write encountered WouldBlock backpressure");
+        }
+        Err(error) => debug!(%error, "TUN batch write failed"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn flush_tun_send_nonblocking(
+    tun: &TunManager,
+    tun_send: &mut TunSendBatch,
+    metrics: &ShardMetrics,
+) {
+    record_tun_write_outcome(tun.try_send_batch(tun_send), metrics);
+}
+
+#[cfg(target_os = "linux")]
+fn stage_validated_ip_to_tun(
+    shared: &Shared,
+    metrics: &ShardMetrics,
+    tunnel: &mut IpTunnel,
+    payload: &[u8],
+    stream_id: u64,
+    now: Instant,
+    tun_send: &mut TunSendBatch,
+) {
+    if !super::tun_dispatch::validate_client_ip_packet(
+        payload,
+        &tunnel.assigned_addrs,
+        &shared.ip_policy,
+        stream_id,
+        "http3",
+    ) {
+        return;
+    }
+    tunnel.last_activity = now;
+    if let Some(tun) = &shared.tun {
+        if tun_send.is_full() {
+            flush_tun_send_nonblocking(tun, tun_send, metrics);
+        }
+        tun_send.push(payload);
+    }
 }
 
 impl Shard {
@@ -284,7 +338,7 @@ impl Shard {
     }
 
     /// Relay QUIC DATAGRAMs and HTTP Capsules from clients to target UDP sockets
-    /// using `io_uring` `TargetSendPool` submissions.
+    /// and the TUN device using `io_uring` `TargetSendPool` submissions.
     #[cfg(target_os = "linux")]
     pub(super) fn relay_client_datagrams_uring(
         &mut self,
@@ -292,6 +346,7 @@ impl Shard {
         uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
         stage_buf: &mut Vec<Bytes>,
+        tun_send: &mut TunSendBatch,
     ) {
         let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
 
@@ -398,15 +453,15 @@ impl Shard {
                         NativeDatagramRoute::Ip(row_index) => {
                             let payload = &wire[payload_offset..];
                             let tunnel = client.streams.ip_at_mut(row_index);
-                            if super::tun_dispatch::validate_client_ip_packet(
+                            stage_validated_ip_to_tun(
+                                &self.shared,
+                                &self.metrics,
+                                tunnel,
                                 payload,
-                                &tunnel.assigned_addrs,
-                                &self.shared.ip_policy,
                                 stream_id,
-                                "http3",
-                            ) {
-                                tunnel.last_activity = now;
-                            }
+                                now,
+                                tun_send,
+                            );
                             continue;
                         }
                         NativeDatagramRoute::Pending => {}
@@ -437,15 +492,15 @@ impl Shard {
 
                     let payload = &wire[payload_offset..];
                     if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                        if super::tun_dispatch::validate_client_ip_packet(
+                        stage_validated_ip_to_tun(
+                            &self.shared,
+                            &self.metrics,
+                            tunnel,
                             payload,
-                            &tunnel.assigned_addrs,
-                            &self.shared.ip_policy,
                             stream_id,
-                            "http3",
-                        ) {
-                            tunnel.last_activity = now;
-                        }
+                            now,
+                            tun_send,
+                        );
                         continue;
                     }
                 }
@@ -621,40 +676,20 @@ impl Shard {
                 RouteTarget::Http3 { owner, shard } if shard == self.index => {
                     self.relay_local_tun_packet(owner, packet, now);
                 }
-                RouteTarget::Http3 { owner, shard } => {
-                    let Ok(permit) = Arc::clone(&self.shared.tun_slots[shard]).try_acquire_owned()
-                    else {
-                        self.shared.record_tun_queue_drop(shard, 1);
-                        continue;
-                    };
-                    let pending = &mut pending[shard];
-                    if let Some(slots) = &mut pending.slots {
-                        slots.merge(permit);
-                    } else {
-                        pending.slots = Some(permit);
-                    }
-                    pending
-                        .packets
-                        .push((owner, Bytes::copy_from_slice(packet)));
-                }
+                RouteTarget::Http3 { owner, shard } => stage_forwarded_tun_packet(
+                    &self.shared.tun_slots,
+                    shard,
+                    owner,
+                    packet,
+                    pending,
+                    |dropped_shard, count| self.shared.record_tun_queue_drop(dropped_shard, count),
+                ),
                 RouteTarget::Http2 { route, .. } => relay_http2_tun_packet(&route, packet),
             }
         }
-        for (shard, pending) in pending.iter_mut().enumerate() {
-            if let Some(slots) = pending.slots.take() {
-                let packets = std::mem::take(&mut pending.packets).into_iter();
-                let count = packets.len();
-                if self.shared.tun_tx[shard]
-                    .try_send(ForwardedTunBatch {
-                        packets,
-                        _slots: slots,
-                    })
-                    .is_err()
-                {
-                    self.shared.record_tun_queue_drop(shard, count);
-                }
-            }
-        }
+        flush_pending_tun_batches(&self.shared.tun_tx, pending, |dropped_shard, count| {
+            self.shared.record_tun_queue_drop(dropped_shard, count);
+        });
     }
 
     /// Drain no more than one device batch worth of packets per loop round.
@@ -799,5 +834,33 @@ mod tests {
         let advanced = advance_datagram_payload(wire, 2);
         assert_eq!(&advanced[..], &[0xaa, 0xbb, 0xcc]);
         assert_eq!(advanced.as_ptr(), base_ptr.wrapping_add(2));
+    }
+
+    #[test]
+    fn record_tun_write_outcome_counts_backpressure_batches_without_packet_drops() {
+        let metrics = Metrics::new(true);
+        let shard = metrics
+            .register_listener(
+                "127.0.0.1:10000".parse().unwrap(),
+                "http3",
+                "none",
+                1,
+                false,
+                false,
+            )
+            .remove(0);
+
+        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Written(1280)), &shard);
+        record_tun_write_outcome(
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            &shard,
+        );
+        let before = metrics.render();
+        assert!(before.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 0\n"));
+
+        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Backpressured(0)), &shard);
+        let after = metrics.render();
+        assert!(after.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 1\n"));
+        assert!(after.contains("masque_packets_dropped_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\",reason=\"tun_queue\"} 0\n"));
     }
 }

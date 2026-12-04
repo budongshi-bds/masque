@@ -168,6 +168,7 @@ fn server_config(
 struct RunningServer {
     addrs: Vec<SocketAddr>,
     observability: Option<SocketAddr>,
+    runtime: masque::server::ServerRuntimeHandle,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -183,6 +184,11 @@ impl RunningServer {
 
     fn observability(&self) -> Option<SocketAddr> {
         self.observability
+    }
+
+    #[allow(dead_code)]
+    fn runtime(&self) -> &masque::server::ServerRuntimeHandle {
+        &self.runtime
     }
 }
 
@@ -203,6 +209,23 @@ fn spawn_server(config: ServerConfig) -> RunningServer {
 }
 
 fn spawn_server_with_observability(config: ServerConfig) -> RunningServer {
+    spawn_server_configured(config, None)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_server_with_uring_fallback(
+    config: ServerConfig,
+    shard_index: Option<usize>,
+) -> RunningServer {
+    spawn_server_configured(config, Some(shard_index))
+}
+
+fn spawn_server_configured(
+    config: ServerConfig,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] force_fallback: Option<
+        Option<usize>,
+    >,
+) -> RunningServer {
     let (bound_tx, bound_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -217,8 +240,17 @@ fn spawn_server_with_observability(config: ServerConfig) -> RunningServer {
         runtime.block_on(async move {
             match Server::bind(config).await {
                 Ok(mut server) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(shard_index) = force_fallback {
+                        server.force_io_uring_fallback_for_test(shard_index);
+                    }
+                    let runtime_handle = server.runtime_handle_for_test();
                     if bound_tx
-                        .send((server.listen_addrs(), server.observability_addr()))
+                        .send((
+                            server.listen_addrs(),
+                            server.observability_addr(),
+                            runtime_handle,
+                        ))
                         .is_err()
                     {
                         return;
@@ -233,12 +265,13 @@ fn spawn_server_with_observability(config: ServerConfig) -> RunningServer {
         });
     });
 
-    let (addrs, observability) = bound_rx
+    let (addrs, observability, runtime) = bound_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("server did not report its listen addresses");
     RunningServer {
         addrs,
         observability,
+        runtime,
         stop: Some(stop_tx),
         thread: Some(thread),
     }
@@ -1002,7 +1035,10 @@ fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> Runnin
             let mut server = Server::bind_with_reload(config, Some(reload_path))
                 .await
                 .expect("server failed to bind");
-            if bound_tx.send(server.listen_addrs()).is_err() {
+            if bound_tx
+                .send((server.listen_addrs(), server.runtime_handle_for_test()))
+                .is_err()
+            {
                 return;
             }
             tokio::select! {
@@ -1012,7 +1048,7 @@ fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> Runnin
         });
     });
 
-    let addrs = bound_rx
+    let (addrs, runtime) = bound_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("server did not report its listen addresses");
     // Bound is not the same as ready to reload: `run` installs the SIGHUP
@@ -1021,6 +1057,7 @@ fn spawn_reloadable_server(config: ServerConfig, reload_path: PathBuf) -> Runnin
     RunningServer {
         addrs,
         observability: None,
+        runtime,
         stop: Some(stop_tx),
         thread: Some(thread),
     }

@@ -7,6 +7,15 @@ pre-1.0.
 
 ## Unreleased
 
+### Added
+
+- Support the Linux `io_uring` HTTP/3 shard event loop alongside CONNECT-IP TUN
+  mode, routing TUN ingress through a dedicated Tokio dispatcher and staging
+  egress through non-blocking batched TUN writes.
+- Export `masque_quic_io_uring_shards` and
+  `masque_tun_write_backpressure_batches_total` Prometheus metrics to report
+  the active HTTP/3 event-loop backend and non-blocking TUN write backpressure.
+
 ## 0.1.4 - 2026-12-03
 
 ### Added

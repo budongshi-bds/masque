@@ -309,10 +309,12 @@ address, so a reply always leaves the socket the connection actually lives on â€
 including when the owner belongs to a different listener.
 
 One worker reads the TUN device and distributes packets to the connections that
-own their addresses. In a mixed or HTTP/3-only process, shard 0 is the arbitrary
-but stable reader and hands HTTP/2-owned packets to their bounded stream queue.
-In an HTTP/2-only process, a small dedicated dispatcher performs the same read
-and lookup. There is never more than one TUN reader.
+own their addresses. In an HTTP/2-only process, or when Linux HTTP/3 shards run
+on `io_uring`, a dedicated Tokio dispatcher performs that read and delivers
+packets to bounded HTTP/3 shard inboxes and HTTP/2 stream queues. On the
+portable Tokio HTTP/3 path, shard 0 reads the TUN device inline and handles the
+same distribution. There is never more than one TUN reader, even across runtime
+`io_uring`-to-Tokio shard fallbacks.
 
 ## Authentication pipeline
 
