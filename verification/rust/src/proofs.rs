@@ -550,6 +550,18 @@ fn uring_teardown_retains_kernel_owned_storage() {
         !target_retired,
     ] == [false; 6];
     assert_eq!(requests.all_retired(), all_retired);
+    let fixed_files_registered: bool = kani::any();
+    let can_unregister_files = requests.can_unregister_fixed_files(fixed_files_registered);
+    assert_eq!(can_unregister_files, fixed_files_registered && all_retired);
+    kani::cover!(
+        can_unregister_files && unregistered == (false, false),
+        "retired requests permit fixed-file cleanup before buffer unregistration"
+    );
+    kani::cover!(
+        fixed_files_registered && !can_unregister_files,
+        "outstanding requests prevent fixed-file cleanup even with a registration"
+    );
+
     let can_reclaim = requests.can_reclaim_storage(unregistered.0, unregistered.1);
     assert_eq!(can_reclaim, all_retired && unregistered == (true, true));
     kani::cover!(

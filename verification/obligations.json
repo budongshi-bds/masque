@@ -785,14 +785,14 @@
         "HTTP/3"
       ],
       "precondition": "The shard stops submitting I/O and drains or cancels requests before tearing down the ring.",
-      "outcome": "Reclaim kernel-visible storage only after all tracked original requests have retired and both provided buffer groups have been unregistered.",
+      "outcome": "Unregister fixed files only if they were registered and all tracked original requests have retired. Reclaim kernel-visible storage only after the same request retirement and successful unregistration of both provided buffer groups.",
       "owner": "network transport",
       "implementation": "src/net/quic_uring.rs",
       "tests": [],
       "evidence": [
         "uring_teardown_retains_kernel_owned_storage"
       ],
-      "scope": "Kani invokes the production reclaim predicate with symbolic outstanding request counts, poll and receive flags, and independent unregister results. One canceled target receive remains armed without a terminal CQE for its current generation. Kernel completion and unregister semantics remain trusted."
+      "scope": "Kani invokes the production reclaim predicate with symbolic outstanding request counts, poll and receive flags, fixed-file registration, and independent buffer unregister results. One canceled target receive remains armed without a terminal CQE for its current generation. Kernel completion and unregister semantics remain trusted. The Linux CONNECT-IP policy script checks immediate restart on the same listener."
     }
   ],
   "concurrency": [

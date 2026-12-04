@@ -34,6 +34,11 @@ impl RingRequests {
             && !self.target_recvs_armed
     }
 
+    /// File unregistration can wait on requests using the registered files.
+    pub(super) const fn can_unregister_fixed_files(self, fixed_files_registered: bool) -> bool {
+        fixed_files_registered && self.all_retired()
+    }
+
     /// Original requests must be retired and both buffer groups unregistered.
     /// Cancellation acknowledgements and the drain deadline grant no ownership.
     pub(super) const fn can_reclaim_storage(
