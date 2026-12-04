@@ -339,6 +339,14 @@ fn run_connect_ip_roundtrip(
         metric_total(&steady_metrics, "masque_quic_io_uring_shards{"),
         expected_io_uring_shards as u64
     );
+    assert!(
+        steady_metrics.contains("masque_tun_write_backpressure_batches_total{"),
+        "expected TUN write backpressure counter in metrics:\n{steady_metrics}"
+    );
+    assert!(
+        metric_total(&steady_metrics, "masque_quic_receive_packets_total{") > 0,
+        "expected QUIC receive packet counter to advance:\n{steady_metrics}"
+    );
     assert_eq!(runtime.active_tun_readers(), 1);
     assert_eq!(runtime.peak_tun_readers(), 1);
 
@@ -348,25 +356,15 @@ fn run_connect_ip_roundtrip(
 }
 
 #[test]
-#[ignore = "requires an isolated Linux network namespace and TUN; run tests/connect-ip-fragments.sh"]
+#[ignore = "requires an isolated Linux network namespace, TUN, and kernel io_uring support; run tests/connect-ip-fragments.sh"]
 fn io_uring_connect_ip_roundtrip() {
-    let expected_uring = if masque::server::io_uring_supported() {
-        2
-    } else {
-        0
-    };
-    run_connect_ip_roundtrip(true, "masque0", None, expected_uring);
+    run_connect_ip_roundtrip(true, "masque0", None, 2);
     run_connect_ip_roundtrip(false, "masque1", None, 0);
 }
 
 #[test]
-#[ignore = "requires an isolated Linux network namespace and TUN; run tests/connect-ip-fragments.sh"]
+#[ignore = "requires an isolated Linux network namespace, TUN, and kernel io_uring support; run tests/connect-ip-fragments.sh"]
 fn io_uring_startup_fallback_keeps_single_tun_reader_and_forwards() {
     run_connect_ip_roundtrip(true, "masque0", Some(None), 0);
-    let expected_partial = if masque::server::io_uring_supported() {
-        1
-    } else {
-        0
-    };
-    run_connect_ip_roundtrip(true, "masque1", Some(Some(0)), expected_partial);
+    run_connect_ip_roundtrip(true, "masque1", Some(Some(0)), 1);
 }

@@ -1041,6 +1041,29 @@ impl ShardMetrics {
         }
         self.tun_write_backpressure_batches.fetch_add(1, RELAXED);
     }
+
+    /// Mark this shard as actively running on the Linux `io_uring` loop until
+    /// the returned guard is dropped.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn io_uring_active_guard(self: &Arc<Self>) -> IoUringActiveGuard {
+        self.set_io_uring_active(true);
+        IoUringActiveGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+}
+
+/// Scope guard that clears `masque_quic_io_uring_shards` when an `io_uring`
+/// shard event loop exits or unwinds.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) struct IoUringActiveGuard {
+    metrics: Arc<ShardMetrics>,
+}
+
+impl Drop for IoUringActiveGuard {
+    fn drop(&mut self) {
+        self.metrics.set_io_uring_active(false);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1490,6 +1513,33 @@ mod tests {
         assert!(after_backpressure.contains(
             "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"tun_queue\"} 0"
         ));
+    }
+
+    #[test]
+    fn io_uring_active_guard_clears_metric_on_drop() {
+        let metrics = Metrics::new(true);
+        let shards = metrics.register_listener(
+            "127.0.0.1:8449".parse().unwrap(),
+            "http3",
+            "none",
+            2,
+            false,
+            false,
+        );
+        let prefix = "masque_quic_io_uring_shards{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"none\"} ";
+        assert!(metrics.render().contains(&format!("{prefix}0\n")));
+
+        let guard0 = shards[0].io_uring_active_guard();
+        assert!(metrics.render().contains(&format!("{prefix}1\n")));
+
+        let guard1 = shards[1].io_uring_active_guard();
+        assert!(metrics.render().contains(&format!("{prefix}2\n")));
+
+        drop(guard0);
+        assert!(metrics.render().contains(&format!("{prefix}1\n")));
+
+        drop(guard1);
+        assert!(metrics.render().contains(&format!("{prefix}0\n")));
     }
 
     #[test]

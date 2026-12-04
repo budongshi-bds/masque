@@ -27,7 +27,7 @@ pub(super) fn record_tun_write_outcome(
 ) {
     match result {
         Ok(crate::tun::TunWriteOutcome::Written(_)) => {}
-        Ok(crate::tun::TunWriteOutcome::Backpressured) => {
+        Ok(crate::tun::TunWriteOutcome::Backpressured(_)) => {
             metrics.record_tun_write_backpressure_batch();
             debug!("TUN batch write encountered WouldBlock backpressure");
         }
@@ -858,7 +858,7 @@ mod tests {
         let before = metrics.render();
         assert!(before.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 0\n"));
 
-        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Backpressured), &shard);
+        record_tun_write_outcome(Ok(crate::tun::TunWriteOutcome::Backpressured(0)), &shard);
         let after = metrics.render();
         assert!(after.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 1\n"));
         assert!(after.contains("masque_packets_dropped_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\",reason=\"tun_queue\"} 0\n"));

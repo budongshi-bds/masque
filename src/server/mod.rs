@@ -1012,18 +1012,6 @@ fn uses_dedicated_tun_dispatcher(
     has_tun && (http3_shards == 0 || any_io_uring_shard)
 }
 
-/// Whether this kernel supports the dedicated Linux `io_uring` shard loop.
-pub fn io_uring_supported() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        crate::net::quic_uring::is_supported()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
 /// Recommend Tokio worker threads to avoid oversubscribing cores when
 /// dedicated `io_uring` shard threads handle HTTP/3 listeners exclusively
 /// (while retaining at least one Tokio worker for background tasks and any

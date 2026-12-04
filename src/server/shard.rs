@@ -856,7 +856,7 @@ impl Shard {
             tun = self.shared.tun.is_some(),
             "shard io_uring active"
         );
-        self.metrics.set_io_uring_active(true);
+        let _io_uring_active = self.metrics.io_uring_active_guard();
         self.shared.record_shard_started();
 
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];

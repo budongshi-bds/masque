@@ -145,9 +145,18 @@ impl Default for TunSendBatch {
 pub enum TunWriteOutcome {
     /// Every staged buffer in the batch was written.
     Written(usize),
-    /// At least one write returned `WouldBlock`; earlier buffers in the batch
-    /// may still have been written.
-    Backpressured,
+    /// At least one write returned `WouldBlock`; the carried count records bytes
+    /// written by earlier buffers in the batch when known.
+    Backpressured(usize),
+}
+
+impl TunWriteOutcome {
+    /// Bytes known to have been written in this batch.
+    pub fn written_bytes(self) -> usize {
+        match self {
+            Self::Written(bytes) | Self::Backpressured(bytes) => bytes,
+        }
+    }
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -157,9 +166,18 @@ fn classify_nonblocking_write_result(
     match result {
         Ok(written) => Ok(TunWriteOutcome::Written(written)),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            Ok(TunWriteOutcome::Backpressured)
+            Ok(TunWriteOutcome::Backpressured(0))
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+fn finish_nonblocking_write_batch(written: usize, backpressured: bool) -> TunWriteOutcome {
+    if backpressured {
+        TunWriteOutcome::Backpressured(written)
+    } else {
+        TunWriteOutcome::Written(written)
     }
 }
 
@@ -231,10 +249,8 @@ impl TunManager {
     pub async fn send_batch(&self, batch: &mut TunSendBatch) -> std::io::Result<usize> {
         #[cfg(not(target_os = "linux"))]
         {
-            match self.try_send_batch(batch)? {
-                TunWriteOutcome::Written(written) => Ok(written),
-                TunWriteOutcome::Backpressured => Ok(0),
-            }
+            self.try_send_batch(batch)
+                .map(TunWriteOutcome::written_bytes)
         }
         #[cfg(target_os = "linux")]
         {
@@ -289,13 +305,7 @@ impl TunManager {
                         }
                     }
                 }
-                result.map(|()| {
-                    if backpressured {
-                        TunWriteOutcome::Backpressured
-                    } else {
-                        TunWriteOutcome::Written(total)
-                    }
-                })
+                result.map(|()| finish_nonblocking_write_batch(total, backpressured))
             }
         };
 
@@ -329,12 +339,23 @@ mod tests {
                 std::io::ErrorKind::WouldBlock
             )))
             .unwrap(),
-            TunWriteOutcome::Backpressured
+            TunWriteOutcome::Backpressured(0)
         );
         let err = classify_nonblocking_write_result(Err(std::io::Error::from(
             std::io::ErrorKind::BrokenPipe,
         )))
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn finish_nonblocking_write_batch_preserves_partial_written_bytes() {
+        assert_eq!(
+            finish_nonblocking_write_batch(256, false),
+            TunWriteOutcome::Written(256)
+        );
+        let backpressured = finish_nonblocking_write_batch(256, true);
+        assert_eq!(backpressured, TunWriteOutcome::Backpressured(256));
+        assert_eq!(backpressured.written_bytes(), 256);
     }
 }
