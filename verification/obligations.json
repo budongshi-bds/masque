@@ -858,6 +858,64 @@
         "uring_teardown_retains_kernel_owned_storage"
       ],
       "scope": "Kani invokes the production reclaim predicate with symbolic outstanding request counts, poll and receive flags, fixed-file registration, and independent buffer unregister results. One canceled target receive remains armed without a terminal CQE for its current generation. Kernel completion and unregister semantics remain trusted. The Linux CONNECT-IP policy script checks immediate restart on the same listener."
+    },
+    {
+      "id": "dns.wire-codec",
+      "source": "RFC 1035 and RFC 6891",
+      "strength": "MUST",
+      "role": "resolver",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "An upstream DNS response arrives for an encoded query.",
+      "outcome": "Enforce exact ID, QR flag, question match, bounded compression pointer traversal, acyclic bounded CNAME chains, fail-closed snapshot limits, and EDNS0 query framing.",
+      "owner": "DNS wire codec",
+      "implementation": "crates/masque-wire/src/dns.rs",
+      "tests": [
+        "encodes_and_decodes_a_and_aaaa_queries",
+        "follows_compressed_and_out_of_order_cname_chains",
+        "rejects_compression_loops_and_cname_cycles",
+        "handles_tc_bit_errors_and_validation_failures",
+        "rejects_answer_snapshot_exceeding_address_or_rr_limits"
+      ],
+      "evidence": [
+        "production_dns_header_validation",
+        "production_dns_query_and_answer_roundtrip",
+        "production_dns_name_pointer_bounds",
+        "production_dns_snapshot_completeness",
+        "production_dns_cname_chain_bounds"
+      ],
+      "scope": "Kani exhausts 0-12 byte headers, single-label A/AAAA query-to-question round-trips with 0-17 byte RDATA bounds, 0-4 byte wire name/pointer tails under bounded compression jumps, 0-4 record snapshot completeness limits, and 0-3 edge CNAME graph bounds. Production tests check compressed answers and the 64-address / 256-RR thresholds end-to-end."
+    },
+    {
+      "id": "dns.ip-strategy",
+      "source": "DNS dual-stack selection",
+      "strength": "project",
+      "role": "resolver",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A DNS lookup produces candidate IPv4/IPv6 addresses under a configured ip_strategy and bounded concurrency budgets.",
+      "outcome": "Deduplicate and partition addresses strictly according to IpFamilyOrder, fail over on truncated responses, preserve hosts unspecified blocks, map DNS timeouts to 504, and conserve two-level DNS concurrency permits across success, error, timeout, and cancellation.",
+      "owner": "resolver",
+      "implementation": "src/tunnel/resolver/strategy.rs",
+      "tests": [
+        "ip_strategy_orders_and_filters_addresses",
+        "tcp_truncated_response_fails_over_to_backup_upstream",
+        "hosts_unspecified_blocks_bypass_network_dns_and_fail_policy_closed",
+        "async_timeout_and_failure_release_both_permit_slots",
+        "resolver_timeout_error_maps_to_504_dns_timeout",
+        "live_server_maps_dns_query_timeout_to_504_dns_timeout"
+      ],
+      "evidence": [
+        "dns_ip_strategy_partition",
+        "dns_failover_rejects_truncated",
+        "dns_permit_lifecycle",
+        "verification/models/limits.smt2"
+      ],
+      "scope": "Kani proves membership, uniqueness, family ordering, and first-seen preservation across all four IpFamilyOrder modes for up to 3 symbolic addresses, truncated-response failover classification, and two-level permit acquisition/rollback/release across all terminal outcomes. Z3 checks two-level DNS permit admission arithmetic."
     }
   ],
   "concurrency": [
@@ -958,11 +1016,12 @@
     {
       "source": "src/tunnel/resolver.rs",
       "component": "ResolverBudget / TargetResolver",
-      "contract": "Hold both permits until blocking resolution completes.",
+      "contract": "Acquire local connection slot before global slot, release immediately on cancelled async lookups, and retain both permits until blocking system resolution completes.",
       "tests": [
-        "cancelled_lookup_keeps_both_slots_until_the_blocking_call_ends"
+        "cancelled_lookup_keeps_both_slots_until_the_blocking_call_ends",
+        "cancelled_async_lookup_releases_slots_immediately"
       ],
-      "scope": "bounded worker and task cancellation"
+      "scope": "bounded worker and async task cancellation"
     },
     {
       "source": "src/tunnel/udp.rs",

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ pub(crate) enum UpstreamTransport {
     Tcp(SocketAddr),
     Dot(DotUpstream),
     Doh(DohUpstream),
-    Doq(DoqUpstream),
+    Doq(Box<DoqUpstream>),
 }
 
 impl UpstreamTransport {
@@ -83,12 +84,28 @@ impl UpstreamTransport {
                     .server_name
                     .clone()
                     .unwrap_or_else(|| upstream.address.ip().to_string());
-                Ok(Self::Doq(DoqUpstream {
+                let idle_timeout = query_timeout.max(Duration::from_secs(1));
+                let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)
+                    .map_err(|error| anyhow::anyhow!("DoQ config failed: {error}"))?;
+                config.verify_peer(true);
+                if let Some(ca_path) = ca_cert_path {
+                    config
+                        .load_verify_locations_from_file(ca_path)
+                        .with_context(|| format!("DoQ CA load failed for {ca_path}"))?;
+                }
+                config
+                    .set_application_protos(&[b"doq"])
+                    .map_err(|error| anyhow::anyhow!("DoQ ALPN failed: {error}"))?;
+                config.set_initial_max_streams_bidi(4);
+                config.set_initial_max_data(256 * 1024);
+                config.set_initial_max_stream_data_bidi_local(65_538);
+                config.set_initial_max_stream_data_bidi_remote(65_538);
+                config.set_max_idle_timeout(idle_timeout.as_millis() as u64);
+                Ok(Self::Doq(Box::new(DoqUpstream {
                     address: upstream.address,
                     server_name,
-                    ca_cert_path: ca_cert_path.map(str::to_owned),
-                    idle_timeout: query_timeout.max(Duration::from_secs(1)),
-                }))
+                    config: StdMutex::new(config),
+                })))
             }
         }
     }
@@ -97,9 +114,9 @@ impl UpstreamTransport {
         match self {
             Self::Udp(addr) => exchange_udp(*addr, host, qtype).await,
             Self::Tcp(addr) => exchange_tcp(*addr, host, qtype).await,
-            Self::Dot(dot) => dot.exchange(host, qtype).await,
-            Self::Doh(doh) => doh.exchange(host, qtype).await,
-            Self::Doq(doq) => doq.exchange(host, qtype).await,
+            Self::Dot(dot) => Box::pin(dot.exchange(host, qtype)).await,
+            Self::Doh(doh) => Box::pin(doh.exchange(host, qtype)).await,
+            Self::Doq(doq) => Box::pin(doq.exchange(host, qtype)).await,
         }
     }
 }
@@ -187,11 +204,11 @@ async fn exchange_udp(addr: SocketAddr, host: &str, qtype: RecordType) -> io::Re
     let query = encode_dns_query(id, host, qtype)?;
     socket.send(&query).await?;
 
-    let mut buf = [0_u8; MAX_DNS_UDP_PACKET];
+    let mut buf = vec![0_u8; MAX_DNS_UDP_PACKET];
     let len = socket.recv(&mut buf).await?;
     let response = decode_dns_response(&buf[..len], id, host, qtype)?;
     if response.truncated {
-        return exchange_tcp(addr, host, qtype).await;
+        return Box::pin(exchange_tcp(addr, host, qtype)).await;
     }
     Ok(response)
 }
@@ -434,7 +451,7 @@ where
     let max_total = MAX_HTTP1_HEADER_BYTES + MAX_DNS_TCP_MESSAGE + 1024;
     let mut raw = Vec::new();
     let mut header_end = None;
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = vec![0_u8; 4096];
     loop {
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
@@ -577,29 +594,11 @@ fn format_http_authority(host: &str, port: u16) -> String {
 pub(crate) struct DoqUpstream {
     address: SocketAddr,
     server_name: String,
-    ca_cert_path: Option<String>,
-    idle_timeout: Duration,
+    config: StdMutex<quiche::Config>,
 }
 
 impl DoqUpstream {
     async fn exchange(&self, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
-        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)
-            .map_err(|error| io::Error::other(format!("DoQ config failed: {error}")))?;
-        config.verify_peer(true);
-        if let Some(ca_path) = &self.ca_cert_path {
-            config
-                .load_verify_locations_from_file(ca_path)
-                .map_err(|error| io::Error::other(format!("DoQ CA load failed: {error}")))?;
-        }
-        config
-            .set_application_protos(&[b"doq"])
-            .map_err(|error| io::Error::other(format!("DoQ ALPN failed: {error}")))?;
-        config.set_initial_max_streams_bidi(4);
-        config.set_initial_max_data(256 * 1024);
-        config.set_initial_max_stream_data_bidi_local(65_538);
-        config.set_initial_max_stream_data_bidi_remote(65_538);
-        config.set_max_idle_timeout(self.idle_timeout.as_millis() as u64);
-
         let socket = UdpSocket::bind(bind_addr_for(self.address)).await?;
         socket.connect(self.address).await?;
         let local = socket.local_addr()?;
@@ -611,8 +610,14 @@ impl DoqUpstream {
 
         let expected_ip = self.server_name.parse::<IpAddr>().ok();
         let sni = expected_ip.is_none().then_some(self.server_name.as_str());
-        let mut quic = quiche::connect(sni, &scid, local, self.address, &mut config)
-            .map_err(|error| io::Error::other(format!("DoQ connect failed: {error}")))?;
+        let mut quic = {
+            let mut config = self
+                .config
+                .lock()
+                .map_err(|_| io::Error::other("DoQ config lock poisoned"))?;
+            quiche::connect(sni, &scid, local, self.address, &mut config)
+                .map_err(|error| io::Error::other(format!("DoQ connect failed: {error}")))?
+        };
 
         // RFC 9250 §4.2.1 requires DNS Message ID 0 for DoQ queries.
         let query = encode_dns_query(0, host, qtype)?;
@@ -623,10 +628,10 @@ impl DoqUpstream {
         framed_query.extend_from_slice(&query_len.to_be_bytes());
         framed_query.extend_from_slice(&query);
 
-        let mut out_buf = [0_u8; DOQ_QUIC_BUFFER_SIZE];
-        let mut in_buf = [0_u8; 2048];
+        let mut out_buf = vec![0_u8; DOQ_QUIC_BUFFER_SIZE];
+        let mut in_buf = vec![0_u8; 2048];
         let mut resp_buf = Vec::new();
-        let mut stream_chunk = [0_u8; 4096];
+        let mut stream_chunk = vec![0_u8; 4096];
         let mut cert_verified = false;
         let mut written = 0usize;
         let mut query_sent = false;

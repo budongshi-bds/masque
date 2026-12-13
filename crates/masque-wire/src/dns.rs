@@ -96,6 +96,7 @@ pub enum DnsWireError {
     CompressionLoop,
     CnameLoop,
     InvalidRecord,
+    TooManyRecords,
 }
 
 impl fmt::Display for DnsWireError {
@@ -110,6 +111,7 @@ impl fmt::Display for DnsWireError {
             Self::CompressionLoop => "DNS name compression loop",
             Self::CnameLoop => "DNS CNAME loop or excessive chain depth",
             Self::InvalidRecord => "malformed DNS resource record",
+            Self::TooManyRecords => "DNS response exceeds answer record limit",
         };
         f.write_str(message)
     }
@@ -119,7 +121,25 @@ impl std::error::Error for DnsWireError {}
 
 /// Validate and normalize an ASCII DNS hostname to lowercase without a trailing dot.
 pub fn normalize_dns_name(host: &str) -> Result<String, DnsWireError> {
-    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    let bytes = normalize_dns_bytes(host.as_bytes())?;
+    Ok(String::from_utf8(bytes).expect("validated ASCII DNS hostname is valid UTF-8"))
+}
+
+fn normalize_dns_bytes(host: &[u8]) -> Result<Vec<u8>, DnsWireError> {
+    let trimmed = validate_dns_bytes(host)?;
+    let mut normalized = Vec::with_capacity(trimmed.len());
+    for &byte in trimmed {
+        normalized.push(if byte == b'.' {
+            b'.'
+        } else {
+            byte.to_ascii_lowercase()
+        });
+    }
+    Ok(normalized)
+}
+
+fn validate_dns_bytes(host: &[u8]) -> Result<&[u8], DnsWireError> {
+    let trimmed = host.strip_suffix(b".").unwrap_or(host);
     if trimmed.is_empty() {
         return Err(DnsWireError::InvalidName);
     }
@@ -127,15 +147,28 @@ pub fn normalize_dns_name(host: &str) -> Result<String, DnsWireError> {
     if trimmed.len() + 2 > MAX_DNS_NAME_LEN {
         return Err(DnsWireError::InvalidName);
     }
-    for label in trimmed.split('.') {
-        if label.is_empty()
-            || label.len() > MAX_LABEL_LEN
-            || !label.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(DnsWireError::InvalidName);
+
+    let mut label_len = 0usize;
+    for &byte in trimmed {
+        if byte == b'.' {
+            if label_len == 0 || label_len > MAX_LABEL_LEN {
+                return Err(DnsWireError::InvalidName);
+            }
+            label_len = 0;
+        } else {
+            if !byte.is_ascii_graphic() {
+                return Err(DnsWireError::InvalidName);
+            }
+            label_len += 1;
+            if label_len > MAX_LABEL_LEN {
+                return Err(DnsWireError::InvalidName);
+            }
         }
     }
-    Ok(trimmed.to_ascii_lowercase())
+    if label_len == 0 {
+        return Err(DnsWireError::InvalidName);
+    }
+    Ok(trimmed)
 }
 
 /// Encode a single DNS query (`RD=1`, `EDNS0` UDP payload size `1232`) into `out`.
@@ -145,32 +178,67 @@ pub fn encode_query(
     qtype: RecordType,
     out: &mut Vec<u8>,
 ) -> Result<(), DnsWireError> {
-    let normalized = normalize_dns_name(host)?;
-    let estimated_len = DNS_HEADER_LEN + normalized.len() + 2 + 4 + 11;
-    out.reserve(estimated_len);
+    let mut buf = [0u8; DNS_HEADER_LEN + MAX_DNS_NAME_LEN + 4 + 11];
+    let written = encode_query_into(id, host.as_bytes(), qtype, &mut buf)?;
+    out.extend_from_slice(&buf[..written]);
+    Ok(())
+}
 
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100_u16.to_be_bytes()); // Standard query, RD=1.
-    out.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT
-    out.extend_from_slice(&0_u16.to_be_bytes()); // ANCOUNT
-    out.extend_from_slice(&0_u16.to_be_bytes()); // NSCOUNT
-    out.extend_from_slice(&1_u16.to_be_bytes()); // ARCOUNT (EDNS0 OPT)
-
-    for label in normalized.split('.') {
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+fn encode_query_into(
+    id: u16,
+    host: &[u8],
+    qtype: RecordType,
+    out: &mut [u8],
+) -> Result<usize, DnsWireError> {
+    let trimmed = validate_dns_bytes(host)?;
+    let total_len = DNS_HEADER_LEN + trimmed.len() + 2 + 4 + 11;
+    if total_len > out.len() {
+        return Err(DnsWireError::InvalidName);
     }
-    out.push(0); // Root label.
-    out.extend_from_slice(&(qtype as u16).to_be_bytes());
-    out.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+    out[0..2].copy_from_slice(&id.to_be_bytes());
+    out[2..4].copy_from_slice(&0x0100_u16.to_be_bytes()); // Standard query, RD=1.
+    out[4..6].copy_from_slice(&1_u16.to_be_bytes()); // QDCOUNT
+    out[6..8].copy_from_slice(&0_u16.to_be_bytes()); // ANCOUNT
+    out[8..10].copy_from_slice(&0_u16.to_be_bytes()); // NSCOUNT
+    out[10..12].copy_from_slice(&1_u16.to_be_bytes()); // ARCOUNT (EDNS0 OPT)
+
+    let mut pos = DNS_HEADER_LEN;
+    let mut label_len_pos = pos;
+    pos += 1;
+    let mut label_len: u8 = 0;
+    for &byte in trimmed {
+        if byte == b'.' {
+            out[label_len_pos] = label_len;
+            label_len_pos = pos;
+            pos += 1;
+            label_len = 0;
+        } else {
+            out[pos] = byte.to_ascii_lowercase();
+            pos += 1;
+            label_len += 1;
+        }
+    }
+    out[label_len_pos] = label_len;
+    out[pos] = 0; // Root label.
+    pos += 1;
+    out[pos..pos + 2].copy_from_slice(&(qtype as u16).to_be_bytes());
+    pos += 2;
+    out[pos..pos + 2].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pos += 2;
 
     // EDNS0 OPT RR (RFC 6891).
-    out.push(0);
-    out.extend_from_slice(&DNS_TYPE_OPT.to_be_bytes());
-    out.extend_from_slice(&EDNS0_UDP_PAYLOAD_SIZE.to_be_bytes());
-    out.extend_from_slice(&0_u32.to_be_bytes());
-    out.extend_from_slice(&0_u16.to_be_bytes());
-    Ok(())
+    out[pos] = 0;
+    pos += 1;
+    out[pos..pos + 2].copy_from_slice(&DNS_TYPE_OPT.to_be_bytes());
+    pos += 2;
+    out[pos..pos + 2].copy_from_slice(&EDNS0_UDP_PAYLOAD_SIZE.to_be_bytes());
+    pos += 2;
+    out[pos..pos + 4].copy_from_slice(&0_u32.to_be_bytes());
+    pos += 4;
+    out[pos..pos + 2].copy_from_slice(&0_u16.to_be_bytes());
+    pos += 2;
+    Ok(pos)
 }
 
 /// Decode and validate a DNS response against the expected ID, hostname, and record type.
@@ -180,7 +248,25 @@ pub fn decode_response(
     expected_host: &str,
     expected_qtype: RecordType,
 ) -> Result<DnsResponse, DnsWireError> {
-    let expected_name = normalize_dns_name(expected_host)?;
+    decode_response_with_limits(
+        packet,
+        expected_id,
+        expected_host,
+        expected_qtype,
+        MAX_ANSWER_RRS,
+        MAX_EXTRACTED_ANSWERS,
+    )
+}
+
+struct ResponseHeader {
+    id: u16,
+    truncated: bool,
+    rcode: ResponseCode,
+    qdcount: u16,
+    ancount: u16,
+}
+
+fn parse_response_header(packet: &[u8], expected_id: u16) -> Result<ResponseHeader, DnsWireError> {
     if packet.len() < DNS_HEADER_LEN {
         return Err(DnsWireError::Truncated);
     }
@@ -200,14 +286,39 @@ pub fn decode_response(
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
     let ancount = u16::from_be_bytes([packet[6], packet[7]]);
 
-    let mut offset = DNS_HEADER_LEN;
-    if qdcount > 1 {
+    if qdcount > 1 || (qdcount == 0 && !truncated) {
         return Err(DnsWireError::QuestionMismatch);
     }
+
+    Ok(ResponseHeader {
+        id,
+        truncated,
+        rcode,
+        qdcount,
+        ancount,
+    })
+}
+
+fn decode_response_with_limits(
+    packet: &[u8],
+    expected_id: u16,
+    expected_host: &str,
+    expected_qtype: RecordType,
+    max_answer_rrs: usize,
+    max_extracted_answers: usize,
+) -> Result<DnsResponse, DnsWireError> {
+    let expected_name = normalize_dns_name(expected_host)?;
+    let header = parse_response_header(packet, expected_id)?;
+    let (id, truncated, rcode, qdcount, ancount) = (
+        header.id,
+        header.truncated,
+        header.rcode,
+        header.qdcount,
+        header.ancount,
+    );
+
+    let mut offset = DNS_HEADER_LEN;
     if qdcount == 0 {
-        if !truncated {
-            return Err(DnsWireError::QuestionMismatch);
-        }
         return Ok(DnsResponse {
             id,
             rcode,
@@ -261,8 +372,10 @@ pub fn decode_response(
     let mut cnames: Vec<(String, String, u32)> = Vec::new();
     let mut records: Vec<(String, IpAddr, u32)> = Vec::new();
 
-    let answer_limit = usize::from(ancount).min(MAX_ANSWER_RRS);
-    for _ in 0..answer_limit {
+    // Fail closed if the answer section exceeds our bounded parser capacity so
+    // an incomplete snapshot can never bypass downstream destination CIDR policy.
+    let rr_count = check_answer_rr_count(ancount, max_answer_rrs)?;
+    for _ in 0..rr_count {
         let (owner, after_name) = decode_name(packet, offset)?;
         let header = packet
             .get(after_name..after_name + 10)
@@ -288,18 +401,7 @@ pub fn decode_response(
                 }
                 cnames.push((owner, target, ttl));
             } else if rtype == (expected_qtype as u16) {
-                let ip = match expected_qtype {
-                    RecordType::A => {
-                        let octets: [u8; 4] =
-                            rdata.try_into().map_err(|_| DnsWireError::InvalidRecord)?;
-                        IpAddr::V4(Ipv4Addr::from(octets))
-                    }
-                    RecordType::Aaaa => {
-                        let octets: [u8; 16] =
-                            rdata.try_into().map_err(|_| DnsWireError::InvalidRecord)?;
-                        IpAddr::V6(Ipv6Addr::from(octets))
-                    }
-                };
+                let ip = parse_rdata_ip(expected_qtype, rdata)?;
                 records.push((owner, ip, ttl));
             }
         }
@@ -307,32 +409,10 @@ pub fn decode_response(
         offset = rdata_end;
     }
 
-    let mut min_ttl: Option<u32> = None;
-    let mut canonical = expected_name;
-    let mut visited: Vec<String> = Vec::new();
-
-    while let Some((_, target, ttl)) = cnames.iter().find(|(owner, _, _)| *owner == canonical) {
-        if visited.len() >= MAX_CNAME_DEPTH
-            || target == &canonical
-            || visited.iter().any(|seen| seen == target)
-        {
-            return Err(DnsWireError::CnameLoop);
-        }
-        min_ttl = Some(min_ttl.map_or(*ttl, |existing| existing.min(*ttl)));
-        visited.push(canonical);
-        canonical = target.clone();
-    }
-
-    let mut addresses = Vec::new();
-    for (owner, ip, ttl) in records {
-        if owner == canonical {
-            if addresses.len() >= MAX_EXTRACTED_ANSWERS {
-                break;
-            }
-            min_ttl = Some(min_ttl.map_or(ttl, |existing| existing.min(ttl)));
-            addresses.push(ip);
-        }
-    }
+    let (canonical, min_ttl) =
+        resolve_cname_chain_bounded(expected_name, &cnames, MAX_CNAME_DEPTH)?;
+    let (addresses, min_ttl) =
+        collect_canonical_answers_bounded(&canonical, &records, max_extracted_answers, min_ttl)?;
 
     Ok(DnsResponse {
         id,
@@ -343,22 +423,114 @@ pub fn decode_response(
     })
 }
 
+fn collect_canonical_answers_bounded<T: PartialEq, A: Copy>(
+    canonical: &T,
+    records: &[(T, A, u32)],
+    max_extracted_answers: usize,
+    mut min_ttl: Option<u32>,
+) -> Result<(Vec<A>, Option<u32>), DnsWireError> {
+    let mut addresses = Vec::new();
+    for (owner, ip, ttl) in records {
+        if owner == canonical {
+            if addresses.len() >= max_extracted_answers {
+                return Err(DnsWireError::TooManyRecords);
+            }
+            min_ttl = Some(min_ttl.map_or(*ttl, |existing| existing.min(*ttl)));
+            addresses.push(*ip);
+        }
+    }
+    Ok((addresses, min_ttl))
+}
+
+fn resolve_cname_chain_bounded<T: PartialEq + Clone>(
+    start: T,
+    cnames: &[(T, T, u32)],
+    max_depth: usize,
+) -> Result<(T, Option<u32>), DnsWireError> {
+    let mut min_ttl: Option<u32> = None;
+    let mut canonical = start;
+    let mut visited: Vec<T> = Vec::new();
+
+    while let Some((_, target, ttl)) = cnames.iter().find(|(owner, _, _)| *owner == canonical) {
+        if visited.len() >= max_depth
+            || target == &canonical
+            || visited.iter().any(|seen| seen == target)
+        {
+            return Err(DnsWireError::CnameLoop);
+        }
+        min_ttl = Some(min_ttl.map_or(*ttl, |existing| existing.min(*ttl)));
+        visited.push(canonical);
+        canonical = target.clone();
+    }
+
+    Ok((canonical, min_ttl))
+}
+
+#[inline]
+fn check_answer_rr_count(ancount: u16, max_answer_rrs: usize) -> Result<usize, DnsWireError> {
+    let count = usize::from(ancount);
+    if count > max_answer_rrs {
+        return Err(DnsWireError::TooManyRecords);
+    }
+    Ok(count)
+}
+
+#[inline]
+fn parse_rdata_ip(qtype: RecordType, rdata: &[u8]) -> Result<IpAddr, DnsWireError> {
+    match qtype {
+        RecordType::A => {
+            let octets: [u8; 4] = rdata.try_into().map_err(|_| DnsWireError::InvalidRecord)?;
+            Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        RecordType::Aaaa => {
+            let octets: [u8; 16] = rdata.try_into().map_err(|_| DnsWireError::InvalidRecord)?;
+            Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+    }
+}
+
 fn decode_question(packet: &[u8], start: usize) -> Result<(String, u16, u16, usize), DnsWireError> {
-    let (name, after_name) = decode_name(packet, start)?;
+    let mut buf = [0u8; MAX_DNS_NAME_LEN];
+    let (len, qtype, qclass, next) = decode_question_into(packet, start, &mut buf)?;
+    let name =
+        String::from_utf8(buf[..len].to_vec()).expect("validated DNS name bytes are ASCII UTF-8");
+    Ok((name, qtype, qclass, next))
+}
+
+fn decode_question_into(
+    packet: &[u8],
+    start: usize,
+    out: &mut [u8],
+) -> Result<(usize, u16, u16, usize), DnsWireError> {
+    let (name_len, after_name) = decode_name_into(packet, start, MAX_COMPRESSION_JUMPS, out)?;
     let tail = packet
         .get(after_name..after_name + 4)
         .ok_or(DnsWireError::Truncated)?;
     let qtype = u16::from_be_bytes([tail[0], tail[1]]);
     let qclass = u16::from_be_bytes([tail[2], tail[3]]);
-    Ok((name, qtype, qclass, after_name + 4))
+    Ok((name_len, qtype, qclass, after_name + 4))
 }
 
 fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), DnsWireError> {
+    let mut buf = [0u8; MAX_DNS_NAME_LEN];
+    let (len, next) = decode_name_into(packet, start, MAX_COMPRESSION_JUMPS, &mut buf)?;
+    Ok((
+        String::from_utf8(buf[..len].to_vec()).expect("validated DNS name bytes are ASCII UTF-8"),
+        next,
+    ))
+}
+
+fn decode_name_into(
+    packet: &[u8],
+    start: usize,
+    max_jumps: usize,
+    out: &mut [u8],
+) -> Result<(usize, usize), DnsWireError> {
     let mut pos = start;
     let mut end_offset: Option<usize> = None;
     let mut jumps = 0usize;
     let mut wire_len = 0usize;
-    let mut out = String::new();
+    let mut written = 0usize;
 
     loop {
         let len_byte = *packet.get(pos).ok_or(DnsWireError::Truncated)?;
@@ -369,7 +541,7 @@ fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), DnsWireEr
                     if wire_len > MAX_DNS_NAME_LEN {
                         return Err(DnsWireError::InvalidLabel);
                     }
-                    return Ok((out, end_offset.unwrap_or(pos + 1)));
+                    return Ok((written, end_offset.unwrap_or(pos + 1)));
                 }
 
                 let label_len = usize::from(len_byte);
@@ -383,17 +555,22 @@ fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), DnsWireEr
                 let label = packet
                     .get(pos + 1..pos + 1 + label_len)
                     .ok_or(DnsWireError::Truncated)?;
-                if !label
-                    .iter()
-                    .all(|byte| byte.is_ascii_graphic() && *byte != b'.')
-                {
+                if written > 0 {
+                    if written >= out.len() {
+                        return Err(DnsWireError::InvalidLabel);
+                    }
+                    out[written] = b'.';
+                    written += 1;
+                }
+                if written + label_len > out.len() {
                     return Err(DnsWireError::InvalidLabel);
                 }
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                for byte in label {
-                    out.push(byte.to_ascii_lowercase() as char);
+                for &byte in label {
+                    if !byte.is_ascii_graphic() || byte == b'.' {
+                        return Err(DnsWireError::InvalidLabel);
+                    }
+                    out[written] = byte.to_ascii_lowercase();
+                    written += 1;
                 }
                 pos += 1 + label_len;
             }
@@ -404,7 +581,7 @@ fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), DnsWireEr
                     end_offset = Some(pos + 2);
                 }
                 jumps += 1;
-                if jumps > MAX_COMPRESSION_JUMPS {
+                if jumps > max_jumps {
                     return Err(DnsWireError::CompressionLoop);
                 }
                 if pointer < DNS_HEADER_LEN || pointer >= packet.len() {
@@ -640,5 +817,276 @@ mod tests {
             normalize_dns_name(&"a".repeat(64)),
             Err(DnsWireError::InvalidName)
         );
+    }
+
+    #[test]
+    fn rejects_answer_snapshot_exceeding_address_or_rr_limits() {
+        let mut answers_64 = Vec::with_capacity(MAX_EXTRACTED_ANSWERS);
+        for idx in 1..=MAX_EXTRACTED_ANSWERS {
+            answers_64.push((
+                "many.test",
+                1u16,
+                DNS_CLASS_IN,
+                60u32,
+                vec![198, 51, 100, idx as u8],
+            ));
+        }
+        let borrowed_64: Vec<(&str, u16, u16, u32, &[u8])> = answers_64
+            .iter()
+            .map(|(o, t, c, ttl, d)| (*o, *t, *c, *ttl, d.as_slice()))
+            .collect();
+        let pkt_64 = build_response(
+            0x1111,
+            0x8180,
+            Some(("many.test", RecordType::A, DNS_CLASS_IN)),
+            &borrowed_64,
+        );
+        let ok_64 = decode_response(&pkt_64, 0x1111, "many.test", RecordType::A).unwrap();
+        assert_eq!(ok_64.addresses.len(), MAX_EXTRACTED_ANSWERS);
+        assert!(!ok_64.truncated);
+
+        let mut answers_65 = answers_64;
+        answers_65.push(("many.test", 1u16, DNS_CLASS_IN, 60u32, vec![10, 0, 0, 1]));
+        let borrowed_65: Vec<(&str, u16, u16, u32, &[u8])> = answers_65
+            .iter()
+            .map(|(o, t, c, ttl, d)| (*o, *t, *c, *ttl, d.as_slice()))
+            .collect();
+        let pkt_65 = build_response(
+            0x1111,
+            0x8180,
+            Some(("many.test", RecordType::A, DNS_CLASS_IN)),
+            &borrowed_65,
+        );
+        assert_eq!(
+            decode_response(&pkt_65, 0x1111, "many.test", RecordType::A),
+            Err(DnsWireError::TooManyRecords)
+        );
+
+        let mut header_too_many = build_response(
+            0x1112,
+            0x8180,
+            Some(("many.test", RecordType::A, DNS_CLASS_IN)),
+            &[],
+        );
+        header_too_many[6..8].copy_from_slice(&((MAX_ANSWER_RRS as u16) + 1).to_be_bytes());
+        assert_eq!(
+            decode_response(&header_too_many, 0x1112, "many.test", RecordType::A),
+            Err(DnsWireError::TooManyRecords)
+        );
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn production_dns_header_validation() {
+    let packet: [u8; DNS_HEADER_LEN] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= DNS_HEADER_LEN);
+    let expected_id: u16 = kani::any();
+
+    let result = parse_response_header(&packet[..len], expected_id);
+    if len < DNS_HEADER_LEN {
+        assert_eq!(result.err(), Some(DnsWireError::Truncated));
+        return;
+    }
+
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    if id != expected_id {
+        assert_eq!(result.err(), Some(DnsWireError::IdMismatch));
+        return;
+    }
+
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if (flags & 0x8000) == 0 {
+        assert_eq!(result.err(), Some(DnsWireError::NotAResponse));
+        return;
+    }
+
+    let truncated = (flags & 0x0200) != 0;
+    let rcode_raw = (flags & 0x000F) as u8;
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    if qdcount > 1 || (qdcount == 0 && !truncated) {
+        assert_eq!(result.err(), Some(DnsWireError::QuestionMismatch));
+    } else {
+        let header = result.expect("valid header passes");
+        assert_eq!(header.id, expected_id);
+        assert_eq!(header.truncated, truncated);
+        assert_eq!(header.qdcount, qdcount);
+        assert_eq!(header.ancount, ancount);
+        assert_eq!(header.rcode, ResponseCode::from_u8(rcode_raw));
+        assert_eq!(header.rcode.as_u8(), rcode_raw);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn production_dns_query_and_answer_roundtrip() {
+    let id: u16 = kani::any();
+    let ch: u8 = kani::any();
+    kani::assume(ch.is_ascii_graphic() && ch != b'.');
+    let is_v6: bool = kani::any();
+    let qtype = if is_v6 {
+        RecordType::Aaaa
+    } else {
+        RecordType::A
+    };
+
+    let mut wire = [0u8; 32];
+    let written = encode_query_into(id, &[ch], qtype, &mut wire)
+        .expect("single-character graphic host is valid");
+    assert_eq!(written, DNS_HEADER_LEN + 3 + 4 + 11);
+    assert_eq!(u16::from_be_bytes([wire[0], wire[1]]), id);
+    assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 0x0100);
+    assert_eq!(u16::from_be_bytes([wire[4], wire[5]]), 1);
+    assert_eq!(u16::from_be_bytes([wire[10], wire[11]]), 1);
+    assert_eq!(
+        u16::from_be_bytes([wire[DNS_HEADER_LEN + 10], wire[DNS_HEADER_LEN + 11]]),
+        EDNS0_UDP_PAYLOAD_SIZE
+    );
+
+    let mut name_out = [0u8; 4];
+    let (name_len, decoded_qtype, decoded_qclass, q_end) =
+        decode_question_into(&wire[..written], DNS_HEADER_LEN, &mut name_out)
+            .expect("encoded question decodes");
+    assert_eq!(&name_out[..name_len], &[ch.to_ascii_lowercase()]);
+    assert_eq!(decoded_qtype, qtype as u16);
+    assert_eq!(decoded_qclass, DNS_CLASS_IN);
+    assert_eq!(q_end, DNS_HEADER_LEN + 3 + 4);
+
+    let rdata_buf: [u8; 17] = kani::any();
+    let rdata_len: usize = kani::any();
+    kani::assume(rdata_len <= rdata_buf.len());
+    let expected_len = if is_v6 { 16 } else { 4 };
+    let parsed_ip = parse_rdata_ip(qtype, &rdata_buf[..rdata_len]);
+    if rdata_len != expected_len {
+        assert_eq!(parsed_ip, Err(DnsWireError::InvalidRecord));
+    } else if is_v6 {
+        let octets: [u8; 16] = rdata_buf[..16].try_into().unwrap();
+        let Ok(IpAddr::V6(ip)) = parsed_ip else {
+            panic!("expected IPv6 record");
+        };
+        assert_eq!(u128::from(ip), u128::from_be_bytes(octets));
+    } else {
+        let octets: [u8; 4] = rdata_buf[..4].try_into().unwrap();
+        let Ok(IpAddr::V4(ip)) = parsed_ip else {
+            panic!("expected IPv4 record");
+        };
+        assert_eq!(u32::from(ip), u32::from_be_bytes(octets));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn production_dns_name_pointer_bounds() {
+    let tail: [u8; 4] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= tail.len());
+
+    let mut packet = [0u8; DNS_HEADER_LEN + 4];
+    packet[DNS_HEADER_LEN..DNS_HEADER_LEN + len].copy_from_slice(&tail[..len]);
+    let slice = &packet[..DNS_HEADER_LEN + len];
+    let mut out = [0u8; 4];
+
+    let result = decode_name_into(slice, DNS_HEADER_LEN, 2, &mut out);
+    if len == 0 {
+        assert_eq!(result, Err(DnsWireError::Truncated));
+        return;
+    }
+
+    match tail[0] & 0xC0 {
+        0x40 | 0x80 => assert_eq!(result, Err(DnsWireError::InvalidLabel)),
+        0xC0 => {
+            if len < 2 {
+                assert_eq!(result, Err(DnsWireError::Truncated));
+            } else {
+                let ptr = usize::from(u16::from_be_bytes([tail[0] & 0x3F, tail[1]]));
+                if ptr < DNS_HEADER_LEN || ptr >= slice.len() {
+                    assert_eq!(result, Err(DnsWireError::InvalidLabel));
+                } else if ptr == DNS_HEADER_LEN {
+                    assert_eq!(result, Err(DnsWireError::CompressionLoop));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Ok((name_len, next)) = result {
+        assert!(name_len <= out.len());
+        assert!(next > DNS_HEADER_LEN && next <= slice.len());
+        assert!(!out[..name_len].iter().any(|b| b.is_ascii_uppercase()));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn production_dns_snapshot_completeness() {
+    let ancount: u16 = kani::any();
+    let max_rrs: usize = kani::any();
+    kani::assume(max_rrs <= MAX_ANSWER_RRS);
+    let rr_res = check_answer_rr_count(ancount, max_rrs);
+    if usize::from(ancount) > max_rrs {
+        assert_eq!(rr_res, Err(DnsWireError::TooManyRecords));
+    } else {
+        assert_eq!(rr_res, Ok(usize::from(ancount)));
+    }
+
+    let len: usize = kani::any();
+    kani::assume(len <= 4);
+    let mut records = [(0u8, 0u8, 0u32); 4];
+    let mut matching = 0usize;
+    for i in 0..len {
+        let owner: u8 = kani::any();
+        let addr: u8 = kani::any();
+        let ttl: u32 = kani::any();
+        kani::assume(owner < 2);
+        if owner == 0 {
+            matching += 1;
+        }
+        records[i] = (owner, addr, ttl);
+    }
+
+    let init_ttl = if kani::any() { Some(kani::any()) } else { None };
+    let collected = collect_canonical_answers_bounded(&0u8, &records[..len], 2, init_ttl);
+    if matching > 2 {
+        assert_eq!(collected, Err(DnsWireError::TooManyRecords));
+    } else {
+        let (addrs, out_ttl) = collected.expect("within extracted limit");
+        assert_eq!(addrs.len(), matching);
+        if matching == 0 {
+            assert_eq!(out_ttl, init_ttl);
+        } else {
+            assert!(out_ttl.is_some());
+        }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn production_dns_cname_chain_bounds() {
+    let start: u8 = kani::any();
+    kani::assume(start < 4);
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+
+    let mut edges = [(0u8, 0u8, 0u32); 3];
+    for i in 0..len {
+        let owner: u8 = kani::any();
+        let target: u8 = kani::any();
+        let ttl: u32 = kani::any();
+        kani::assume(owner < 4 && target < 4);
+        edges[i] = (owner, target, ttl);
+    }
+
+    let result = resolve_cname_chain_bounded(start, &edges[..len], 2);
+    if let Ok((canonical, min_ttl)) = result {
+        assert!(edges[..len].iter().all(|(owner, _, _)| *owner != canonical));
+        assert_eq!(min_ttl.is_some(), canonical != start);
+    } else {
+        assert_eq!(result, Err(DnsWireError::CnameLoop));
     }
 }

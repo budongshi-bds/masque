@@ -11,11 +11,13 @@ use tokio::sync::Semaphore;
 use crate::config::{
     DnsIpStrategy, DnsMode, DnsProtocol, DnsSection, DnsUpstream, parse_dns_upstream,
 };
-use crate::dns::{RecordType, ResponseCode, normalize_dns_name};
+use crate::dns::{RecordType, normalize_dns_name};
 
+mod strategy;
 mod system_files;
 mod transport;
 
+use self::strategy::{IpFamilyOrder, ResponseAction, classify_upstream_response, dedup_ips};
 use self::system_files::{HostsTable, load_system_hosts, load_system_resolv_conf};
 use self::transport::{TlsClientContexts, UpstreamTransport};
 
@@ -158,7 +160,7 @@ impl TargetResolver {
                     })
                     .await?;
                 let ips: Vec<IpAddr> = addresses.into_iter().map(|addr| addr.ip()).collect();
-                Ok(apply_ip_strategy(&ips, ip_strategy)
+                Ok(apply_strategy_preserving_unspecified(&ips, ip_strategy)
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
                     .collect())
@@ -186,7 +188,7 @@ impl TargetResolver {
                 let _permits = (local, global);
 
                 if *use_hosts_file && let Some(host_ips) = hosts.lookup(&host) {
-                    let filtered = apply_ip_strategy(host_ips, *ip_strategy);
+                    let filtered = apply_strategy_preserving_unspecified(host_ips, *ip_strategy);
                     if filtered.is_empty() {
                         return Err(io::Error::new(
                             ErrorKind::NotFound,
@@ -347,7 +349,13 @@ fn combine_dual_stack(
         (Ok(FailoverOutcome::Addresses(addrs)), Err(_))
         | (Err(_), Ok(FailoverOutcome::Addresses(addrs))) => Ok(dedup_ips(addrs)),
         (Ok(_), Err(err)) | (Err(err), Ok(_)) => Err(err),
-        (Err(err), Err(_)) => Err(err),
+        (Err(err1), Err(err2)) => {
+            if err2.kind() == ErrorKind::TimedOut {
+                Err(err2)
+            } else {
+                Err(err1)
+            }
+        }
     }
 }
 
@@ -367,13 +375,24 @@ async fn query_with_failover(
     let mut last_error: Option<io::Error> = None;
     for upstream in upstreams {
         match tokio::time::timeout(query_timeout, upstream.exchange(host, qtype)).await {
-            Ok(Ok(response)) => match response.rcode {
-                ResponseCode::NoError => return Ok(FailoverOutcome::Addresses(response.addresses)),
-                ResponseCode::NxDomain => return Ok(FailoverOutcome::NxDomain),
-                other => {
-                    last_error = Some(io::Error::other(format!("upstream DNS returned {other:?}")));
+            Ok(Ok(response)) => {
+                match classify_upstream_response(response.truncated, response.rcode.as_u8()) {
+                    ResponseAction::AcceptAddresses => {
+                        return Ok(FailoverOutcome::Addresses(response.addresses));
+                    }
+                    ResponseAction::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
+                    ResponseAction::RetryNextUpstream => {
+                        last_error = Some(if response.truncated {
+                            io::Error::new(
+                                ErrorKind::InvalidData,
+                                "upstream DNS returned truncated response",
+                            )
+                        } else {
+                            io::Error::other(format!("upstream DNS returned {:?}", response.rcode))
+                        });
+                    }
                 }
-            },
+            }
             Ok(Err(error)) => {
                 last_error = Some(error);
             }
@@ -389,40 +408,24 @@ async fn query_with_failover(
     Err(last_error.unwrap_or_else(|| io::Error::other("all DNS upstreams failed")))
 }
 
-fn apply_ip_strategy(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
+fn apply_strategy_preserving_unspecified(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
+    let mut selected = apply_ip_strategy(ips, strategy);
     for &ip in ips {
-        if ip.is_ipv4() {
-            if !v4.contains(&ip) {
-                v4.push(ip);
-            }
-        } else if !v6.contains(&ip) {
-            v6.push(ip);
+        if ip.to_canonical().is_unspecified() && !selected.contains(&ip) {
+            selected.push(ip);
         }
     }
-    match strategy {
-        DnsIpStrategy::Ipv6First => {
-            v6.extend(v4);
-            v6
-        }
-        DnsIpStrategy::Ipv4First => {
-            v4.extend(v6);
-            v4
-        }
-        DnsIpStrategy::Ipv4Only => v4,
-        DnsIpStrategy::Ipv6Only => v6,
-    }
+    selected
 }
 
-fn dedup_ips(ips: Vec<IpAddr>) -> Vec<IpAddr> {
-    let mut unique = Vec::with_capacity(ips.len());
-    for ip in ips {
-        if !unique.contains(&ip) {
-            unique.push(ip);
-        }
-    }
-    unique
+fn apply_ip_strategy(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
+    let order = match strategy {
+        DnsIpStrategy::Ipv6First => IpFamilyOrder::Ipv6First,
+        DnsIpStrategy::Ipv4First => IpFamilyOrder::Ipv4First,
+        DnsIpStrategy::Ipv4Only => IpFamilyOrder::Ipv4Only,
+        DnsIpStrategy::Ipv6Only => IpFamilyOrder::Ipv6Only,
+    };
+    strategy::apply_ip_strategy(ips, order)
 }
 
 #[cfg(test)]
@@ -1214,5 +1217,201 @@ mod tests {
         doh_task.abort();
         h1_task.abort();
         doq_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_truncated_response_fails_over_to_backup_upstream() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 77);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77);
+        let (_, tc_tcp_addr, udp_dummy, tc_tcp_task) =
+            spawn_mock_udp_and_tcp_dns(v4, v6, false).await;
+        udp_dummy.abort();
+        tc_tcp_task.abort();
+
+        let bad_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_tcp.local_addr().unwrap();
+        let bad_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = bad_tcp.accept().await {
+                tokio::spawn(async move {
+                    let mut len_buf = [0_u8; 2];
+                    while stream.read_exact(&mut len_buf).await.is_ok() {
+                        let qlen = usize::from(u16::from_be_bytes(len_buf));
+                        let mut q = vec![0_u8; qlen];
+                        if stream.read_exact(&mut q).await.is_err() {
+                            break;
+                        }
+                        let resp = mock_dns_answer(&q, v4, v6, true);
+                        let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                        let _ = stream.write_all(&resp).await;
+                    }
+                });
+            }
+        });
+
+        let (_udp, good_addr, good_udp_task, good_tcp_task) =
+            spawn_mock_udp_and_tcp_dns(v4, v6, false).await;
+        good_udp_task.abort();
+        let _ = tc_tcp_addr;
+
+        // First TCP upstream returns TC=1; backup TCP upstream returns full answer.
+        let dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 2,
+            use_hosts_file: false,
+            upstreams: vec![format!("tcp://{bad_addr}"), format!("tcp://{good_addr}")],
+            ..DnsSection::default()
+        };
+        let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+        let addrs = resolver
+            .lookup("truncated.example.test".into(), 443)
+            .await
+            .unwrap();
+        assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(v4), 443)]);
+
+        // If every TCP upstream returns TC=1, lookup fails with InvalidData.
+        let only_bad = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 2,
+            use_hosts_file: false,
+            upstreams: vec![format!("tcp://{bad_addr}")],
+            ..DnsSection::default()
+        };
+        let bad_resolver = ResolverBudget::from_config(&only_bad).unwrap().connection();
+        let err = bad_resolver
+            .lookup("truncated.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        bad_task.abort();
+        good_tcp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hosts_unspecified_blocks_bypass_network_dns_and_fail_policy_closed() {
+        let v4 = Ipv4Addr::new(192, 0, 2, 55);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x55);
+        let (udp_addr, _tcp_addr, udp_task, tcp_task) =
+            spawn_mock_udp_and_tcp_dns(v4, v6, false).await;
+
+        let hosts = system_files::parse_hosts_file(
+            "0.0.0.0 blocked4.test\n:: blocked6.test\n0.0.0.0 mixed.test\n192.0.2.10 mixed.test\n",
+        );
+        let policy =
+            crate::policy::TargetPolicy::new(&["0.0.0.0/0".into(), "::/0".into()], &[]).unwrap();
+
+        for strategy in [
+            DnsIpStrategy::Ipv4Only,
+            DnsIpStrategy::Ipv6Only,
+            DnsIpStrategy::Ipv4First,
+            DnsIpStrategy::Ipv6First,
+        ] {
+            let resolver = TargetResolver {
+                global: Arc::new(Semaphore::new(4)),
+                local: Arc::new(Semaphore::new(MAX_LOOKUPS_PER_CONNECTION)),
+                engine: Arc::new(ResolverEngine::Async {
+                    ip_strategy: strategy,
+                    query_timeout: Duration::from_secs(1),
+                    use_hosts_file: true,
+                    hosts: hosts.clone(),
+                    search: Vec::new(),
+                    ndots: 1,
+                    custom_upstreams: true,
+                    upstreams: vec![UpstreamTransport::Udp(udp_addr)],
+                }),
+            };
+
+            for host in ["blocked4.test", "blocked6.test", "mixed.test"] {
+                let resolved = resolver.lookup(host.to_string(), 443).await.unwrap();
+                assert!(
+                    resolved
+                        .iter()
+                        .any(|addr| addr.ip().to_canonical().is_unspecified()),
+                    "missing unspecified sentinel for {host} under {strategy:?}"
+                );
+                let failure = crate::tunnel::target::resolve_allowed(
+                    host,
+                    443,
+                    &policy,
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                    &resolver,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    failure.status, 403,
+                    "expected 403 for {host} under {strategy:?}"
+                );
+            }
+        }
+
+        udp_task.abort();
+        tcp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn async_timeout_and_failure_release_both_permit_slots() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let timeout_dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 1,
+            max_concurrent_lookups: 1,
+            use_hosts_file: false,
+            upstreams: vec![format!("udp://{}", silent.local_addr().unwrap())],
+            ..DnsSection::default()
+        };
+        let budget = ResolverBudget::from_config(&timeout_dns).unwrap();
+        let resolver = budget.connection();
+        let err = resolver
+            .lookup("silent.example.test".into(), 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(budget.global.available_permits(), 1);
+        assert_eq!(
+            resolver.local.available_permits(),
+            MAX_LOOKUPS_PER_CONNECTION
+        );
+
+        let unreachable_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let fail_dns = DnsSection {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv4Only,
+            query_timeout_secs: 2,
+            max_concurrent_lookups: 1,
+            use_hosts_file: false,
+            upstreams: vec![format!("tcp://{unreachable_port}")],
+            ..DnsSection::default()
+        };
+        let fail_budget = ResolverBudget::from_config(&fail_dns).unwrap();
+        let fail_resolver = fail_budget.connection();
+        assert!(
+            fail_resolver
+                .lookup("closed.example.test".into(), 443)
+                .await
+                .is_err()
+        );
+        assert_eq!(fail_budget.global.available_permits(), 1);
+        assert_eq!(
+            fail_resolver.local.available_permits(),
+            MAX_LOOKUPS_PER_CONNECTION
+        );
+    }
+
+    #[test]
+    fn async_lookup_future_stays_compact() {
+        let resolver = ResolverBudget::default().connection();
+        let fut = resolver.lookup("example.test".into(), 443);
+        let size = std::mem::size_of_val(&fut);
+        assert!(
+            size < 4096,
+            "TargetResolver::lookup future grew unexpectedly large: {size} bytes"
+        );
     }
 }

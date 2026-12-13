@@ -643,3 +643,194 @@ fn udp_stage_retention() {
         assert_eq!(stage.capacity(), before);
     }
 }
+
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/resolver/strategy.rs"]
+mod dns_strategy;
+
+fn contains_u8(slice: &[u8], needle: u8) -> bool {
+    let mut k = 0;
+    while k < slice.len() {
+        if slice[k] == needle {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn dns_ip_strategy_partition() {
+    use dns_strategy::{IpFamilyOrder, partition_unique_into};
+
+    // 0, 1 represent two distinct IPv4 addresses; 2, 3 represent two distinct IPv6 addresses.
+    let mut addrs = [0u8; 3];
+    for slot in &mut addrs {
+        let pick: u8 = kani::any();
+        kani::assume(pick < 4);
+        *slot = pick;
+    }
+    let len: usize = kani::any();
+    kani::assume(len <= addrs.len());
+    let input = &addrs[..len];
+
+    let order_idx: u8 = kani::any();
+    kani::assume(order_idx < 4);
+    let order = match order_idx {
+        0 => IpFamilyOrder::Ipv6First,
+        1 => IpFamilyOrder::Ipv4First,
+        2 => IpFamilyOrder::Ipv4Only,
+        _ => IpFamilyOrder::Ipv6Only,
+    };
+
+    let mut buf = [0u8; 3];
+    let out_len = partition_unique_into(input, |x| x < 2, order, &mut buf);
+    let out = &buf[..out_len];
+    assert!(out_len <= len);
+
+    for i in 0..out_len {
+        assert!(contains_u8(input, out[i]));
+        for j in (i + 1)..out_len {
+            assert_ne!(out[i], out[j]);
+        }
+    }
+
+    for &item in input {
+        let expected = match order {
+            IpFamilyOrder::Ipv4Only => item < 2,
+            IpFamilyOrder::Ipv6Only => item >= 2,
+            IpFamilyOrder::Ipv4First | IpFamilyOrder::Ipv6First => true,
+        };
+        assert_eq!(contains_u8(out, item), expected);
+    }
+
+    for i in 0..out_len {
+        match order {
+            IpFamilyOrder::Ipv4Only => {
+                assert!(out[i] < 2);
+            }
+            IpFamilyOrder::Ipv6Only => {
+                assert!(out[i] >= 2);
+            }
+            IpFamilyOrder::Ipv4First => {
+                for j in (i + 1)..out_len {
+                    assert!(!(out[i] >= 2 && out[j] < 2));
+                }
+            }
+            IpFamilyOrder::Ipv6First => {
+                for j in (i + 1)..out_len {
+                    assert!(!(out[i] < 2 && out[j] >= 2));
+                }
+            }
+        }
+    }
+
+    // First-occurrence order within each family must match input order.
+    let first_index = |needle: u8| -> usize {
+        let mut idx = 0;
+        while idx < len {
+            if input[idx] == needle {
+                return idx;
+            }
+            idx += 1;
+        }
+        unreachable!()
+    };
+    for i in 0..out_len {
+        for j in (i + 1)..out_len {
+            if (out[i] < 2) == (out[j] < 2) {
+                assert!(first_index(out[i]) < first_index(out[j]));
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn dns_failover_rejects_truncated() {
+    use dns_strategy::{ResponseAction, classify_upstream_response};
+
+    let truncated: bool = kani::any();
+    let rcode: u8 = kani::any();
+    kani::assume(rcode <= 15);
+    let action = classify_upstream_response(truncated, rcode);
+
+    if truncated {
+        assert_eq!(action, ResponseAction::RetryNextUpstream);
+    } else if rcode == 0 {
+        assert_eq!(action, ResponseAction::AcceptAddresses);
+    } else if rcode == 3 {
+        assert_eq!(action, ResponseAction::AcceptNxDomain);
+    } else {
+        assert_eq!(action, ResponseAction::RetryNextUpstream);
+    }
+
+    // Two-upstream failover sequence: a truncated first response (e.g., over
+    // TCP/DoT/DoH/DoQ) must continue to the backup upstream.
+    let truncated2: bool = kani::any();
+    let rcode2: u8 = kani::any();
+    kani::assume(rcode2 <= 15);
+    let mut accepted_from = None;
+    for (idx, (tc, rc)) in [(truncated, rcode), (truncated2, rcode2)]
+        .into_iter()
+        .enumerate()
+    {
+        match classify_upstream_response(tc, rc) {
+            ResponseAction::AcceptAddresses | ResponseAction::AcceptNxDomain => {
+                accepted_from = Some(idx);
+                break;
+            }
+            ResponseAction::RetryNextUpstream => {}
+        }
+    }
+    if truncated && truncated2 {
+        assert_eq!(accepted_from, None);
+    } else if truncated && (rcode2 == 0 || rcode2 == 3) {
+        assert_eq!(accepted_from, Some(1));
+    }
+}
+
+#[kani::proof]
+fn dns_permit_lifecycle() {
+    use dns_strategy::{LookupOutcome, PermitAccounting};
+
+    let local_cap: usize = kani::any();
+    let global_cap: usize = kani::any();
+    kani::assume((1..=8).contains(&local_cap));
+    kani::assume((1..=4096).contains(&global_cap));
+
+    let local_used: usize = kani::any();
+    let global_used: usize = kani::any();
+    kani::assume(local_used <= local_cap && global_used <= global_cap);
+
+    let initial = PermitAccounting {
+        local_used,
+        local_cap,
+        global_used,
+        global_cap,
+    };
+    let mut acct = initial;
+
+    match acct.try_acquire() {
+        Ok(permit) => {
+            assert!(local_used < local_cap && global_used < global_cap);
+            assert_eq!(acct.local_used, local_used + 1);
+            assert_eq!(acct.global_used, global_used + 1);
+            assert!(acct.local_used <= acct.local_cap);
+            assert!(acct.global_used <= acct.global_cap);
+
+            let outcome = match kani::any::<u8>() {
+                0 => LookupOutcome::Success,
+                1 => LookupOutcome::UpstreamError,
+                2 => LookupOutcome::Timeout,
+                _ => LookupOutcome::Cancelled,
+            };
+            acct.finish(permit, outcome);
+            assert_eq!(acct, initial);
+        }
+        Err(()) => {
+            assert!(local_used == local_cap || global_used == global_cap);
+            assert_eq!(acct, initial);
+        }
+    }
+}

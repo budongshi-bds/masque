@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use boring::asn1::Asn1Time;
 use boring::bn::BigNum;
 use boring::hash::MessageDigest;
@@ -22,7 +24,9 @@ use tokio::task::JoinHandle;
 
 use masque::capsule::decoder::CapsuleDecoder;
 use masque::capsule::{CapsuleFrame, encoder};
-use masque::config::{DnsIpStrategy, DnsMode, ListenerSection, ListenerTransport, ServerConfig};
+use masque::config::{
+    AuthMode, BasicUser, DnsIpStrategy, DnsMode, ListenerSection, ListenerTransport, ServerConfig,
+};
 use masque::datagram;
 use masque::server::Server;
 
@@ -755,4 +759,166 @@ async fn live_server_resolves_targets_via_udp_dot_doh_and_doq_upstreams() {
     dot_dns_task.abort();
     doh_dns_task.abort();
     doq_dns_task.abort();
+}
+
+#[tokio::test]
+async fn live_server_maps_dns_query_timeout_to_504_dns_timeout() {
+    let dir = support::TempDir::new("masque-async-dns-timeout");
+    let ca_path = dir.path().join("unused-ca.crt");
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = server_config_with_both_transports(
+        dir.path(),
+        &ca_path,
+        DnsIpStrategy::Ipv4Only,
+        vec![format!("udp://{}", silent.local_addr().unwrap())],
+    );
+    cfg.dns.query_timeout_secs = 1;
+    cfg.dns.ca_cert_path = None;
+    cfg.tcp_proxy.connect_timeout_secs = 10;
+    cfg.tcp_proxy.include_proxy_status = true;
+    cfg.udp_proxy.connect_timeout_secs = 10;
+    cfg.udp_proxy.include_proxy_status = true;
+    let credentials = format!("Basic {}", STANDARD.encode("alice:secret"));
+    let password_hash = masque::auth::hash_password(b"secret").unwrap();
+    for listener in &mut cfg.listeners {
+        listener.auth.enabled = true;
+        listener.auth.mode = AuthMode::Basic;
+        listener.auth.users = vec![BasicUser {
+            username: "alice".into(),
+            password_hash: password_hash.clone(),
+        }];
+    }
+
+    let mut server = Server::bind(cfg).await.unwrap();
+    let addrs = server.listen_addrs().to_vec();
+    let h3_addr = addrs[0];
+    let h2_addr = addrs[1];
+    let srv_task = tokio::spawn(async move {
+        server.run().await.unwrap();
+    });
+
+    // HTTP/2 CONNECT hitting resolver's 1s query timeout before the 10s connect deadline.
+    let (mut h2_client, driver) = connect_h2_client(h2_addr).await;
+    let h2_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("timedout.example.test:443")
+        .header("proxy-authorization", credentials.as_str())
+        .body(())
+        .unwrap();
+    let (h2_resp, _) = h2_client.send_request(h2_req, true).unwrap();
+    let h2_resp = tokio::time::timeout(TIMEOUT, h2_resp)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h2_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        h2_resp
+            .headers()
+            .get("proxy-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("masque; error=dns_timeout")
+    );
+    driver.abort();
+
+    // HTTP/3 CONNECT hitting resolver's 1s query timeout before the 10s connect deadline.
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.connect(h3_addr).await.unwrap();
+    let local = sock.local_addr().unwrap();
+    let mut qcfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+    qcfg.verify_peer(false);
+    qcfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+        .unwrap();
+    qcfg.set_max_idle_timeout(5_000);
+    qcfg.set_initial_max_data(1024 * 1024);
+    qcfg.set_initial_max_stream_data_bidi_local(256 * 1024);
+    qcfg.set_initial_max_stream_data_bidi_remote(256 * 1024);
+    qcfg.set_initial_max_stream_data_uni(256 * 1024);
+    qcfg.set_initial_max_streams_bidi(8);
+    qcfg.set_initial_max_streams_uni(8);
+    let scid = quiche::ConnectionId::from_ref(&[2_u8; 16]);
+    let mut quic = quiche::connect(Some("localhost"), &scid, local, h3_addr, &mut qcfg).unwrap();
+    let mut out = [0_u8; 1350];
+    let mut inp = [0_u8; 2048];
+    while !quic.is_established() {
+        while let Ok((len, _)) = quic.send(&mut out) {
+            sock.send(&out[..len]).await.unwrap();
+        }
+        let len = tokio::time::timeout(TIMEOUT, sock.recv(&mut inp))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = quic.recv(
+            &mut inp[..len],
+            quiche::RecvInfo {
+                from: h3_addr,
+                to: local,
+            },
+        );
+    }
+    let mut h3_cfg = quiche::h3::Config::new().unwrap();
+    h3_cfg.enable_extended_connect(true);
+    let mut h3 = quiche::h3::Connection::with_transport(&mut quic, &h3_cfg).unwrap();
+    let stream_id = h3
+        .send_request(
+            &mut quic,
+            &[
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":authority", b"timedout.example.test:443"),
+                quiche::h3::Header::new(b"proxy-authorization", credentials.as_bytes()),
+            ],
+            false,
+        )
+        .unwrap();
+
+    let mut observed: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while observed.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "H3 timeout test timed out"
+        );
+        while let Ok((len, _)) = quic.send(&mut out) {
+            sock.send(&out[..len]).await.unwrap();
+        }
+        let wait = quic
+            .timeout()
+            .unwrap_or(Duration::from_millis(20))
+            .min(Duration::from_millis(20));
+        tokio::select! {
+            recv = sock.recv(&mut inp) => {
+                let len = recv.unwrap();
+                let _ = quic.recv(&mut inp[..len], quiche::RecvInfo { from: h3_addr, to: local });
+            }
+            () = tokio::time::sleep(wait) => {
+                quic.on_timeout();
+            }
+        }
+        loop {
+            match h3.poll(&mut quic) {
+                Ok((id, quiche::h3::Event::Headers { list, .. })) if id == stream_id => {
+                    let status = list
+                        .iter()
+                        .find(|h| h.name() == b":status")
+                        .map(|h| h.value().to_vec())
+                        .unwrap();
+                    let proxy_status = list
+                        .iter()
+                        .find(|h| h.name() == b"proxy-status")
+                        .map(|h| h.value().to_vec());
+                    observed = Some((status, proxy_status));
+                }
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(error) => panic!("H3 error: {error}"),
+            }
+        }
+    }
+    let (status, proxy_status) = observed.unwrap();
+    assert_eq!(status, b"504");
+    assert_eq!(
+        proxy_status.as_deref(),
+        Some(b"masque; error=dns_timeout".as_slice())
+    );
+
+    srv_task.abort();
 }

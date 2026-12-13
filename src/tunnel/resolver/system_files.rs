@@ -168,9 +168,6 @@ pub(crate) fn parse_hosts_file(text: &str) -> HostsTable {
         let Ok(ip) = ip_token.parse::<IpAddr>() else {
             continue;
         };
-        if ip.to_canonical().is_unspecified() {
-            continue;
-        }
         for alias in tokens {
             let Ok(normalized) = crate::dns::normalize_dns_name(alias) else {
                 continue;
@@ -231,13 +228,15 @@ options ndots:3 timeout:5 attempts:4
     }
 
     #[test]
-    fn parses_hosts_file_case_insensitively_and_ignores_unspecified() {
+    fn parses_hosts_file_case_insensitively_and_preserves_unspecified_blocks() {
         let table = parse_hosts_file(
             r#"
 127.0.0.1 localhost localhost.localdomain # loopback
 ::1 Localhost.
 0.0.0.0 blocked.test
-192.0.2.10 app.internal APP
+:: blocked6.test
+0.0.0.0 mixed.test
+192.0.2.10 mixed.test app.internal APP
 2001:db8::10 app.internal
 "#,
         );
@@ -262,6 +261,23 @@ options ndots:3 timeout:5 attempts:4
                 .as_slice()
             )
         );
-        assert_eq!(table.lookup("blocked.test"), None);
+        assert_eq!(
+            table.lookup("blocked.test"),
+            Some([IpAddr::V4(Ipv4Addr::UNSPECIFIED)].as_slice())
+        );
+        assert_eq!(
+            table.lookup("blocked6.test"),
+            Some([IpAddr::V6(Ipv6Addr::UNSPECIFIED)].as_slice())
+        );
+        assert_eq!(
+            table.lookup("mixed.test"),
+            Some(
+                [
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                ]
+                .as_slice()
+            )
+        );
     }
 }
