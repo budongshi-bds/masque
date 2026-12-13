@@ -355,7 +355,7 @@ async fn handle_request(
         RequestKind::Udp(target) => {
             udp::serve(stream_id, target, body, respond, context, tunnel_slot).await
         }
-        RequestKind::Ip(capsule_mode) => {
+        RequestKind::Ip(capsule_mode, scope) => {
             ip::serve(
                 connection_index,
                 stream_id,
@@ -364,6 +364,7 @@ async fn handle_request(
                 context,
                 authenticated_identity,
                 capsule_mode,
+                scope,
                 tunnel_slot,
             )
             .await

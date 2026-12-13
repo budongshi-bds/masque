@@ -12,7 +12,8 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::{debug, info, warn};
 
 use super::super::tun_dispatch::{
-    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses, validate_client_ip_packet,
+    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses_for_scope,
+    validate_client_ip_packet, validate_tun_ip_packet,
 };
 use super::ConnectionContext;
 use super::request::CAPSULE_PROTOCOL;
@@ -26,6 +27,7 @@ use crate::client_identity::ClientIdentity;
 use crate::metrics::TunnelProtocol;
 use crate::routing::{Http2TunRoute, RouteTarget, TunnelOwner};
 use crate::tun::TunSendBatch;
+use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::varint;
 
 const MAX_TUN_QUEUE_PACKETS: usize = 256;
@@ -82,31 +84,35 @@ pub(super) async fn serve(
     context: ConnectionContext,
     authenticated_identity: Option<Arc<ClientIdentity>>,
     capsule_mode: IpCapsuleMode,
+    scope: ConnectIpScope,
     _tunnel_slot: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let stream_id = u64::from(stream_id);
-    let (addresses, pinned) =
-        match lease_ip_addresses(&context.shared, authenticated_identity.as_deref()) {
-            Ok(leased) => leased,
-            Err(IpLeaseError::PinnedConflict(error)) => {
-                let name = authenticated_identity
-                    .as_deref()
-                    .map_or("<unknown>", |identity| identity.name.as_str());
-                warn!(
-                    stream_id,
-                    client = %name,
-                    %error,
-                    "cannot attach HTTP/2 IP tunnel to fixed addresses"
-                );
-                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
-                return Ok(());
-            }
-            Err(IpLeaseError::PoolExhausted) => {
-                warn!(stream_id, "address pool exhausted for HTTP/2 IP tunnel");
-                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
-                return Ok(());
-            }
-        };
+    let (addresses, pinned) = match lease_ip_addresses_for_scope(
+        &context.shared,
+        authenticated_identity.as_deref(),
+        scope,
+    ) {
+        Ok(leased) => leased,
+        Err(IpLeaseError::PinnedConflict(error)) => {
+            let name = authenticated_identity
+                .as_deref()
+                .map_or("<unknown>", |identity| identity.name.as_str());
+            warn!(
+                stream_id,
+                client = %name,
+                %error,
+                "cannot attach HTTP/2 IP tunnel to fixed addresses"
+            );
+            send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(());
+        }
+        Err(IpLeaseError::PoolExhausted) => {
+            warn!(stream_id, "address pool exhausted for HTTP/2 IP tunnel");
+            send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(());
+        }
+    };
 
     let owner = TunnelOwner {
         conn_id: connection_index,
@@ -163,7 +169,11 @@ pub(super) async fn serve(
         Duration::from_secs(context.config.server.idle_timeout_secs),
         send_data(
             &mut send,
-            Bytes::from(encode_ip_setup_capsules(&addresses)),
+            Bytes::from(encode_ip_setup_capsules(
+                &addresses,
+                &scope,
+                &context.shared.ip_policy,
+            )),
             false,
         ),
     )
@@ -255,6 +265,7 @@ pub(super) async fn serve(
                         packet,
                         &addresses,
                         &context.shared.ip_policy,
+                        &scope,
                         stream_id,
                         "http2",
                     ) {
@@ -335,7 +346,9 @@ pub(super) async fn serve(
                     packet.ok_or_else(|| anyhow::anyhow!("HTTP/2 TUN return path closed"))?
                 }
             };
-            if packet.len() <= max_ip_packet {
+            if packet.len() <= max_ip_packet
+                && validate_tun_ip_packet(&packet, &scope, stream_id, "http2")
+            {
                 capsule_pool.prepare(&mut response_capsules, packet.len().saturating_add(16));
                 capsule_mode.encode_packet(&packet, &mut response_capsules);
             }
@@ -347,7 +360,9 @@ pub(super) async fn serve(
                         anyhow::bail!("HTTP/2 TUN return path closed");
                     }
                 };
-                if packet.len() <= max_ip_packet {
+                if packet.len() <= max_ip_packet
+                    && validate_tun_ip_packet(&packet, &scope, stream_id, "http2")
+                {
                     if response_capsules.is_empty() {
                         capsule_pool
                             .prepare(&mut response_capsules, packet.len().saturating_add(16));

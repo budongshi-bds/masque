@@ -420,18 +420,22 @@
         "H3"
       ],
       "precondition": "Inclusive IPv4 or IPv6 ranges and an address query.",
-      "outcome": "Membership agrees with union/intersection for normalized ranges.",
+      "outcome": "Membership and canonical disjoint output agree with union, intersection, subtraction, and ::ffff:0:0/96 mapped IPv6 normalization.",
       "owner": "policy engine",
       "implementation": "src/policy/intervals.rs",
       "tests": [
-        "sorted_interval_engine_matches_cidr_oracle_across_edge_cases"
+        "sorted_interval_engine_matches_cidr_oracle_across_edge_cases",
+        "effective_ranges_agree_with_is_allowed_including_mapped_v6"
       ],
       "evidence": [
         "verification/models/Intervals.lean",
         "ipv4_intervals",
-        "ipv6_intervals"
+        "ipv6_intervals",
+        "ipv4_subtract_intervals",
+        "ipv6_subtract_intervals",
+        "policy_mapped_v6_equivalence"
       ],
-      "scope": "IPv4 Kani uses two arbitrary input ranges (covering u32 checked_add_one). IPv6 Kani uses two ordered cells for merge and lookup. Lean proves membership and canonical output for production left-scan merge, Array partition_point lookup, and two-cursor intersection over Nat; Rust sort_unstable_by ordering remains outside Lean."
+      "scope": "IPv4 Kani checks 2-interval union/intersection and 2x2 subtraction (covering u32 checked_add_one/checked_sub_one). IPv6 Kani checks 1x1 subtraction and single-interval ::ffff:0:0/96 carve-out/union. Lean proves membership and canonical output for production mergeSorted, containsInterval, intersectTwoCursor, and subtractTwoCursor over Nat; Rust sort_unstable_by ordering remains outside Lean."
     },
     {
       "id": "tun.forwarded.datagram",
@@ -757,22 +761,49 @@
     },
     {
       "id": "ip.packet-validation",
-      "source": "RFC 791 and RFC 8200",
+      "source": "RFC 791, RFC 8200, and RFC 9484",
       "strength": "project acceptance",
       "role": "IP proxy",
       "transport": [
         "CONNECT-IP"
       ],
-      "precondition": "A packet enters the egress policy.",
-      "outcome": "Validate the packet envelope and apply fragment and extension policy.",
+      "precondition": "A packet enters CONNECT-IP egress or ingress scope validation.",
+      "outcome": "Validate packet envelope, extension-chain upper-layer protocol resolution, and non-initial IPv6 fragment fail-closed behavior.",
       "owner": "IP proxy",
       "implementation": "crates/masque-wire/src/ip_packet.rs",
       "tests": [
         "ipv6_fragmented_destination_options_accept_all_fragments",
-        "src_addr_v4"
+        "src_addr_v4",
+        "upper_protocol_resolves_v4_and_v6_extension_chains"
       ],
-      "evidence": [],
-      "scope": "Partial packet parser coverage; the bounded header harness omits policy traversal."
+      "evidence": [
+        "production_ip_extension_protocol"
+      ],
+      "scope": "Kani covers up to 56 symbolic bytes (IPv4 header up to 24 bytes and 2-extension IPv6 chains). Isolated H2/H3 TUN integration checks real fragmented IPv6 and scoped forwarding with offload toggled."
+    },
+    {
+      "id": "ip.scope.enforcement",
+      "source": "RFC 9484 §3, §4.7.3",
+      "strength": "MUST",
+      "role": "IP proxy",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "An authenticated CONNECT-IP request carries target and/or ipproto scope variables.",
+      "outcome": "Reject hostnames and explicit ipproto=0 with 501, reject policy-disjoint scopes with 403, lease only the required address family, advertise policy-intersected ROUTE_ADVERTISEMENT, and enforce target/protocol scope on both egress and ingress.",
+      "owner": "IP proxy",
+      "implementation": "src/tunnel/ip_scope.rs",
+      "tests": [
+        "from_uri_target_accepts_ip_cidr_and_nonzero_protocol",
+        "advertised_routes_intersect_policy_and_preserve_unscoped_defaults",
+        "scoped_connect_ip_advertises_policy_intersected_routes_and_single_family_leases",
+        "scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun"
+      ],
+      "evidence": [
+        "connect_ip_scope_narrowing"
+      ],
+      "scope": "Kani proves shared protocol-zero rejection, protocol matching (including fail-closed on None), and family-exact address checks. Portable HTTP/2 and HTTP/3 tests verify status codes, lease family, and advertised routes; isolated Linux TUN tests verify live bidirectional filtering."
     },
     {
       "id": "policy.dns-rebinding",

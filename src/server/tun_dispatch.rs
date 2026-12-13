@@ -11,13 +11,14 @@ use tracing::{debug, error, warn};
 use super::request::{self, ConnectRequest};
 use super::{MAX_TUN_RECV_BATCH, Shared, WakeSender};
 use crate::address_pool::PoolError;
-use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress, IpAddressRange};
+use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress};
 use crate::client_identity::ClientIdentity;
 use crate::config::ServerConfig;
 use crate::ip_packet;
 use crate::policy::TargetPolicy;
 use crate::routing::{Http2TunRoute, RouteTarget, RoutingSnapshot, TunnelOwner};
 use crate::tun::{self, TunManager, TunRecvBatch};
+use crate::tunnel::ip_scope::{ConnectIpScope, ScopeFamily};
 
 pub(super) struct ForwardedTunBatch {
     pub(super) packets: std::vec::IntoIter<(TunnelOwner, Bytes)>,
@@ -57,18 +58,23 @@ impl Shared {
     }
 }
 
-/// Claim either every pinned address for `identity` or one dynamic address per
-/// configured pool family.
-pub(super) fn lease_ip_addresses(
+/// Claim either matching pinned addresses for `identity` or dynamic addresses
+/// matching the required family of `scope`.
+pub(super) fn lease_ip_addresses_for_scope(
     shared: &Shared,
     identity: Option<&ClientIdentity>,
+    scope: ConnectIpScope,
 ) -> Result<(Vec<IpAddr>, bool), IpLeaseError> {
+    let family = scope.required_family();
     if let Some(pinned) = identity.filter(|identity| identity.has_static_addresses()) {
-        let addresses =
-            claim_static_addresses(shared, pinned).map_err(IpLeaseError::PinnedConflict)?;
+        let addresses = claim_static_addresses_for_family(shared, pinned, family)
+            .map_err(IpLeaseError::PinnedConflict)?;
+        if addresses.is_empty() {
+            return Err(IpLeaseError::PoolExhausted);
+        }
         return Ok((addresses, true));
     }
-    let addresses = allocate_pool_addresses(shared);
+    let addresses = allocate_pool_addresses_for_family(shared, family);
     if addresses.is_empty() {
         return Err(IpLeaseError::PoolExhausted);
     }
@@ -80,14 +86,25 @@ pub(super) fn validate_client_ip_packet(
     packet: &[u8],
     assigned_addrs: &[IpAddr],
     ip_policy: &TargetPolicy,
+    scope: &ConnectIpScope,
     stream_id: u64,
     transport: &'static str,
 ) -> bool {
-    let header = match ip_packet::parse_and_check_egress(packet) {
-        Ok(header) => header,
-        Err(error) => {
-            debug!(stream_id, transport, %error, "invalid IP header in client packet");
-            return false;
+    let (header, upper_proto) = if scope.is_scoped() {
+        match ip_packet::parse_egress_with_upper_protocol(packet) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                debug!(stream_id, transport, %error, "invalid IP header in client packet");
+                return false;
+            }
+        }
+    } else {
+        match ip_packet::parse_and_check_egress(packet) {
+            Ok(header) => (header, None),
+            Err(error) => {
+                debug!(stream_id, transport, %error, "invalid IP header in client packet");
+                return false;
+            }
         }
     };
     if !assigned_addrs.contains(&header.src) {
@@ -106,18 +123,70 @@ pub(super) fn validate_client_ip_packet(
         );
         return false;
     }
+    if scope.is_scoped() && !scope.allows_egress(header.dst, upper_proto) {
+        debug!(
+            stream_id,
+            transport,
+            dst = %header.dst,
+            ?upper_proto,
+            "CONNECT-IP scope denied egress packet"
+        );
+        return false;
+    }
     true
 }
 
-/// Take every address pinned to `identity`, or none of them.
-fn claim_static_addresses(
+#[inline]
+pub(super) fn validate_tun_ip_packet(
+    packet: &[u8],
+    scope: &ConnectIpScope,
+    stream_id: u64,
+    transport: &'static str,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    let (header, upper_proto) = match ip_packet::parse_ingress_with_upper_protocol(packet) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            debug!(stream_id, transport, %error, "invalid IP header in TUN packet");
+            return false;
+        }
+    };
+    if !scope.allows_ingress(header.src, upper_proto) {
+        debug!(
+            stream_id,
+            transport,
+            src = %header.src,
+            ?upper_proto,
+            "CONNECT-IP scope denied ingress packet"
+        );
+        return false;
+    }
+    true
+}
+
+/// Take every matching address pinned to `identity`, or none of them.
+fn claim_static_addresses_for_family(
     shared: &Shared,
     identity: &ClientIdentity,
+    family: Option<ScopeFamily>,
 ) -> Result<Vec<IpAddr>, PoolError> {
+    let selected: Vec<IpAddr> = identity
+        .static_addresses()
+        .filter(|addr| match family {
+            None => true,
+            Some(ScopeFamily::V4) => addr.is_ipv4(),
+            Some(ScopeFamily::V6) => addr.is_ipv6(),
+        })
+        .collect();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut pool = shared.address_pool.lock().expect("address pool poisoned");
-    let mut claimed = Vec::new();
+    let mut claimed = Vec::with_capacity(selected.len());
 
-    for addr in identity.static_addresses() {
+    for addr in selected {
         if let Err(e) = pool.claim(addr, &identity.key) {
             pool.release_all(&claimed);
             return Err(e);
@@ -128,24 +197,31 @@ fn claim_static_addresses(
     Ok(claimed)
 }
 
-/// Take one address per configured family from the dynamic pool.
-fn allocate_pool_addresses(shared: &Shared) -> Vec<IpAddr> {
+/// Take one address per configured & permitted family from the dynamic pool.
+fn allocate_pool_addresses_for_family(shared: &Shared, family: Option<ScopeFamily>) -> Vec<IpAddr> {
     let mut pool = shared.address_pool.lock().expect("address pool poisoned");
     let mut addresses = Vec::with_capacity(2);
 
-    if let Ok(v4) = pool.allocate_v4() {
+    if matches!(family, None | Some(ScopeFamily::V4))
+        && let Ok(v4) = pool.allocate_v4()
+    {
         addresses.push(IpAddr::V4(v4));
     }
-    if let Ok(v6) = pool.allocate_v6() {
+    if matches!(family, None | Some(ScopeFamily::V6))
+        && let Ok(v6) = pool.allocate_v6()
+    {
         addresses.push(IpAddr::V6(v6));
     }
 
     addresses
 }
 
-/// Encode the address and default-route capsules shared by HTTP/2 and HTTP/3
-/// CONNECT-IP setup.
-pub(super) fn encode_ip_setup_capsules(addresses: &[IpAddr]) -> Vec<u8> {
+/// Encode the address and route capsules shared by HTTP/2 and HTTP/3 CONNECT-IP setup.
+pub(super) fn encode_ip_setup_capsules(
+    addresses: &[IpAddr],
+    scope: &ConnectIpScope,
+    ip_policy: &TargetPolicy,
+) -> Vec<u8> {
     let assigned = addresses
         .iter()
         .map(|ip| match *ip {
@@ -165,20 +241,7 @@ pub(super) fn encode_ip_setup_capsules(addresses: &[IpAddr]) -> Vec<u8> {
     let mut capsules = Vec::new();
     crate::capsule::encoder::encode(&CapsuleFrame::AddressAssign(assigned), &mut capsules);
     crate::capsule::encoder::encode(
-        &CapsuleFrame::RouteAdvertisement(vec![
-            IpAddressRange {
-                start: IpAddress::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                end: IpAddress::V4(std::net::Ipv4Addr::BROADCAST),
-                ip_protocol: 0,
-            },
-            IpAddressRange {
-                start: IpAddress::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                end: IpAddress::V6(std::net::Ipv6Addr::new(
-                    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
-                )),
-                ip_protocol: 0,
-            },
-        ]),
+        &CapsuleFrame::RouteAdvertisement(scope.advertised_routes(ip_policy)),
         &mut capsules,
     );
     capsules

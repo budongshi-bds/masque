@@ -643,3 +643,165 @@ fn udp_stage_retention() {
         assert_eq!(stage.capacity(), before);
     }
 }
+
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/ip_scope/rules.rs"]
+mod ip_scope_rules;
+
+fn is_canonical_ranges<T: Ord + Copy + intervals::CheckedAddOne>(ranges: &[(T, T)]) -> bool {
+    let mut i = 0;
+    while i < ranges.len() {
+        if ranges[i].0 > ranges[i].1 {
+            return false;
+        }
+        if i + 1 < ranges.len()
+            && !ranges[i]
+                .1
+                .checked_add_one()
+                .is_some_and(|next| next < ranges[i + 1].0)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn ipv4_subtract_intervals() {
+    let (a1, b1, a2, b2, c1, d1, c2, d2, x): (u32, u32, u32, u32, u32, u32, u32, u32, u32) =
+        kani::any();
+    let (allow_len, deny_len): (usize, usize) = kani::any();
+    kani::assume(allow_len <= 2 && deny_len <= 2);
+    let allow_buf = [(a1, b1), (a2, b2)];
+    let deny_buf = [(c1, d1), (c2, d2)];
+    let allow = &allow_buf[..allow_len];
+    let deny = &deny_buf[..deny_len];
+    kani::assume(is_canonical_ranges(allow) && is_canonical_ranges(deny));
+
+    let mut out = [(0u32, 0u32); 4];
+    let out_len = intervals::subtract_intervals_into(allow, deny, &mut out);
+    assert!(out_len <= allow_len + deny_len);
+    let out = &out[..out_len];
+    assert!(is_canonical_ranges(out));
+    assert_eq!(
+        intervals::contains_interval(x, out),
+        intervals::contains_interval(x, allow) && !intervals::contains_interval(x, deny)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn ipv6_subtract_intervals() {
+    let (a, b, c, d, x): (u128, u128, u128, u128, u128) = kani::any();
+    let (allow_len, deny_len): (usize, usize) = kani::any();
+    kani::assume(allow_len <= 1 && deny_len <= 1);
+    kani::assume(a <= b && c <= d);
+    let allow_buf = [(a, b)];
+    let deny_buf = [(c, d)];
+    let allow = &allow_buf[..allow_len];
+    let deny = &deny_buf[..deny_len];
+
+    let mut out = [(0u128, 0u128); 2];
+    let out_len = intervals::subtract_intervals_into(allow, deny, &mut out);
+    assert!(out_len <= allow_len + deny_len);
+    let out = &out[..out_len];
+    assert!(is_canonical_ranges(out));
+    assert_eq!(
+        intervals::contains_interval(x, out),
+        intervals::contains_interval(x, allow) && !intervals::contains_interval(x, deny)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn policy_mapped_v6_equivalence() {
+    let (a4s, a4e): (u32, u32) = kani::any();
+    let (a6s, a6e, x): (u128, u128, u128) = kani::any();
+    let (v4_alen, v6_alen): (usize, usize) = kani::any();
+    kani::assume(v4_alen <= 1 && v6_alen <= 1);
+    kani::assume(a4s <= a4e && a6s <= a6e);
+
+    let v4_a = &[(a4s, a4e)][..v4_alen];
+    let v6_a = &[(a6s, a6e)][..v6_alen];
+
+    let mut scratch_v4 = [(0u32, 0u32); 1];
+    let mut scratch_mapped = [(0u128, 0u128); 1];
+    let mut scratch_v6_raw = [(0u128, 0u128); 1];
+    let mut scratch_non_mapped = [(0u128, 0u128); 2];
+    let mut scratch = intervals::MappedV6Scratch {
+        v4: &mut scratch_v4,
+        mapped: &mut scratch_mapped,
+        v6_raw: &mut scratch_v6_raw,
+        v6_non_mapped: &mut scratch_non_mapped,
+    };
+    let mut out = [(0u128, 0u128); 3];
+    let out_len =
+        intervals::effective_v6_with_mapped_v4_into(v4_a, &[], v6_a, &[], &mut scratch, &mut out);
+    assert!(out_len <= 3);
+    let out = &out[..out_len];
+    assert!(is_canonical_ranges(out));
+
+    let expected = if x >= intervals::IPV4_MAPPED_V6_START && x <= intervals::IPV4_MAPPED_V6_END {
+        let x4 = (x - intervals::IPV4_MAPPED_V6_START) as u32;
+        v4_alen == 1 && a4s <= x4 && x4 <= a4e
+    } else {
+        v6_alen == 1 && a6s <= x && x <= a6e
+    };
+    assert_eq!(intervals::contains_interval(x, out), expected);
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn connect_ip_scope_narrowing() {
+    use ip_scope_rules::{
+        RawTargetBounds, ScopeError, allows_protocol, allows_target_addr, validate_ipproto,
+    };
+
+    let raw_proto: Option<u8> = kani::any();
+    let upper_proto: Option<u8> = kani::any();
+    match validate_ipproto(raw_proto) {
+        Err(ScopeError::UnsupportedProtocolZero) => {
+            assert_eq!(raw_proto, Some(0));
+        }
+        Err(_) => unreachable!(),
+        Ok(scoped) => {
+            assert_ne!(scoped, Some(0));
+            assert_eq!(scoped, raw_proto);
+            let proto_ok = allows_protocol(scoped, upper_proto);
+            match scoped {
+                None => {
+                    assert!(proto_ok);
+                }
+                Some(p) => assert_eq!(proto_ok, upper_proto == Some(p)),
+            }
+        }
+    }
+
+    let kind: u8 = kani::any();
+    let (s4, e4): (u32, u32) = kani::any();
+    let (s6, e6): (u128, u128) = kani::any();
+    kani::assume(s4 <= e4 && s6 <= e6);
+    let bounds = match kind % 3 {
+        0 => RawTargetBounds::Any,
+        1 => RawTargetBounds::V4(s4, e4),
+        _ => RawTargetBounds::V6(s6, e6),
+    };
+    let pkt_is_v4: bool = kani::any();
+    let pkt4: u32 = kani::any();
+    let pkt6: u128 = kani::any();
+    let (v4_opt, v6_opt) = if pkt_is_v4 {
+        (Some(pkt4), None)
+    } else {
+        (None, Some(pkt6))
+    };
+    let addr_ok = allows_target_addr(bounds, v4_opt, v6_opt);
+    match bounds {
+        RawTargetBounds::Any => {
+            assert!(addr_ok);
+        }
+        RawTargetBounds::V4(s, e) => assert_eq!(addr_ok, pkt_is_v4 && s <= pkt4 && pkt4 <= e),
+        RawTargetBounds::V6(s, e) => assert_eq!(addr_ok, !pkt_is_v4 && s <= pkt6 && pkt6 <= e),
+    }
+}

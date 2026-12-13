@@ -109,9 +109,14 @@ path/query template after authentication. The default full-tunnel URI is
 `/.well-known/masque/ip/*/*/`. Decoded `target` and `ipproto` values are validated
 according to RFC 9484, including prefix lengths, zero host bits, percent-encoded
 IPv6 colons, and decimal protocol numbers from 0 through 255. Malformed scopes
-are rejected with `400`; valid non-wildcard scopes are rejected with `501`
-because the forwarding path does not yet enforce per-request scope. Neither
-failure allocates addresses or installs routes. Failure responses remain empty;
+are rejected with `400`; DNS hostnames in `target` and explicit `ipproto = 0`
+return `501` without allocating addresses or installing routes. Scopes whose
+targets are completely excluded by `ip_proxy` policy are rejected with `403`.
+Valid IP/CIDR `target` values restrict address leases to the matching IP family
+and enforce target address and non-zero `ipproto` restrictions on both egress
+and ingress packets (including walking safe IPv6 extension headers, failing
+closed on non-initial IPv6 fragments when `ipproto` is set, and intersecting
+`ROUTE_ADVERTISEMENT` with `ip_proxy` policy). Failure responses remain empty;
 unauthenticated requests receive an empty `404`, without exposing URI validation
 results.
 
@@ -171,7 +176,7 @@ head-of-line block unrelated IP packets after loss.
 | `403` | Target rejected by policy or proxy type disabled |
 | `404` | Unsupported request, or missing, invalid, or unverified Basic credentials |
 | `429` / `503` | Per-connection or global setup capacity exhausted |
-| `501` | Valid CONNECT-IP target or protocol scope is not implemented |
+| `501` | Unsupported CONNECT-IP scope (for example DNS hostname targets or explicit `ipproto = 0`) |
 | `502` | DNS, target socket, or upstream TCP setup failed |
 
 Once a tunnel is established, relay errors normally reset that stream rather

@@ -53,7 +53,10 @@ impl TargetRestrictions {
 
 #[path = "policy/intervals.rs"]
 mod intervals;
-use intervals::{contains_interval, intersect_intervals, merge_intervals, union_intervals};
+use intervals::{
+    contains_interval, effective_v6_with_mapped_v4, intersect_intervals, merge_intervals,
+    subtract_intervals, union_intervals,
+};
 
 #[derive(Clone, Default)]
 struct IpIntervals {
@@ -182,6 +185,34 @@ impl TargetPolicy {
     /// Check a list of resolved addresses — all must be allowed.
     pub fn all_allowed(&self, addrs: &[IpAddr]) -> bool {
         addrs.iter().all(|a| self.is_allowed(*a))
+    }
+
+    pub(crate) fn effective_v4_ranges(&self) -> Box<[(u32, u32)]> {
+        let CompiledPolicy { allow, deny } = self.effective.as_ref();
+        subtract_intervals(&allow.v4, &deny.v4)
+    }
+
+    pub(crate) fn effective_v6_ranges(&self) -> Box<[(u128, u128)]> {
+        let CompiledPolicy { allow, deny } = self.effective.as_ref();
+        effective_v6_with_mapped_v4(&allow.v4, &deny.v4, &allow.v6, &deny.v6)
+    }
+
+    pub(crate) fn effective_v4_in(&self, net: ipnet::Ipv4Net) -> Box<[(u32, u32)]> {
+        let bounds = [(u32::from(net.network()), u32::from(net.broadcast()))];
+        intersect_intervals(&self.effective_v4_ranges(), &bounds)
+    }
+
+    pub(crate) fn effective_v6_in(&self, net: ipnet::Ipv6Net) -> Box<[(u128, u128)]> {
+        let bounds = [(u128::from(net.network()), u128::from(net.broadcast()))];
+        intersect_intervals(&self.effective_v6_ranges(), &bounds)
+    }
+
+    pub(crate) fn allows_any_v4(&self) -> bool {
+        !self.effective_v4_ranges().is_empty()
+    }
+
+    pub(crate) fn allows_any_v6(&self) -> bool {
+        !self.effective_v6_ranges().is_empty()
     }
 }
 
@@ -525,6 +556,7 @@ mod tests {
             "203.0.113.10",
             "255.255.255.254",
             "255.255.255.255",
+            "::",
             "2001:db8::1",
             "2001:db8:1::1",
             "2001:db8:8000::1",
@@ -534,5 +566,59 @@ mod tests {
             let ip: IpAddr = sample.parse().unwrap();
             assert_eq!(compiled.is_allowed(ip), oracle(ip), "mismatch for {sample}");
         }
+    }
+
+    #[test]
+    fn effective_ranges_agree_with_is_allowed_including_mapped_v6() {
+        let p = policy(
+            &["0.0.0.0/0", "::/0"],
+            &["127.0.0.0/8", "10.0.0.0/8", "::1/128", "fc00::/7"],
+        );
+        let v4_ranges = p.effective_v4_ranges();
+        let v6_ranges = p.effective_v6_ranges();
+        assert!(p.allows_any_v4());
+        assert!(p.allows_any_v6());
+        for sample in [
+            "0.0.0.0",
+            "9.255.255.255",
+            "10.0.0.1",
+            "11.0.0.0",
+            "126.255.255.255",
+            "127.0.0.1",
+            "128.0.0.0",
+            "192.0.2.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::2",
+            "::ffff:9.255.255.255",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.0.2.1",
+            "::fffe:ffff:ffff",
+            "::1:0:0:0",
+            "2001:db8::1",
+            "fc00::1",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fe00::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let ip: IpAddr = sample.parse().unwrap();
+            let in_ranges = match ip {
+                IpAddr::V4(v4) => contains_interval(u32::from(v4), &v4_ranges),
+                IpAddr::V6(v6) => contains_interval(u128::from(v6), &v6_ranges),
+            };
+            assert_eq!(in_ranges, p.is_allowed(ip), "mismatch for {sample}");
+        }
+
+        // Disjoint IPv4-only mapped subrange under ::ffff:0:0/96 vs allowed IPv6 range.
+        assert!(
+            p.effective_v6_in("::ffff:127.0.0.0/104".parse().unwrap())
+                .is_empty()
+        );
+        assert!(
+            !p.effective_v6_in("::ffff:192.0.2.0/120".parse().unwrap())
+                .is_empty()
+        );
     }
 }

@@ -1088,12 +1088,17 @@ templates are rejected. `check-config` validates this syntax when standard
 `connect-ip` is enabled. This is a supported subset of RFC 6570, not a
 general-purpose URI Template implementation.
 
-The current forwarding path supports only unscoped full tunnels. Valid
-non-wildcard `target` or `ipproto` requests return an empty `501` after
-authentication rather than silently creating an unrestricted tunnel. Malformed
-scope values return an empty `400`. Requests are rejected before DNS, address
-allocation, or route installation. Existing authentication, source-address
-checks, pool restrictions, and host firewall requirements still apply.
+Standard `connect-ip` tunnels support unscoped `*/*` as well as scoped
+IP/CIDR `target` filters and non-zero `ipproto` (`1` through `255`) filters.
+Scoped tunnels allocate addresses only for the requested IP family (returning
+`503` if that pool family is absent or exhausted), advertise
+`ROUTE_ADVERTISEMENT` ranges intersected with `allow_targets`/`deny_targets`,
+and enforce the target and protocol filter on both egress and ingress packets.
+DNS hostnames in `target` and explicit `ipproto = 0` return an empty `501`
+after authentication, while scopes completely denied by `ip_proxy` policy return
+`403`, and malformed scope values return `400` — all before address allocation
+or route installation. Existing authentication, source-address checks, pool
+restrictions, and host firewall requirements still apply.
 
 The deployed `cf-connect-ip` dialect retains its existing path behavior,
 including the HTTP/3 `/` path and HTTP/2 authority-only request. Its path is not

@@ -1,9 +1,13 @@
 //! HTTP/3 shard tunnels operations.
 
 use super::*;
-use crate::server::tun_dispatch::{IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses};
+use crate::connection::streams::PendingIpResponse;
+use crate::server::tun_dispatch::{
+    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses_for_scope,
+};
 use crate::server::udp_response::UdpDatagrams;
 use crate::tunnel::ip::IpTunnel;
+use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::tunnel::target::TargetSetupFailure;
 use crate::tunnel::tcp::{PendingTcpTunnel, TcpTunnel, spawn_tcp_connect};
 use crate::tunnel::udp::{
@@ -209,7 +213,7 @@ impl Shard {
 
         // Handle pending CONNECT-IP tunnel setups: allocate addresses,
         // register routes, send capsules.
-        for stream_id in pending_ip_setups {
+        for (stream_id, scope) in pending_ip_setups {
             if client.tunnel_count() >= max_tunnels {
                 warn!(
                     stream_id,
@@ -231,6 +235,7 @@ impl Shard {
                 &self.shared,
                 client,
                 stream_id,
+                scope,
                 conn_idx,
                 self.config.ip_proxy.tun_mtu,
                 self.index,
@@ -243,6 +248,7 @@ impl Shard {
         shared: &Shared,
         client: &mut ClientConnection,
         stream_id: u64,
+        scope: ConnectIpScope,
         conn_idx: u64,
         max_payload: usize,
         shard: usize,
@@ -253,46 +259,47 @@ impl Shard {
         ) {
             return;
         }
-        let mut tunnel = IpTunnel::new(stream_id);
+        let mut tunnel = IpTunnel::new_scoped(stream_id, scope);
 
-        let (addresses, pinned) = match lease_ip_addresses(shared, client.identity.as_deref()) {
-            Ok(leased) => leased,
-            Err(IpLeaseError::PinnedConflict(e)) => {
-                let name = client
-                    .identity
-                    .as_ref()
-                    .map_or("<unknown>", |identity| identity.name.as_str());
-                warn!(
-                    stream_id,
-                    client = %name,
-                    %e,
-                    "cannot attach IP tunnel to this client's fixed addresses"
-                );
-                if let Some(h3) = &mut client.h3 {
-                    Self::send_error_response(
-                        h3,
-                        &mut client.quic,
-                        &mut client.pending_error_responses,
+        let (addresses, pinned) =
+            match lease_ip_addresses_for_scope(shared, client.identity.as_deref(), scope) {
+                Ok(leased) => leased,
+                Err(IpLeaseError::PinnedConflict(e)) => {
+                    let name = client
+                        .identity
+                        .as_ref()
+                        .map_or("<unknown>", |identity| identity.name.as_str());
+                    warn!(
                         stream_id,
-                        503,
+                        client = %name,
+                        %e,
+                        "cannot attach IP tunnel to this client's fixed addresses"
                     );
+                    if let Some(h3) = &mut client.h3 {
+                        Self::send_error_response(
+                            h3,
+                            &mut client.quic,
+                            &mut client.pending_error_responses,
+                            stream_id,
+                            503,
+                        );
+                    }
+                    return;
                 }
-                return;
-            }
-            Err(IpLeaseError::PoolExhausted) => {
-                warn!(stream_id, "address pool exhausted for IP tunnel");
-                if let Some(h3) = &mut client.h3 {
-                    Self::send_error_response(
-                        h3,
-                        &mut client.quic,
-                        &mut client.pending_error_responses,
-                        stream_id,
-                        503,
-                    );
+                Err(IpLeaseError::PoolExhausted) => {
+                    warn!(stream_id, "address pool exhausted for IP tunnel");
+                    if let Some(h3) = &mut client.h3 {
+                        Self::send_error_response(
+                            h3,
+                            &mut client.quic,
+                            &mut client.pending_error_responses,
+                            stream_id,
+                            503,
+                        );
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
 
         for ip in &addresses {
             tunnel.assigned_addrs.push(*ip);
@@ -327,15 +334,25 @@ impl Shard {
                 e,
                 quiche::h3::Error::StreamBlocked | quiche::h3::Error::Done
             ) {
-                if client.streams.get::<Instant>(&stream_id).is_none() {
-                    client.streams.insert(stream_id, Instant::now());
+                if client
+                    .streams
+                    .get::<PendingIpResponse>(&stream_id)
+                    .is_none()
+                {
+                    client.streams.insert(
+                        stream_id,
+                        PendingIpResponse {
+                            started: Instant::now(),
+                            scope,
+                        },
+                    );
                 }
                 return;
             }
             warn!(stream_id, %e, "failed to send CONNECT-IP 200");
             return;
         }
-        client.streams.remove::<Instant>(&stream_id);
+        client.streams.remove::<PendingIpResponse>(&stream_id);
 
         // A reconnect using the same registered key may briefly overlap its
         // stale predecessor. Inserting replaces the return route atomically;
@@ -355,7 +372,7 @@ impl Shard {
 
         // Control capsules use the same bounded, partial-write-aware queue as
         // fallback data. A small peer receive window must not truncate setup.
-        let capsules = encode_ip_setup_capsules(&addresses);
+        let capsules = encode_ip_setup_capsules(&addresses, &scope, &shared.ip_policy);
         client
             .capsule_streams
             .insert(stream_id, capsules::CapsuleStream::new_ip(max_payload));
@@ -382,25 +399,30 @@ impl Shard {
             let Some(client) = self.connections.get_mut(index) else {
                 continue;
             };
-            if client.streams.rows::<Instant>().is_empty() {
+            if client.streams.rows::<PendingIpResponse>().is_empty() {
                 continue;
             }
-            let streams: Vec<u64> = client.streams.keys::<Instant>().copied().collect();
+            let streams: Vec<u64> = client
+                .streams
+                .keys::<PendingIpResponse>()
+                .copied()
+                .collect();
             for stream_id in streams {
-                let started = client
+                let pending = client
                     .streams
-                    .remove::<Instant>(&stream_id)
+                    .remove::<PendingIpResponse>(&stream_id)
                     .expect("pending response exists");
                 Self::setup_ip_tunnel(
                     &self.shared,
                     client,
                     stream_id,
+                    pending.scope,
                     *index,
                     self.config.ip_proxy.tun_mtu,
                     self.index,
                 );
-                if let Some(blocked_at) = client.streams.get_mut::<Instant>(&stream_id) {
-                    *blocked_at = started;
+                if let Some(blocked) = client.streams.get_mut::<PendingIpResponse>(&stream_id) {
+                    blocked.started = pending.started;
                 }
             }
         }
@@ -1393,7 +1415,7 @@ impl Shard {
             .retain::<PendingUdpTunnel>(|id, _| !Self::reap_stopped_response(quic, *id, false));
         client
             .streams
-            .retain::<Instant>(|id, _| !Self::reap_stopped_response(quic, *id, false));
+            .retain::<PendingIpResponse>(|id, _| !Self::reap_stopped_response(quic, *id, false));
 
         // A native HTTP Datagram is independent of stream send credit, so it
         // would otherwise still be sent successfully on a cancelled response.

@@ -87,10 +87,12 @@ CORE_KANI = ["--manifest-path", "verification/rust/Cargo.toml"]
 KANI_GROUPS = {
     "wire": (WIRE_KANI, {
         "production_varint_roundtrip", "production_stream_association", "production_capsule_split",
-        "production_forwarded_ip_frame", "production_ip_header_projection", "production_ip_control_limits", "production_uri_hex_digit",
+        "production_forwarded_ip_frame", "production_ip_header_projection", "production_ip_extension_protocol",
+        "production_ip_control_limits", "production_uri_hex_digit",
     }),
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
-    "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
+    "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "ipv4_subtract_intervals", "ipv6_subtract_intervals",
+                          "policy_mapped_v6_equivalence", "connect_ip_scope_narrowing", "reservation_and_release",
                           "ipv6_pool_cursor", "production_percent_triplet"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),

@@ -57,11 +57,43 @@ pub fn parse_and_check_egress(packet: &[u8]) -> Result<IpPacketInfo, ParseError>
     parse_header(packet, true)
 }
 
+/// Parse an egress packet and resolve the final upper-layer protocol after
+/// safe IPv6 extension headers (`Ok(None)` for non-initial IPv6 fragments).
+pub fn parse_egress_with_upper_protocol(
+    packet: &[u8],
+) -> Result<(IpPacketInfo, Option<u8>), ParseError> {
+    parse_header_with_upper_protocol(packet, true)
+}
+
+/// Parse an ingress packet and resolve the final upper-layer protocol after
+/// safe IPv6 extension headers (`Ok(None)` for non-initial IPv6 fragments).
+pub fn parse_ingress_with_upper_protocol(
+    packet: &[u8],
+) -> Result<(IpPacketInfo, Option<u8>), ParseError> {
+    parse_header_with_upper_protocol(packet, false)
+}
+
 #[inline]
 fn parse_header(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, ParseError> {
     match *packet.first().ok_or(ParseError::TooShort)? >> 4 {
         4 => parse_v4(packet, require_safe_routing),
         6 => parse_v6(packet, require_safe_routing),
+        v => Err(ParseError::UnknownVersion(v)),
+    }
+}
+
+#[inline]
+fn parse_header_with_upper_protocol(
+    packet: &[u8],
+    require_safe_v4_routing: bool,
+) -> Result<(IpPacketInfo, Option<u8>), ParseError> {
+    match *packet.first().ok_or(ParseError::TooShort)? >> 4 {
+        4 => {
+            let info = parse_v4(packet, require_safe_v4_routing)?;
+            let proto = info.protocol;
+            Ok((info, Some(proto)))
+        }
+        6 => parse_v6_with_extensions(packet, true),
         v => Err(ParseError::UnknownVersion(v)),
     }
 }
@@ -112,18 +144,18 @@ fn safe_v4_options(packet: &[u8], header_len: usize) -> bool {
     true
 }
 
-fn safe_v6_extensions(packet: &[u8]) -> bool {
+fn resolve_v6_extensions(packet: &[u8]) -> Result<Option<u8>, ParseError> {
     let mut next = packet[6];
     let mut offset = 40;
     loop {
         if next == 43 {
-            return false;
+            return Err(ParseError::UnsafeRouting);
         }
         if !matches!(next, 0 | 60 | 44 | 51) {
-            return true;
+            return Ok(Some(next));
         }
         let Some(header) = packet.get(offset..).filter(|header| header.len() >= 8) else {
-            return false;
+            return Err(ParseError::UnsafeRouting);
         };
         if next == 44 && u16::from_be_bytes([header[2], header[3]]) & 0xfff8 != 0 {
             // RFC 8200 section 4.5: only offset zero contains the
@@ -132,7 +164,7 @@ fn safe_v6_extensions(packet: &[u8]) -> bool {
             // reassembly. Every fragment's preceding headers have
             // already been checked; the mandatory first fragment
             // must pass the full chain check before reaching TUN.
-            return true;
+            return Ok(None);
         }
         let length = match next {
             44 => 8,
@@ -140,7 +172,7 @@ fn safe_v6_extensions(packet: &[u8]) -> bool {
             _ => (usize::from(header[1]) + 1) * 8,
         };
         if length > header.len() {
-            return false;
+            return Err(ParseError::UnsafeRouting);
         }
         next = header[0];
         offset += length;
@@ -223,13 +255,22 @@ fn parse_v4(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, P
 // Bytes 8-23: source address (16 bytes)
 // Bytes 24-39: destination address (16 bytes)
 fn parse_v6(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, ParseError> {
+    parse_v6_with_extensions(packet, require_safe_routing).map(|(info, _)| info)
+}
+
+fn parse_v6_with_extensions(
+    packet: &[u8],
+    resolve_extensions: bool,
+) -> Result<(IpPacketInfo, Option<u8>), ParseError> {
     if packet.len() < 40 {
         return Err(ParseError::TooShort);
     }
 
-    if require_safe_routing && !safe_v6_extensions(packet) {
-        return Err(ParseError::UnsafeRouting);
-    }
+    let upper_protocol = if resolve_extensions {
+        resolve_v6_extensions(packet)?
+    } else {
+        Some(packet[6])
+    };
 
     let payload_len = u16::from_be_bytes([packet[4], packet[5]]);
     let next_header = packet[6];
@@ -242,13 +283,16 @@ fn parse_v6(packet: &[u8], require_safe_routing: bool) -> Result<IpPacketInfo, P
     // Total length = 40-byte fixed header + payload length
     let total_len = 40u16.saturating_add(payload_len);
 
-    Ok(IpPacketInfo {
-        version: 6,
-        src: IpAddr::V6(Ipv6Addr::from(src_bytes)),
-        dst: IpAddr::V6(Ipv6Addr::from(dst_bytes)),
-        protocol: next_header,
-        total_len,
-    })
+    Ok((
+        IpPacketInfo {
+            version: 6,
+            src: IpAddr::V6(Ipv6Addr::from(src_bytes)),
+            dst: IpAddr::V6(Ipv6Addr::from(dst_bytes)),
+            protocol: next_header,
+            total_len,
+        },
+        upper_protocol,
+    ))
 }
 
 #[cfg(test)]
@@ -599,6 +643,66 @@ mod routing_tests {
         assert!(!has_safe_routing(&v6));
         assert!(!has_safe_routing(&[]));
     }
+
+    #[test]
+    fn upper_protocol_resolves_v4_and_v6_extension_chains() {
+        let mut v4 = vec![0; 24];
+        v4[0] = 0x45;
+        v4[9] = 6;
+        let (info, upper) = parse_egress_with_upper_protocol(&v4).unwrap();
+        assert_eq!(info.version, 4);
+        assert_eq!(upper, Some(6));
+        assert_eq!(parse_ingress_with_upper_protocol(&v4), Ok((info, Some(6))));
+
+        // IPv6: HopByHop(0, 8B) -> DestOpts(60, 8B) -> AH(51, 12B) -> UDP(17)
+        let mut v6 = vec![0; 40 + 8 + 8 + 12];
+        v6[0] = 0x60;
+        v6[6] = 0; // Hop-by-Hop
+        v6[40] = 60; // next = DestOpts
+        v6[41] = 0; // len = 8
+        v6[48] = 51; // next = AH
+        v6[49] = 0; // len = 8
+        v6[56] = 17; // next = UDP
+        v6[57] = 1; // (1 + 2) * 4 = 12 bytes
+        let (info, upper) = parse_egress_with_upper_protocol(&v6).unwrap();
+        assert_eq!(info.version, 6);
+        assert_eq!(info.protocol, 0);
+        assert_eq!(upper, Some(17));
+        assert_eq!(parse_ingress_with_upper_protocol(&v6), Ok((info, Some(17))));
+
+        // Initial IPv6 fragment -> DestOpts(60, 8B) -> UDP(17).
+        let init_frag = ipv6_fragment(60, 1, &[17, 0, 0, 0, 0, 0, 0, 0]);
+        let (_, upper) = parse_egress_with_upper_protocol(&init_frag).unwrap();
+        assert_eq!(upper, Some(17));
+
+        // Non-initial IPv6 fragment -> opaque upper-layer protocol (None).
+        let later_frag = ipv6_fragment(17, 8, &[0xab; 8]);
+        let (info, upper) = parse_egress_with_upper_protocol(&later_frag).unwrap();
+        assert_eq!(upper, None);
+        assert_eq!(
+            parse_ingress_with_upper_protocol(&later_frag),
+            Ok((info, None))
+        );
+
+        // Routing header (43) or truncated extension header fails closed in both directions.
+        let bad_route = ipv6_fragment(43, 0, &[0; 8]);
+        assert_eq!(
+            parse_egress_with_upper_protocol(&bad_route),
+            Err(ParseError::UnsafeRouting)
+        );
+        assert_eq!(
+            parse_ingress_with_upper_protocol(&bad_route),
+            Err(ParseError::UnsafeRouting)
+        );
+        assert_eq!(
+            parse_egress_with_upper_protocol(&v6[..45]),
+            Err(ParseError::UnsafeRouting)
+        );
+        assert_eq!(
+            parse_ingress_with_upper_protocol(&v6[..45]),
+            Err(ParseError::UnsafeRouting)
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -614,5 +718,48 @@ fn production_ip_header_projection() {
         assert_eq!(dst_addr(packet), Ok(info.dst));
         assert_eq!(info.version, bytes[0] >> 4);
         assert!(len >= if info.version == 4 { 20 } else { 40 });
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(7)]
+fn production_ip_extension_protocol() {
+    let bytes: [u8; 56] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    // Keep IPv4 options within a 24-byte header (4 bytes of options) so the
+    // proof covers IPv4 EOL/NOP/source-route options and 2-extension IPv6 chains
+    // within unwind(7).
+    if bytes[0] >> 4 == 4 {
+        kani::assume((bytes[0] & 0x0f) <= 6);
+    }
+    let packet = &bytes[..len];
+    let basic = parse_and_check_egress(packet);
+    let extended = parse_egress_with_upper_protocol(packet);
+    match (basic, extended) {
+        (Ok(expected), Ok((info, upper))) => {
+            assert_eq!(info.version, expected.version);
+            match (info.src, expected.src) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => assert_eq!(u32::from(a), u32::from(b)),
+                (IpAddr::V6(a), IpAddr::V6(b)) => assert_eq!(u128::from(a), u128::from(b)),
+                _ => panic!("src family mismatch"),
+            }
+            match (info.dst, expected.dst) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => assert_eq!(u32::from(a), u32::from(b)),
+                (IpAddr::V6(a), IpAddr::V6(b)) => assert_eq!(u128::from(a), u128::from(b)),
+                _ => panic!("dst family mismatch"),
+            }
+            assert_eq!(info.protocol, expected.protocol);
+            assert_eq!(info.total_len, expected.total_len);
+            if info.version == 4 {
+                assert_eq!(upper, Some(info.protocol));
+            } else if let Some(proto) = upper {
+                assert_ne!(proto, 43);
+                assert!(!matches!(proto, 0 | 44 | 51 | 60));
+            }
+        }
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+        _ => panic!("parse_egress_with_upper_protocol diverged from parse_and_check_egress"),
     }
 }

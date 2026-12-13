@@ -646,4 +646,351 @@ termination_by a.length + b.length
 #print axioms canonical_cons_sep
 #print axioms intersectTwoCursor_canonical
 #print axioms intersectTwoCursor_membership
+
+/-- Production two-cursor subtraction `allow \ deny` over canonical interval lists. -/
+def subtractTwoCursor : List Range → List Range → List Range
+  | [], _ => []
+  | a :: as, [] => a :: as
+  | a :: as, b :: bs =>
+    if b.2 < a.1 then
+      subtractTwoCursor (a :: as) bs
+    else if a.2 < b.1 then
+      a :: subtractTwoCursor as (b :: bs)
+    else
+      let tail :=
+        if b.2 < a.2 then
+          subtractTwoCursor ((b.2 + 1, a.2) :: as) bs
+        else
+          subtractTwoCursor as (b :: bs)
+      if a.1 < b.1 then (a.1, b.1 - 1) :: tail else tail
+termination_by xs ys => xs.length + ys.length
+
+theorem canonical_replace_head (a b : Range) (t : List Range) (ha : Canonical (a :: t))
+    (hb : b.1 ≤ b.2) (hbEnd : b.2 = a.2) : Canonical (b :: t) := by
+  cases t with
+  | nil => exact hb
+  | cons c cs => exact ⟨hb, hbEnd ▸ ha.2.1, ha.2.2⟩
+
+theorem validList_mem (rs : List Range) (h : ValidList rs) (r : Range) (hr : r ∈ rs) :
+    r.1 ≤ r.2 := by
+  induction rs with
+  | nil => simp at hr
+  | cons a t ih =>
+    simp only [List.mem_cons] at hr
+    rcases hr with rfl | hr
+    · exact h.1
+    · exact ih h.2 hr
+
+theorem subtractTwoCursor_mem_bounds (a b : List Range)
+    (ha : Canonical a) (hb : Canonical b) (r : Range) (hr : r ∈ subtractTwoCursor a b) :
+    r.1 ≤ r.2 ∧ (∀ la ra, a = la :: ra → la.1 ≤ r.1) := by
+  match a, b with
+  | [], _ =>
+    simp [subtractTwoCursor] at hr
+  | ha0 :: ta, [] =>
+    simp only [subtractTwoCursor] at hr
+    refine ⟨validList_mem (ha0 :: ta) (canonical_validList _ ha) r hr, ?_⟩
+    intro _ _ hEq
+    cases hEq
+    simp only [List.mem_cons] at hr
+    rcases hr with rfl | hrTail
+    · exact Nat.le_refl _
+    · exact startsSorted_le_mem ha0 ta (canonical_startsSorted _ ha) r hrTail
+  | ha0 :: ta, hb0 :: tb =>
+    unfold subtractTwoCursor at hr
+    dsimp only at hr
+    by_cases hBefore : hb0.2 < ha0.1
+    · simp only [hBefore, ↓reduceIte] at hr
+      have hbTail := canonical_tail hb0 tb hb
+      exact subtractTwoCursor_mem_bounds (ha0 :: ta) tb ha hbTail r hr
+    · by_cases hAfter : ha0.2 < hb0.1
+      · simp only [hBefore, ↓reduceIte, hAfter, List.mem_cons] at hr
+        have ha0Val := canonical_head_valid ha0 ta ha
+        rcases hr with rfl | hrTail
+        · exact ⟨ha0Val, fun _ _ h => by cases h; exact Nat.le_refl _⟩
+        · have haTail := canonical_tail ha0 ta ha
+          have ih := subtractTwoCursor_mem_bounds ta (hb0 :: tb) haTail hb r hrTail
+          refine ⟨ih.1, ?_⟩
+          intro _ _ hEq
+          cases hEq
+          cases ta with
+          | nil => simp [subtractTwoCursor] at hrTail
+          | cons a1 as1 =>
+            have hSep := canonical_sep_mem ha0 (a1 :: as1) ha a1 (by simp)
+            have ha1 := ih.2 a1 as1 rfl
+            omega
+      · simp only [hBefore, ↓reduceIte, hAfter] at hr
+        by_cases hSplitTail : hb0.2 < ha0.2
+        · have hNewHeadCan : Canonical ((hb0.2 + 1, ha0.2) :: ta) :=
+            canonical_replace_head ha0 (hb0.2 + 1, ha0.2) ta ha (by omega) rfl
+          have hbTail := canonical_tail hb0 tb hb
+          have hTailBounds := fun hMem =>
+            subtractTwoCursor_mem_bounds ((hb0.2 + 1, ha0.2) :: ta) tb hNewHeadCan hbTail r hMem
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead, List.mem_cons] at hr
+            rcases hr with rfl | hrTail
+            · exact ⟨by omega, fun _ _ h => by cases h; exact Nat.le_refl _⟩
+            · have ih := hTailBounds hrTail
+              refine ⟨ih.1, ?_⟩
+              intro _ _ hEq
+              cases hEq
+              have hGe := ih.2 (hb0.2 + 1, ha0.2) ta rfl
+              omega
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead] at hr
+            have ih := hTailBounds hr
+            refine ⟨ih.1, ?_⟩
+            intro _ _ hEq
+            cases hEq
+            have hGe := ih.2 (hb0.2 + 1, ha0.2) ta rfl
+            omega
+        · have haTail := canonical_tail ha0 ta ha
+          have hTailBounds := fun hMem =>
+            subtractTwoCursor_mem_bounds ta (hb0 :: tb) haTail hb r hMem
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead, List.mem_cons] at hr
+            rcases hr with rfl | hrTail
+            · exact ⟨by omega, fun _ _ h => by cases h; exact Nat.le_refl _⟩
+            · have ih := hTailBounds hrTail
+              refine ⟨ih.1, ?_⟩
+              intro _ _ hEq
+              cases hEq
+              cases ta with
+              | nil => simp [subtractTwoCursor] at hrTail
+              | cons a1 as1 =>
+                have hSep := canonical_sep_mem ha0 (a1 :: as1) ha a1 (by simp)
+                have ha1 := ih.2 a1 as1 rfl
+                omega
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead] at hr
+            have ha0Val := canonical_head_valid ha0 ta ha
+            have hb0Val := canonical_head_valid hb0 tb hb
+            have ih := hTailBounds hr
+            refine ⟨ih.1, ?_⟩
+            intro _ _ hEq
+            cases hEq
+            cases ta with
+            | nil => simp [subtractTwoCursor] at hr
+            | cons a1 as1 =>
+              have hSep := canonical_sep_mem ha0 (a1 :: as1) ha a1 (by simp)
+              have ha1 := ih.2 a1 as1 rfl
+              omega
+termination_by a.length + b.length
+
+theorem subtractTwoCursor_canonical (a b : List Range) (ha : Canonical a) (hb : Canonical b) :
+    Canonical (subtractTwoCursor a b) := by
+  match a, b with
+  | [], _ => simp [subtractTwoCursor]; trivial
+  | _ :: _, [] => simpa [subtractTwoCursor] using ha
+  | ha0 :: ta, hb0 :: tb =>
+    unfold subtractTwoCursor
+    dsimp only
+    by_cases hBefore : hb0.2 < ha0.1
+    · simp only [hBefore, ↓reduceIte]
+      exact subtractTwoCursor_canonical (ha0 :: ta) tb ha (canonical_tail hb0 tb hb)
+    · by_cases hAfter : ha0.2 < hb0.1
+      · simp only [hBefore, ↓reduceIte, hAfter]
+        have haTail := canonical_tail ha0 ta ha
+        have hTailCan := subtractTwoCursor_canonical ta (hb0 :: tb) haTail hb
+        refine canonical_cons_sep ha0 _ (canonical_head_valid ha0 ta ha) hTailCan ?_
+        intro t ht
+        have htBound := subtractTwoCursor_mem_bounds ta (hb0 :: tb) haTail hb t ht
+        cases ta with
+        | nil => simp [subtractTwoCursor] at ht
+        | cons a1 as1 =>
+          have hSep := canonical_sep_mem ha0 (a1 :: as1) ha a1 (by simp)
+          have hGe := htBound.2 a1 as1 rfl
+          omega
+      · simp only [hBefore, ↓reduceIte, hAfter]
+        by_cases hSplitTail : hb0.2 < ha0.2
+        · have hNewHeadCan : Canonical ((hb0.2 + 1, ha0.2) :: ta) :=
+            canonical_replace_head ha0 (hb0.2 + 1, ha0.2) ta ha (by omega) rfl
+          have hbTail := canonical_tail hb0 tb hb
+          have hTailCan := subtractTwoCursor_canonical ((hb0.2 + 1, ha0.2) :: ta) tb hNewHeadCan hbTail
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead]
+            refine canonical_cons_sep (ha0.1, hb0.1 - 1) _ (by omega) hTailCan ?_
+            intro t ht
+            have htBound := subtractTwoCursor_mem_bounds ((hb0.2 + 1, ha0.2) :: ta) tb hNewHeadCan hbTail t ht
+            have hGe := htBound.2 (hb0.2 + 1, ha0.2) ta rfl
+            have hb0Val := canonical_head_valid hb0 tb hb
+            omega
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead]
+            exact hTailCan
+        · have haTail := canonical_tail ha0 ta ha
+          have hTailCan := subtractTwoCursor_canonical ta (hb0 :: tb) haTail hb
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead]
+            refine canonical_cons_sep (ha0.1, hb0.1 - 1) _ (by omega) hTailCan ?_
+            intro t ht
+            have htBound := subtractTwoCursor_mem_bounds ta (hb0 :: tb) haTail hb t ht
+            cases ta with
+            | nil => simp [subtractTwoCursor] at ht
+            | cons a1 as1 =>
+              have hSep := canonical_sep_mem ha0 (a1 :: as1) ha a1 (by simp)
+              have hGe := htBound.2 a1 as1 rfl
+              omega
+          · simp only [hSplitTail, ↓reduceIte, hSplitHead]
+            exact hTailCan
+termination_by a.length + b.length
+
+theorem subtractTwoCursor_membership (a b : List Range) (ha : Canonical a) (hb : Canonical b)
+    (x : Nat) : covered (subtractTwoCursor a b) x ↔ covered a x ∧ ¬ covered b x := by
+  match a, b with
+  | [], _ => simp [subtractTwoCursor, covered]
+  | ha0 :: ta, [] => simp [subtractTwoCursor, covered]
+  | ha0 :: ta, hb0 :: tb =>
+    unfold subtractTwoCursor
+    dsimp only
+    have ha0Val := canonical_head_valid ha0 ta ha
+    have hb0Val := canonical_head_valid hb0 tb hb
+    by_cases hBefore : hb0.2 < ha0.1
+    · have hbTail := canonical_tail hb0 tb hb
+      have ih := subtractTwoCursor_membership (ha0 :: ta) tb ha hbTail x
+      have hDisjoint : covered (ha0 :: ta) x → ¬ covers hb0 x := by
+        intro haCov hbx
+        rw [covered_iff_exists_get] at haCov
+        obtain ⟨i, hiLen, hiCov⟩ := haCov
+        have hStart : ha0.1 ≤ (ha0 :: ta)[i].1 := by
+          cases i with
+          | zero => exact Nat.le_refl _
+          | succ i' =>
+            simp at hiLen
+            exact startsSorted_le_mem ha0 ta (canonical_startsSorted _ ha) ta[i'] (List.getElem_mem hiLen)
+        have h1 := hiCov.1
+        have h2 := hbx.2
+        omega
+      simp only [hBefore, ↓reduceIte, ih, covered]
+      constructor
+      · intro ⟨haCov, htbNot⟩
+        refine ⟨haCov, ?_⟩
+        rintro (hb0x | htbx)
+        · exact hDisjoint haCov hb0x
+        · exact htbNot htbx
+      · intro ⟨haCov, hNot⟩
+        exact ⟨haCov, fun htbx => hNot (Or.inr htbx)⟩
+    · by_cases hAfter : ha0.2 < hb0.1
+      · have haTail := canonical_tail ha0 ta ha
+        have ih := subtractTwoCursor_membership ta (hb0 :: tb) haTail hb x
+        have hDisjoint : covers ha0 x → ¬ covered (hb0 :: tb) x := by
+          intro hax hbCov
+          rw [covered_iff_exists_get] at hbCov
+          obtain ⟨j, hjLen, hjCov⟩ := hbCov
+          have hStart : hb0.1 ≤ (hb0 :: tb)[j].1 := by
+            cases j with
+            | zero => exact Nat.le_refl _
+            | succ j' =>
+              simp at hjLen
+              exact startsSorted_le_mem hb0 tb (canonical_startsSorted _ hb) tb[j'] (List.getElem_mem hjLen)
+          have h1 := hax.2
+          have h2 := hjCov.1
+          omega
+        simp only [hBefore, ↓reduceIte, hAfter, covered, ih]
+        constructor
+        · rintro (ha0x | ⟨hta, htbNot⟩)
+          · exact ⟨Or.inl ha0x, hDisjoint ha0x⟩
+          · exact ⟨Or.inr hta, htbNot⟩
+        · rintro ⟨ha0x | htax, hbNot⟩
+          · exact Or.inl ha0x
+          · exact Or.inr ⟨htax, hbNot⟩
+      · simp only [hBefore, ↓reduceIte, hAfter]
+        by_cases hSplitTail : hb0.2 < ha0.2
+        · have hNewHeadCan : Canonical ((hb0.2 + 1, ha0.2) :: ta) :=
+            canonical_replace_head ha0 (hb0.2 + 1, ha0.2) ta ha (by omega) rfl
+          have hbTail := canonical_tail hb0 tb hb
+          have ih := subtractTwoCursor_membership ((hb0.2 + 1, ha0.2) :: ta) tb hNewHeadCan hbTail x
+          have hNotTbLeft : ∀ y, y ≤ hb0.2 → ¬ covered tb y := by
+            intro y hy hCov
+            rw [covered_iff_exists_get] at hCov
+            obtain ⟨j, hjLen, hjCov⟩ := hCov
+            have hSep := canonical_sep_mem hb0 tb hb tb[j] (List.getElem_mem hjLen)
+            have hj1 := hjCov.1
+            omega
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [eq_true hSplitTail, eq_true hSplitHead, ↓reduceIte, covered, ih, covers]
+            constructor
+            · intro h
+              rcases h with ⟨h1, h2⟩ | ⟨⟨h1, h2⟩ | hta, htbNot⟩
+              · exact ⟨Or.inl ⟨h1, by omega⟩, fun hbCov => by
+                  rcases hbCov with ⟨hb1, _⟩ | htbx
+                  · omega
+                  · exact hNotTbLeft x (by omega) htbx⟩
+              · exact ⟨Or.inl ⟨by omega, h2⟩, fun hbCov => by
+                  rcases hbCov with ⟨_, hb2⟩ | htbx
+                  · omega
+                  · exact htbNot htbx⟩
+              · exact ⟨Or.inr hta, fun hbCov => by
+                  rcases hbCov with ⟨_, hb2⟩ | htbx
+                  · have hSep := canonical_sep_mem ha0 ta ha
+                    rw [covered_iff_exists_get] at hta
+                    obtain ⟨i, hiLen, hiCov⟩ := hta
+                    have hiSep := hSep ta[i] (List.getElem_mem hiLen)
+                    have hi1 := hiCov.1
+                    omega
+                  · exact htbNot htbx⟩
+            · rintro ⟨ha0x | htax, hbNot⟩
+              · by_cases hxLt : x < hb0.1
+                · exact Or.inl ⟨ha0x.1, by omega⟩
+                · right
+                  refine ⟨Or.inl ⟨?_, ha0x.2⟩, fun htbx => hbNot (Or.inr htbx)⟩
+                  have hNotHb0 : ¬ (hb0.1 ≤ x ∧ x ≤ hb0.2) := fun h => hbNot (Or.inl h)
+                  omega
+              · exact Or.inr ⟨Or.inr htax, fun htbx => hbNot (Or.inr htbx)⟩
+          · simp only [eq_true hSplitTail, eq_false hSplitHead, ↓reduceIte, covered, ih, covers]
+            constructor
+            · rintro ⟨hhead | hta, htbNot⟩
+              · exact ⟨Or.inl ⟨by omega, hhead.2⟩, fun hbCov => by
+                  rcases hbCov with ⟨_, hb2⟩ | htbx
+                  · omega
+                  · exact htbNot htbx⟩
+              · exact ⟨Or.inr hta, fun hbCov => by
+                  rcases hbCov with ⟨_, hb2⟩ | htbx
+                  · rw [covered_iff_exists_get] at hta
+                    obtain ⟨i, hiLen, hiCov⟩ := hta
+                    have hiSep := canonical_sep_mem ha0 ta ha ta[i] (List.getElem_mem hiLen)
+                    have hi1 := hiCov.1
+                    omega
+                  · exact htbNot htbx⟩
+            · rintro ⟨ha0x | htax, hbNot⟩
+              · refine ⟨Or.inl ⟨?_, ha0x.2⟩, fun htbx => hbNot (Or.inr htbx)⟩
+                have hNotHb0 : ¬ (hb0.1 ≤ x ∧ x ≤ hb0.2) := fun h => hbNot (Or.inl h)
+                omega
+              · exact ⟨Or.inr htax, fun htbx => hbNot (Or.inr htbx)⟩
+        · have haTail := canonical_tail ha0 ta ha
+          have ih := subtractTwoCursor_membership ta (hb0 :: tb) haTail hb x
+          have hNotTbLeft : ∀ y, y < hb0.1 → ¬ covered tb y := by
+            intro y hy hCov
+            rw [covered_iff_exists_get] at hCov
+            obtain ⟨j, hjLen, hjCov⟩ := hCov
+            have hSep := canonical_sep_mem hb0 tb hb tb[j] (List.getElem_mem hjLen)
+            have hj1 := hjCov.1
+            omega
+          by_cases hSplitHead : ha0.1 < hb0.1
+          · simp only [eq_false hSplitTail, eq_true hSplitHead, ↓reduceIte, covered, ih, covers]
+            constructor
+            · rintro (⟨h1, h2⟩ | ⟨hta, hbNot⟩)
+              · exact ⟨Or.inl ⟨h1, by omega⟩, fun hbCov => by
+                  rcases hbCov with ⟨hb1, _⟩ | htbx
+                  · omega
+                  · exact hNotTbLeft x (by omega) htbx⟩
+              · exact ⟨Or.inr hta, hbNot⟩
+            · rintro ⟨ha0x | htax, hbNot⟩
+              · left
+                refine ⟨ha0x.1, ?_⟩
+                have hNotHb0 : ¬ (hb0.1 ≤ x ∧ x ≤ hb0.2) := fun h => hbNot (Or.inl h)
+                omega
+              · exact Or.inr ⟨htax, hbNot⟩
+          · simp only [eq_false hSplitTail, eq_false hSplitHead, ↓reduceIte, covered, ih, covers]
+            constructor
+            · intro ⟨hta, hbNot⟩
+              exact ⟨Or.inr hta, hbNot⟩
+            · rintro ⟨ha0x | htax, hbNot⟩
+              · exfalso
+                exact hbNot (Or.inl ⟨by omega, by omega⟩)
+              · exact ⟨htax, hbNot⟩
+termination_by a.length + b.length
+
+#print axioms validList_mem
+#print axioms canonical_replace_head
+#print axioms subtractTwoCursor_mem_bounds
+#print axioms subtractTwoCursor_canonical
+#print axioms subtractTwoCursor_membership
 end Masque
