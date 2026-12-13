@@ -149,9 +149,9 @@ can require TUN creation at startup with `ip_proxy.require_tun = true`.
 | `src/tunnel/tcp.rs` | TCP connection setup and bounded bidirectional relay |
 | `src/tunnel/udp.rs` | Per-target CONNECT-UDP state and send staging |
 | `src/tunnel/ip.rs` | CONNECT-IP assignment and activity state |
-| `src/tunnel/resolver.rs` | Shared and per-connection system DNS budgets |
+| `src/tunnel/resolver.rs` | Cancel-safe async DNS client (UDP/TCP/DoT/DoH/DoQ) and system `getaddrinfo` fallback with shared and per-connection budgets |
 | `src/server/capsules.rs` | Bounded HTTP/3 DATAGRAM capsule input/output |
-| `crates/masque-wire/src/` | Capsule and HTTP Datagram framing, varints, URI templates, and IP packet parsing |
+| `crates/masque-wire/src/` | Capsule and HTTP Datagram framing, varints, DNS wire codec, URI templates, and IP packet parsing |
 | `src/scheduler.rs` | Dirty-connection scheduling and one replaceable deadline per connection |
 | `src/runtime_status.rs` | Private local socket and keyed loaded-configuration fingerprints |
 | `src/auth.rs` | Basic credential parsing and Argon2id verification |
@@ -222,10 +222,12 @@ polled by a coarse periodic timer, so idle-to-active traffic does not inherit a
 timer-sized latency penalty.
 
 Hostname resolution and target socket creation never run on an HTTP/3 shard.
-System lookups have a shared 128-job budget across HTTP/2 and HTTP/3 and an
-eight-job budget per connection, shared by TCP and UDP. Both queued and running
-blocking calls consume permits until the actual resolver call ends, including
-after request cancellation. Waiting for capacity uses the target setup deadline;
+Target lookups share a configurable global budget (128 jobs by default) across
+HTTP/2 and HTTP/3 and an eight-job budget per connection, shared by TCP and
+UDP. In the default `async` mode, queries run over cancel-safe async UDP/TCP/DoT/DoH/DoQ
+transports and release permits immediately upon cancellation or timeout; in
+`system` mode, queued and running blocking `getaddrinfo` calls consume permits
+until the OS call ends. Waiting for capacity uses the target setup deadline;
 IP literals bypass the resolver entirely.
 CONNECT-UDP keeps a cancellable pending entry while an asynchronous task
 resolves one address snapshot, validates it, and opens the socket. The shard

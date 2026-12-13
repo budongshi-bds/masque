@@ -56,6 +56,7 @@ struct ConfigurationSummary {
     protocols: ProtocolSummary,
     quic: QuicSummary,
     http2: Http2Summary,
+    dns: DnsSummary,
     observability_listen_addr: Option<String>,
 }
 
@@ -133,6 +134,18 @@ struct Http2Summary {
     initial_connection_window: u32,
     max_concurrent_streams: u32,
     max_datagram_size: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct DnsSummary {
+    mode: &'static str,
+    ip_strategy: &'static str,
+    query_timeout_secs: u64,
+    max_concurrent_lookups: usize,
+    use_hosts_file: bool,
+    upstream_count: usize,
+    upstream_protocols: Vec<&'static str>,
+    custom_ca_configured: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +276,22 @@ pub fn collect(
                 initial_connection_window: config.http2.initial_connection_window,
                 max_concurrent_streams: config.http2.max_concurrent_streams,
                 max_datagram_size: config.http2.max_datagram_size,
+            },
+            dns: DnsSummary {
+                mode: config.dns.mode.label(),
+                ip_strategy: config.dns.ip_strategy.label(),
+                query_timeout_secs: config.dns.query_timeout_secs,
+                max_concurrent_lookups: config.dns.max_concurrent_lookups,
+                use_hosts_file: config.dns.use_hosts_file,
+                upstream_count: config.dns.upstreams.len(),
+                upstream_protocols: config
+                    .dns
+                    .upstreams
+                    .iter()
+                    .filter_map(|raw| masque::config::parse_dns_upstream(raw).ok())
+                    .map(|upstream| upstream.protocol.label())
+                    .collect(),
+                custom_ca_configured: config.dns.ca_cert_path.is_some(),
             },
             observability_listen_addr: config
                 .observability

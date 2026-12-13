@@ -2,10 +2,13 @@
 
 use libfuzzer_sys::fuzz_target;
 use masque_wire::capsule::{decoder::CapsuleDecoder, encoder};
+use masque_wire::dns;
 use masque_wire::ip_packet;
 
 fuzz_target!(|data: &[u8]| {
     let _ = masque_wire::varint::decode(data);
+    let _ = dns::decode_response(data, 0, "example.test", dns::RecordType::A);
+    let _ = dns::decode_response(data, 0, "example.test", dns::RecordType::Aaaa);
     if let Ok(datagram) = masque_wire::datagram::decode_ref(data) {
         assert!(datagram.stream_id <= masque_wire::varint::MAX_VALUE);
         assert!(datagram.stream_id.is_multiple_of(4));
@@ -53,6 +56,9 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
+        let mut dns_query = Vec::new();
+        let _ = dns::encode_query(0, text, dns::RecordType::A, &mut dns_query);
+        let _ = dns::encode_query(0, text, dns::RecordType::Aaaa, &mut dns_query);
         let _ = masque_wire::uri::parse_connect_authority(text);
         let _ = masque_wire::uri::parse_udp_path(
             text,

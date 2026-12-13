@@ -522,7 +522,7 @@ impl Server {
                 &config.ip_proxy.deny_targets,
             )
             .context("ip_proxy")?,
-            resolver: ResolverBudget::default(),
+            resolver: ResolverBudget::from_config(&config.dns)?,
             tcp_read_retention: Arc::new(Semaphore::new(
                 crate::tunnel::tcp::TCP_READ_RETENTION_POOLS,
             )),

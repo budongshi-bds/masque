@@ -585,6 +585,8 @@ pub(super) fn validate_server_config(
             .context("invalid ip_proxy.uri_template")?;
     }
 
+    validate_dns_config(&config.dns)?;
+
     let mut address_pool = AddressPool::new(&config.ip_proxy.ipv4_pool, &config.ip_proxy.ipv6_pool)
         .map_err(|e| anyhow::anyhow!("address pool: {e}"))?;
 
@@ -652,6 +654,84 @@ pub(super) fn validate_server_config(
         total_shards,
         address_pool,
     })
+}
+
+fn validate_dns_config(dns: &crate::config::DnsSection) -> anyhow::Result<()> {
+    const MAX_DNS_TIMEOUT_SECS: u64 = 30;
+    const MAX_DNS_CONCURRENT_LOOKUPS: usize = 4096;
+    const MAX_DNS_UPSTREAMS: usize = 16;
+
+    ensure_range(
+        "dns.query_timeout_secs",
+        dns.query_timeout_secs,
+        1,
+        MAX_DNS_TIMEOUT_SECS,
+        "",
+    )?;
+    ensure_range(
+        "dns.max_concurrent_lookups",
+        dns.max_concurrent_lookups,
+        1,
+        MAX_DNS_CONCURRENT_LOOKUPS,
+        "",
+    )?;
+    if dns.upstreams.len() > MAX_DNS_UPSTREAMS {
+        anyhow::bail!(
+            "dns.upstreams ({}) must not exceed {MAX_DNS_UPSTREAMS} entries",
+            dns.upstreams.len()
+        );
+    }
+    if dns.mode == crate::config::DnsMode::System {
+        if !dns.upstreams.is_empty() {
+            anyhow::bail!("dns.upstreams cannot be configured when dns.mode = \"system\"");
+        }
+        if dns.ca_cert_path.is_some() {
+            anyhow::bail!("dns.ca_cert_path cannot be configured when dns.mode = \"system\"");
+        }
+    }
+
+    for entry in &dns.upstreams {
+        crate::config::parse_dns_upstream(entry).map_err(anyhow::Error::msg)?;
+    }
+
+    if let Some(ca_path) = &dns.ca_cert_path {
+        let ca_path_str = ca_path.to_str().ok_or_else(|| {
+            anyhow::anyhow!("dns.ca_cert_path {} is not valid UTF-8", ca_path.display())
+        })?;
+        let pem = std::fs::read(ca_path)
+            .with_context(|| format!("failed to read dns.ca_cert_path {}", ca_path.display()))?;
+        let certs = boring::x509::X509::stack_from_pem(&pem).with_context(|| {
+            format!(
+                "failed to parse PEM certificates from dns.ca_cert_path {}",
+                ca_path.display()
+            )
+        })?;
+        if certs.is_empty() {
+            anyhow::bail!(
+                "dns.ca_cert_path {} contains no PEM certificates",
+                ca_path.display()
+            );
+        }
+        let mut tls_builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
+            .context("failed to build DNS TLS verification context")?;
+        tls_builder.set_ca_file(ca_path).with_context(|| {
+            format!(
+                "failed to load dns.ca_cert_path {} into BoringSSL",
+                ca_path.display()
+            )
+        })?;
+        let mut quic_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION)
+            .context("failed to build DNS QUIC verification context")?;
+        quic_cfg
+            .load_verify_locations_from_file(ca_path_str)
+            .with_context(|| {
+                format!(
+                    "failed to load dns.ca_cert_path {} into quiche",
+                    ca_path.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 pub(super) fn build_quic_config(

@@ -140,6 +140,47 @@ serves `/healthz`, `/readyz`, `/readyz/connect-ip`, and Prometheus `/metrics`. `
 the resolved address and paths when enabled. See
 [Observability](observability.md) for metrics, alerts, and Grafana setup.
 
+## DNS
+
+Target hostnames in standard `CONNECT` and `CONNECT-UDP` requests are resolved
+by `[dns]`. Numeric IP targets bypass DNS resolution altogether.
+
+```toml
+[dns]
+mode = "async"
+ip_strategy = "ipv6_first"
+query_timeout_secs = 3
+max_concurrent_lookups = 128
+use_hosts_file = true
+# ca_cert_path = "/etc/masque/certs/dns-ca.crt"
+upstreams = []
+```
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `"async"` (default, cancel-safe pure-async client) or `"system"` (legacy `getaddrinfo` blocking pool) |
+| `ip_strategy` | `"ipv6_first"` (default), `"ipv4_first"`, `"ipv4_only"`, or `"ipv6_only"` |
+| `query_timeout_secs` | Per-upstream query timeout in seconds (`1..=30`, default `3`) |
+| `max_concurrent_lookups` | Global concurrent lookup cap (`1..=4096`, default `128`); each connection still retains an 8-lookup budget |
+| `use_hosts_file` | Consult `/etc/hosts` before querying network upstreams in `async` mode (default `true`) |
+| `ca_cert_path` | Optional PEM CA file used alongside or instead of system roots for `tls://`, `https://`, and `quic://` upstreams (`async` mode only) |
+| `upstreams` | Ordered failover list (up to `16`). When empty in `async` mode, reads `/etc/resolv.conf` nameservers, search domains, and `ndots` |
+
+Every `dns.upstreams` entry must use an IPv4 or bracketed IPv6 literal for its
+authority so the resolver never depends on DNS to bootstrap itself. Encrypted
+schemes accept an optional `#<server_name>` fragment for TLS SNI and hostname
+verification:
+
+- `1.1.1.1` / `1.1.1.1:53` / `[2606:4700:4700::1111]:53` — plain UDP (automatically retries over TCP when `TC` is set)
+- `udp://1.1.1.1[:53]` — plain UDP with TCP fallback
+- `tcp://9.9.9.9[:53]` — DNS over TCP
+- `tls://1.1.1.1[:853][#<server_name>]` — DNS over TLS (RFC 7858) with pooled TLS connections
+- `https://1.1.1.1[:443][/dns-query][#<server_name>]` — DNS over HTTPS (RFC 8484) with HTTP/2 multiplexing and HTTP/1.1 fallback
+- `quic://94.140.14.140[:853][#<server_name>]` — DNS over QUIC (RFC 9250)
+
+When `mode = "system"`, `upstreams` must be empty and `ca_cert_path` must be
+unset. Changes to `[dns]` take effect on restart.
+
 ## TLS
 
 ```toml

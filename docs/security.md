@@ -108,11 +108,16 @@ native and mapped spellings therefore share the same allow/deny decision.
 
 Disable TCP, UDP, or IP proxy sections that are not required.
 
-Target DNS calls share 128 permits across all listeners and eight per
-connection. These cover queued and running blocking calls: cancellation or a
-setup timeout does not release a permit until `getaddrinfo` actually ends.
+Target DNS calls share a bounded global permit pool (`dns.max_concurrent_lookups`,
+default 128) across all listeners and eight permits per connection. In the
+default `dns.mode = "async"` path, DNS queries run over cancel-safe async
+sockets (UDP with TCP fallback, TCP, DoT, DoH, or DoQ), so cancellation or
+setup timeouts release permits immediately. In `dns.mode = "system"`, waiting
+and running `getaddrinfo` calls retain their permits until the OS call ends.
 Waiting for a permit is included in the setup timeout and can return `504`.
-Numeric target addresses bypass DNS work and its permits.
+Upstream addresses must be configured as IP literals to prevent bootstrap loops,
+and encrypted upstreams (`tls://`, `https://`, `quic://`) enforce peer
+certificate validation. Numeric target addresses bypass DNS work and its permits.
 
 ## Resource safety
 
