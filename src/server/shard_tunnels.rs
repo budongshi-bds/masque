@@ -99,14 +99,6 @@ impl QuicIpv6MtuSnapshot {
             self.peer_max_datagram_frame_size,
             datagram_header_len,
         );
-        let status = crate::tunnel::ip_mtu::classify_h3_ipv6_mtu(
-            self.native_datagrams,
-            has_ipv6,
-            candidate_mtu,
-            path_validation,
-            max_probable,
-            probe_deadline_expired,
-        );
         let forwarding_mtu = if self.native_datagrams {
             crate::tunnel::ip_mtu::validated_forwarding_h3_ip_mtu(
                 self.dgram_max_writable_len,
@@ -118,6 +110,18 @@ impl QuicIpv6MtuSnapshot {
         } else {
             None
         };
+        let effective_for_status = match path_validation {
+            crate::tunnel::ip_mtu::PathMtuValidation::MigratedVerified { .. } => forwarding_mtu,
+            _ => candidate_mtu,
+        };
+        let status = crate::tunnel::ip_mtu::classify_h3_ipv6_mtu(
+            self.native_datagrams,
+            has_ipv6,
+            effective_for_status,
+            path_validation,
+            max_probable,
+            probe_deadline_expired,
+        );
         (forwarding_mtu, status)
     }
 }

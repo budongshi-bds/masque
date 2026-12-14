@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use crate::connection::ServerQuic;
 use crate::tunnel::ip_mtu::{
-    IPV6_MIN_TUNNEL_MTU, MIGRATED_PROBE_CONTEXT_ID, MIGRATED_PROBE_RECHECK_US,
-    MigratedProbeEvalInput, MigratedProbeOutcome, PathMtuValidation,
-    advance_probe_recheck_deadline_us, evaluate_migrated_probe_step, migrated_probe_loss_window_ms,
+    IPV6_MIN_TUNNEL_MTU, MIGRATED_PROBE_CONTEXT_ID, MIGRATED_PROBE_PN_MARGIN,
+    MIGRATED_PROBE_RECHECK_US, MIN_QUIC_PACKET_OVERHEAD, MigratedProbeEvalInput,
+    MigratedProbeOutcome, PathMtuValidation, QUIC_DGRAM_FRAME_OVERHEAD, QUIC_MIN_UDP_PAYLOAD_SIZE,
+    advance_probe_recheck_deadline_us, evaluate_migrated_probe_step,
+    max_dgram_payload_for_outer_udp_cap, migrated_probe_loss_window_ms,
 };
 
 pub(crate) type PathTuple = (SocketAddr, SocketAddr);
@@ -25,7 +27,10 @@ const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MigratedValidationState {
     Unverified,
-    Verified { verified_inner_mtu: usize },
+    Verified {
+        verified_inner_mtu: usize,
+        verified_outer_mtu: usize,
+    },
     Failed,
 }
 
@@ -34,9 +39,13 @@ impl MigratedValidationState {
     pub(crate) const fn into_path_validation(self) -> PathMtuValidation {
         match self {
             Self::Unverified => PathMtuValidation::MigratedUnverified,
-            Self::Verified { verified_inner_mtu } => {
-                PathMtuValidation::MigratedVerified { verified_inner_mtu }
-            }
+            Self::Verified {
+                verified_inner_mtu,
+                verified_outer_mtu,
+            } => PathMtuValidation::MigratedVerified {
+                verified_inner_mtu,
+                verified_outer_mtu,
+            },
             Self::Failed => PathMtuValidation::MigratedFailed,
         }
     }
@@ -64,6 +73,7 @@ enum State {
         next_recheck_at: Instant,
         target_dgram_sent: usize,
         probe_payload_len: usize,
+        probe_outer_cap: usize,
         probe_inner_mtu: usize,
     },
     InFlight {
@@ -89,6 +99,7 @@ enum State {
     Verified {
         path: PathTuple,
         verified_inner_mtu: usize,
+        verified_outer_mtu: usize,
     },
     Failed {
         path: PathTuple,
@@ -109,12 +120,16 @@ pub(crate) fn active_path_tuple(quic: &ServerQuic) -> Option<PathTuple> {
 }
 
 /// Encode an RFC 9297/9484 HTTP Datagram payload carrying `MIGRATED_PROBE_CONTEXT_ID`
-/// and `IPV6_MIN_TUNNEL_MTU` (1280) zero bytes for `stream_id`.
+/// and `IPV6_MIN_TUNNEL_MTU` (1280) zero bytes (plus up to `MIGRATED_PROBE_PN_MARGIN`
+/// bytes when `max_writable` allows) for `stream_id`.
 ///
-/// The resulting QUIC DATAGRAM wire size equals that of a minimum 1280-byte
-/// inner IPv6 CONNECT-IP packet while unknown Context ID `0x21` is ignored by
-/// compliant clients without affecting tunnel data.
-pub(crate) fn build_migrated_ipv6_mtu_probe(stream_id: u64) -> Option<Vec<u8>> {
+/// The resulting QUIC DATAGRAM wire size covers a minimum 1280-byte inner IPv6
+/// CONNECT-IP packet under up to 4-byte short-header packet numbers while unknown
+/// Context ID `0x21` is ignored by compliant clients without affecting tunnel data.
+pub(crate) fn build_migrated_ipv6_mtu_probe(
+    stream_id: u64,
+    max_writable: Option<usize>,
+) -> Option<Vec<u8>> {
     if !stream_id.is_multiple_of(4) {
         return None;
     }
@@ -124,10 +139,17 @@ pub(crate) fn build_migrated_ipv6_mtu_probe(stream_id: u64) -> Option<Vec<u8>> {
     }
     let qsid_len = masque_wire::varint::encoded_len(qsid).ok()?;
     let ctx_len = masque_wire::varint::encoded_len(MIGRATED_PROBE_CONTEXT_ID).ok()?;
-    let mut payload = Vec::with_capacity(qsid_len + ctx_len + IPV6_MIN_TUNNEL_MTU);
+    let header_len = qsid_len + ctx_len;
+    let extra = match max_writable {
+        Some(writable) => writable
+            .saturating_sub(header_len + IPV6_MIN_TUNNEL_MTU)
+            .min(MIGRATED_PROBE_PN_MARGIN),
+        None => MIGRATED_PROBE_PN_MARGIN,
+    };
+    let mut payload = Vec::with_capacity(header_len + IPV6_MIN_TUNNEL_MTU + extra);
     masque_wire::varint::encode_to_vec(qsid, &mut payload).ok()?;
     masque_wire::varint::encode_to_vec(MIGRATED_PROBE_CONTEXT_ID, &mut payload).ok()?;
-    payload.resize(payload.len() + IPV6_MIN_TUNNEL_MTU, 0);
+    payload.resize(payload.len() + IPV6_MIN_TUNNEL_MTU + extra, 0);
     Some(payload)
 }
 
@@ -177,21 +199,25 @@ impl MigratedPathProbe {
         }
     }
 
+    /// Synchronize state with the current active QUIC 4-tuple, returning `true`
+    /// when a newly migrated path enters `Unverified` for the first time.
     pub(crate) fn sync_active_path(
         &mut self,
         initial_path: Option<PathTuple>,
         active_path: Option<PathTuple>,
-    ) {
+    ) -> bool {
         if active_path.is_none() || active_path == initial_path {
             self.state = State::None;
-            return;
+            return false;
         }
         let Some(active) = active_path else {
-            return;
+            return false;
         };
         if self.tracked_path() != Some(active) {
             self.state = State::Unverified { path: active };
+            return true;
         }
+        false
     }
 
     pub(crate) fn validation_for(&self, active_path: Option<PathTuple>) -> MigratedValidationState {
@@ -199,11 +225,24 @@ impl MigratedPathProbe {
             State::Verified {
                 path,
                 verified_inner_mtu,
-            } if Some(path) == active_path => {
-                MigratedValidationState::Verified { verified_inner_mtu }
-            }
+                verified_outer_mtu,
+            } if Some(path) == active_path => MigratedValidationState::Verified {
+                verified_inner_mtu,
+                verified_outer_mtu,
+            },
             State::Failed { path } if Some(path) == active_path => MigratedValidationState::Failed,
             _ => MigratedValidationState::Unverified,
+        }
+    }
+
+    pub(crate) fn queued_probe_outer_cap(&self, active_path: Option<PathTuple>) -> Option<usize> {
+        match self.state {
+            State::Queued {
+                path,
+                probe_outer_cap,
+                ..
+            } if Some(path) == active_path => Some(probe_outer_cap),
+            _ => None,
         }
     }
 
@@ -243,7 +282,9 @@ impl MigratedPathProbe {
         now: Instant,
     ) -> MigratedValidationState {
         let active_path = active_path_tuple(quic);
-        self.sync_active_path(initial_path, active_path);
+        if self.sync_active_path(initial_path, active_path) {
+            purge_oversized_migrated_dgrams(quic, QUIC_MIN_UDP_PAYLOAD_SIZE);
+        }
         if let State::Unverified { path } = self.state {
             self.queue_attempt(quic, path, stream_id, 0, now, max_probes, now);
         }
@@ -265,10 +306,16 @@ impl MigratedPathProbe {
             self.state = State::Failed { path };
             return;
         }
-        let Some(probe) = build_migrated_ipv6_mtu_probe(stream_id) else {
+        let Some(probe) = build_migrated_ipv6_mtu_probe(stream_id, quic.dgram_max_writable_len())
+        else {
             self.state = State::Failed { path };
             return;
         };
+        let probe_outer_cap = probe
+            .len()
+            .saturating_add(MIN_QUIC_PACKET_OVERHEAD)
+            .saturating_add(quic.destination_id().len())
+            .saturating_add(QUIC_DGRAM_FRAME_OVERHEAD);
         let Some(active_stats) = quic
             .path_stats()
             .find(|p| p.active && (p.local_addr, p.peer_addr) == path)
@@ -289,6 +336,7 @@ impl MigratedPathProbe {
                     next_recheck_at: now + Duration::from_micros(MIGRATED_PROBE_RECHECK_US),
                     target_dgram_sent,
                     probe_payload_len: probe.len(),
+                    probe_outer_cap,
                     probe_inner_mtu: IPV6_MIN_TUNNEL_MTU,
                 };
             }
@@ -406,7 +454,9 @@ impl MigratedPathProbe {
         now: Instant,
     ) -> bool {
         let active_path = active_path_tuple(quic);
-        self.sync_active_path(initial_path, active_path);
+        if self.sync_active_path(initial_path, active_path) {
+            purge_oversized_migrated_dgrams(quic, QUIC_MIN_UDP_PAYLOAD_SIZE);
+        }
 
         match self.state {
             State::Queued {
@@ -421,6 +471,7 @@ impl MigratedPathProbe {
                     *next_recheck_at = next;
                     return false;
                 }
+                purge_oversized_migrated_dgrams(quic, QUIC_MIN_UDP_PAYLOAD_SIZE);
                 self.state = State::Failed { path };
                 true
             }
@@ -500,9 +551,13 @@ impl MigratedPathProbe {
                         }
                     }
                     MigratedProbeOutcome::Verified => {
+                        let verified_outer_mtu =
+                            usize::try_from(probe_wire_len).unwrap_or(usize::MAX);
+                        purge_oversized_migrated_dgrams(quic, verified_outer_mtu);
                         self.state = State::Verified {
                             path,
                             verified_inner_mtu: probe_inner_mtu,
+                            verified_outer_mtu,
                         };
                         true
                     }
@@ -530,4 +585,12 @@ impl MigratedPathProbe {
             | State::Failed { .. } => false,
         }
     }
+}
+
+/// Purge outgoing queued DATAGRAMs that cannot fit inside an outer UDP packet of
+/// `outer_udp_cap` bytes so pre-migration or expired-probe frames cannot wedge
+/// `quiche`'s send queue.
+pub(crate) fn purge_oversized_migrated_dgrams(quic: &mut ServerQuic, outer_udp_cap: usize) {
+    let max_dgram = max_dgram_payload_for_outer_udp_cap(outer_udp_cap, quic.destination_id().len());
+    quic.dgram_purge_outgoing(|dgram| dgram.len() > max_dgram);
 }

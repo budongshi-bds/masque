@@ -885,8 +885,10 @@ Important relationships:
   active PMTUD state, while newly created server migrated paths without native
   PMTUD state perform an independent bounded `>= 1280`-byte QUIC `DATAGRAM`
   verification using reserved Context ID `0x21` before admitting or retaining
-  IPv6 CONNECT-IP tunnels, and cap migrated-path forwarding at that verified
-  1280-byte inner size rather than trusting the unprobed path send ceiling).
+  IPv6 CONNECT-IP tunnels, and cap both migrated-path forwarding and outer QUIC
+  UDP serialization — including multi-`DATAGRAM` coalescing and `BufferTooShort`
+  fallbacks — at that verified 1280-byte inner size and verified outer wire size
+  rather than trusting the unprobed path send ceiling).
 - `quic.max_datagram_size` remains the default for every HTTP/3 listener. An
   individual listener may override it in its own block:
 

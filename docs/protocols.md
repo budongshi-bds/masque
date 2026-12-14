@@ -149,10 +149,13 @@ active path's validated `PathStats::pmtu` (so unvalidated in-flight probe
 candidates never admit an IPv6 tunnel prematurely), newly migrated server paths
 lacking native QUIC PMTUD state perform an independent bounded `>= 1280`-byte
 unreliable `DATAGRAM` probe (reserved Context ID `0x21`) before admitting or
-retaining IPv6 tunnels (conservatively capping forwarding on that verified
-migrated path at the verified `1280`-byte inner size with ICMP PTB feedback for
-larger packets, while keeping unverified/failed migrated paths within QUIC's
-1200-byte baseline), setup is boundedly deferred (without retaining address
+retaining IPv6 tunnels (conservatively capping both inner forwarding and outer
+QUIC UDP packet serialization — across single-packet and coalesced
+multi-`DATAGRAM` sends as well as `BufferTooShort` fallbacks — at the verified
+`1280`-byte inner size and verified outer probe wire size with ICMP PTB feedback
+for larger packets, while keeping ordinary sends on unverified/failed migrated
+paths within QUIC's 1200-byte baseline), setup is boundedly deferred (without
+retaining address
 leases), and live tunnels remain open for up to 5 seconds; if the ceiling is
 below `1280`, confirmed PMTU or migrated-path verification fails/converges below
 `1280`, or the 5-second deadline expires, the server aborts the affected request

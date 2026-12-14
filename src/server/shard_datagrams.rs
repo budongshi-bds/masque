@@ -129,6 +129,7 @@ fn stage_validated_ip_to_tun(
 fn send_client_ip_ptb(
     client: &mut ClientConnection,
     metrics: &ShardMetrics,
+    discover_pmtu: bool,
     stream_id: u64,
     header: &datagram::DatagramHeader,
     ptb: &[u8],
@@ -137,7 +138,14 @@ fn send_client_ip_ptb(
         if client.quic.is_dgram_send_queue_full() {
             return;
         }
-        if client.quic.dgram_send_buf(header.encode_bytes(ptb)).is_ok() {
+        let encoded = header.encode_bytes(ptb);
+        if client
+            .migrated_max_dgram_payload(discover_pmtu)
+            .is_some_and(|cap| encoded.len() > cap)
+        {
+            return;
+        }
+        if client.quic.dgram_send_buf(encoded).is_ok() {
             metrics.record_icmp_ptb_to_client(1);
         }
     } else if client.queue_datagram_capsule(stream_id, ptb) {
@@ -331,6 +339,7 @@ impl Shard {
                                     send_client_ip_ptb(
                                         client,
                                         &self.metrics,
+                                        mtu_policy.discover_pmtu,
                                         stream_id,
                                         &header,
                                         &ptb,
@@ -398,7 +407,14 @@ impl Shard {
                         match outcome {
                             EgressIpOutcome::None => {}
                             EgressIpOutcome::SendPtb(ptb, header) => {
-                                send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                                send_client_ip_ptb(
+                                    client,
+                                    &self.metrics,
+                                    mtu_policy.discover_pmtu,
+                                    stream_id,
+                                    &header,
+                                    &ptb,
+                                );
                             }
                             EgressIpOutcome::AbortIpv6Mtu => {
                                 Self::abort_ip_tunnel(
@@ -597,6 +613,7 @@ impl Shard {
                                     send_client_ip_ptb(
                                         client,
                                         &self.metrics,
+                                        mtu_policy.discover_pmtu,
                                         stream_id,
                                         &header,
                                         &ptb,
@@ -664,7 +681,14 @@ impl Shard {
                         match outcome {
                             EgressIpOutcome::None => {}
                             EgressIpOutcome::SendPtb(ptb, header) => {
-                                send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                                send_client_ip_ptb(
+                                    client,
+                                    &self.metrics,
+                                    mtu_policy.discover_pmtu,
+                                    stream_id,
+                                    &header,
+                                    &ptb,
+                                );
                             }
                             EgressIpOutcome::AbortIpv6Mtu => {
                                 Self::abort_ip_tunnel(
@@ -758,8 +782,10 @@ impl Shard {
                 break;
             };
             let mut queue_full = false;
+            let discover_pmtu = self.ipv6_mtu_policy().discover_pmtu;
             if let Some(client) = self.connections.get_mut(&batch.connection_index) {
                 let native = client.native_datagrams();
+                let max_migrated_dgram = client.migrated_max_dgram_payload(discover_pmtu);
                 if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&batch.stream_id) {
                     self.dirty.mark(batch.connection_index);
                     let datagrams = match batch.datagrams {
@@ -782,6 +808,10 @@ impl Shard {
                             {
                                 self.metrics.record_datagram_queue_drop(1);
                             }
+                            continue;
+                        }
+                        if max_migrated_dgram.is_some_and(|cap| datagram.len() > cap) {
+                            oversize += 1;
                             continue;
                         }
                         match client.quic.dgram_send_buf(datagram) {

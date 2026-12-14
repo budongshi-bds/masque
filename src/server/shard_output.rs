@@ -164,13 +164,17 @@ impl Shard {
                 let queued_before = batch.packet_count();
                 batch.start_group();
                 let max_packet_size = client.quic.max_send_udp_payload_size();
-                let write_cap = max_packet_size
-                    .max(max_datagram_size)
-                    .min(MAX_DATAGRAM_SIZE);
+                let initial_caps = client.quic_write_caps(
+                    mtu_policy.discover_pmtu,
+                    max_datagram_size,
+                    MAX_DATAGRAM_SIZE,
+                );
+                let effective_max_packet_size =
+                    max_packet_size.min(initial_caps.fallback_cap).max(1);
                 let send_quantum = effective_send_quantum(
                     share_connection,
                     client.quic.send_quantum(),
-                    max_packet_size,
+                    effective_max_packet_size,
                     false,
                 );
                 let mut generated_bytes = 0;
@@ -204,10 +208,18 @@ impl Shard {
                     // Keep combined batch payloads bounded, even when a single
                     // connection coalesces beyond its minimum BBRv2 quantum.
                     && (batch.packet_count() == queued_before
-                        || batch.byte_count().saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT)
+                        || batch
+                            .byte_count()
+                            .saturating_add(effective_max_packet_size)
+                            <= BATCH_BYTE_LIMIT)
                     && generated_bytes < send_quantum
-                    && client.deferred_send.has_capacity(max_packet_size)
+                    && client.deferred_send.has_capacity(effective_max_packet_size)
                 {
+                    let caps = client.quic_write_caps(
+                        mtu_policy.discover_pmtu,
+                        max_datagram_size,
+                        MAX_DATAGRAM_SIZE,
+                    );
                     let probe_pre_send = client.capture_migrated_probe_send_snapshot();
                     let mut probe_send_info: Option<quiche::SendInfo> = None;
                     let write = {
@@ -249,15 +261,18 @@ impl Shard {
                             };
 
                         match batch.try_write_in_place(
-                            write_cap,
+                            caps.write_cap,
                             socket.udp_gso_enabled(),
                             send_quantum,
                             |buf| quic.send(buf),
                             |packet, send_info| handle_packet(packet, send_info),
                         ) {
                             Ok((write, _accepted)) => write,
-                            Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
-                                let (write, send_info) = match quic.send(out) {
+                            Err(quiche::Error::BufferTooShort)
+                                if caps.write_cap < caps.fallback_cap =>
+                            {
+                                let fallback_len = caps.fallback_cap.min(out.len());
+                                let (write, send_info) = match quic.send(&mut out[..fallback_len]) {
                                     Ok(v) => v,
                                     Err(quiche::Error::Done) => {
                                         quiche_done = true;
@@ -316,7 +331,8 @@ impl Shard {
                     && quiche_done
                     && !deferred
                     && batch.packet_count() < MAX_BATCH_PACKETS
-                    && batch.byte_count().saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT
+                    && batch.byte_count().saturating_add(effective_max_packet_size)
+                        <= BATCH_BYTE_LIMIT
                 {
                     // Only share a completed quantum of already ready packets.
                     // Flush in this round, without waiting for another event.
@@ -428,9 +444,13 @@ impl Shard {
                 let queued_before = batch_packets;
                 uring.start_quic_group(std_socket, metrics);
                 let max_packet_size = client.quic.max_send_udp_payload_size();
-                let write_cap = max_packet_size
-                    .max(max_datagram_size)
-                    .min(MAX_DATAGRAM_SIZE);
+                let initial_caps = client.quic_write_caps(
+                    mtu_policy.discover_pmtu,
+                    max_datagram_size,
+                    MAX_DATAGRAM_SIZE,
+                );
+                let effective_max_packet_size =
+                    max_packet_size.min(initial_caps.fallback_cap).max(1);
                 let cap_udp_gso_burst = uring.udp_gso_enabled() && udp_datagram_only;
                 let max_quantum_packets = if cap_udp_gso_burst {
                     MAX_URING_UDP_GSO_SEGMENTS
@@ -440,7 +460,7 @@ impl Shard {
                 let send_quantum = effective_send_quantum(
                     share_connection,
                     client.quic.send_quantum(),
-                    max_packet_size,
+                    effective_max_packet_size,
                     cap_udp_gso_burst,
                 );
                 let mut generated_bytes = 0;
@@ -479,10 +499,16 @@ impl Shard {
                     && batch_packets - queued_before < max_quantum_packets
                     && batch_packets + client.deferred_send.len() < MAX_BATCH_PACKETS
                     && (batch_packets == queued_before
-                        || batch_bytes.saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT)
+                        || batch_bytes.saturating_add(effective_max_packet_size)
+                            <= BATCH_BYTE_LIMIT)
                     && generated_bytes < send_quantum
-                    && client.deferred_send.has_capacity(max_packet_size)
+                    && client.deferred_send.has_capacity(effective_max_packet_size)
                 {
+                    let caps = client.quic_write_caps(
+                        mtu_policy.discover_pmtu,
+                        max_datagram_size,
+                        MAX_DATAGRAM_SIZE,
+                    );
                     let probe_pre_send = client.capture_migrated_probe_send_snapshot();
                     let mut probe_send_info: Option<quiche::SendInfo> = None;
                     let write = {
@@ -521,7 +547,7 @@ impl Shard {
                             };
 
                         match uring.try_write_quic_in_place(
-                            write_cap,
+                            caps.write_cap,
                             send_quantum,
                             true,
                             std_socket,
@@ -536,8 +562,11 @@ impl Shard {
                                 }
                                 write
                             }
-                            Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
-                                let (write, send_info) = match quic.send(out) {
+                            Err(quiche::Error::BufferTooShort)
+                                if caps.write_cap < caps.fallback_cap =>
+                            {
+                                let fallback_len = caps.fallback_cap.min(out.len());
+                                let (write, send_info) = match quic.send(&mut out[..fallback_len]) {
                                     Ok(v) => v,
                                     Err(quiche::Error::Done) => {
                                         quiche_done = true;
@@ -600,7 +629,7 @@ impl Shard {
                     && quiche_done
                     && !deferred
                     && batch_packets < MAX_BATCH_PACKETS
-                    && batch_bytes.saturating_add(max_packet_size) <= BATCH_BYTE_LIMIT
+                    && batch_bytes.saturating_add(effective_max_packet_size) <= BATCH_BYTE_LIMIT
                 {
                     break;
                 }
@@ -1080,5 +1109,445 @@ mod tests {
         assert_eq!(wakeup.deadline, earlier_drain);
         assert!(!wakeup.is_pacing);
         assert!(!wakeup.precise);
+    }
+
+    #[tokio::test]
+    async fn migrated_verified_path_caps_multi_datagram_coalescing_and_fallback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Pure helper check for BufferTooShort fallback bound: even when path max_packet_size
+        // < verified_outer_mtu < MAX_DATAGRAM_SIZE, fallback_cap never widens to MAX_DATAGRAM_SIZE.
+        assert_eq!(
+            crate::tunnel::ip_mtu::effective_quic_write_caps(
+                1000,
+                1000,
+                MAX_DATAGRAM_SIZE,
+                crate::tunnel::ip_mtu::PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: 1280,
+                    verified_outer_mtu: 1326,
+                },
+                None,
+            ),
+            crate::tunnel::ip_mtu::QuicWriteCaps {
+                write_cap: 1000,
+                fallback_cap: 1326,
+            }
+        );
+
+        let dir = crate::test_support::TempDir::new("shard-output-migrated-burst-cap");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut srv_cfg = crate::config::ServerConfig::default();
+        srv_cfg.tls.cert_path = cert;
+        srv_cfg.tls.key_path = key;
+        srv_cfg.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+        srv_cfg.listeners[0].shards = 1;
+        srv_cfg.listeners[0].auth.enabled = false;
+        srv_cfg.ip_proxy.enabled = false;
+        srv_cfg.quic.enable_io_uring = false;
+        srv_cfg.quic.enable_udp_gso = false;
+        srv_cfg.quic.discover_pmtu = true;
+        srv_cfg.quic.max_datagram_size = 1450;
+        let mut server = crate::server::Server::bind(srv_cfg).await.unwrap();
+        let server_addr = server.listen_addrs()[0];
+
+        // Spawn a strict 1350-byte UDP relay between client peer2 and shard socket.
+        let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let peer_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_rx.set_nonblocking(true).unwrap();
+        let peer_rx_addr = peer_rx.local_addr().unwrap();
+        let oversized_sends = Arc::new(AtomicUsize::new(0));
+        let max_seen_udp = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let oversized_flag = Arc::clone(&oversized_sends);
+        let max_seen_flag = Arc::clone(&max_seen_udp);
+        let relay_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Ok((len, src)) = relay.recv_from(&mut buf) {
+                    max_seen_flag.fetch_max(len, Ordering::AcqRel);
+                    if len > 1350 && src == server_addr {
+                        oversized_flag.fetch_add(1, Ordering::AcqRel);
+                    } else if src == server_addr {
+                        let _ = relay.send_to(&buf[..len], peer_rx_addr);
+                    }
+                }
+            }
+        });
+
+        // Build a 1450-byte quiche client/server pair with generous DATAGRAM queues.
+        let id_dir = crate::test_support::TempDir::new("shard-output-migrated-pair");
+        let (pcert, pkey, _) = crate::test_support::write_ec_identity(
+            id_dir.path(),
+            "server",
+            Some("localhost"),
+            true,
+        );
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(pcert.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(pkey.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 64, 64);
+        server_cfg.discover_pmtu(true);
+        server_cfg.set_max_recv_udp_payload_size(1450);
+        server_cfg.set_max_send_udp_payload_size(1450);
+        server_cfg.set_active_connection_id_limit(4);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 64, 64);
+        client_cfg.set_max_recv_udp_payload_size(1450);
+        client_cfg.set_max_send_udp_payload_size(1200);
+        client_cfg.set_active_connection_id_limit(4);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+
+        let peer1: SocketAddr = "192.0.2.20:40000".parse().unwrap();
+        let scid = [0x61; CONN_ID_LEN];
+        let mut quic_srv = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer1,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut quic_cli = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&[0x62; CONN_ID_LEN]),
+            peer1,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+
+        let mut tmp = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, si)) = quic_cli.send(&mut tmp) {
+                let _ = quic_srv.recv(
+                    &mut tmp[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            while let Ok((len, si)) = quic_srv.send(&mut tmp) {
+                let _ = quic_cli.recv(
+                    &mut tmp[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            if quic_srv.is_established() && quic_cli.is_established() {
+                break;
+            }
+        }
+        assert!(quic_srv.is_established() && quic_cli.is_established());
+
+        let metrics = Metrics::new(false)
+            .register_listener(server_addr, "http3", "none", 1, false, false)
+            .remove(0);
+        let mut conn = ClientConnection::new(
+            quic_srv,
+            7,
+            metrics,
+            SourceAdmissionLimiter::new(4)
+                .try_acquire(peer1.ip())
+                .unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        conn.quic
+            .new_scid(
+                &quiche::ConnectionId::from_ref(&[0x63; CONN_ID_LEN]),
+                1,
+                false,
+            )
+            .unwrap();
+        quic_cli
+            .new_scid(
+                &quiche::ConnectionId::from_ref(&[0x64; CONN_ID_LEN]),
+                2,
+                false,
+            )
+            .unwrap();
+        let deliver_c2s = |c: &mut ClientConnection, cli: &mut quiche::Connection| {
+            let mut pkt_tmp = [0u8; 2048];
+            while let Ok((len, si)) = cli.send(&mut pkt_tmp) {
+                let _ = c.quic.recv(
+                    &mut pkt_tmp[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+        };
+        let drain_s2c_raw = |c: &mut ClientConnection, cli: &mut quiche::Connection| {
+            let mut pkt_tmp = [0u8; 2048];
+            while let Ok((len, si)) = c.quic.send(&mut pkt_tmp) {
+                let _ = cli.recv(
+                    &mut pkt_tmp[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+        };
+        for _ in 0..2 {
+            drain_s2c_raw(&mut conn, &mut quic_cli);
+            deliver_c2s(&mut conn, &mut quic_cli);
+        }
+
+        // Migrate client to `relay_addr` so the server switches to Path 1 without native Pmtud.
+        quic_cli.migrate(relay_addr, server_addr).unwrap();
+        let _ = quic_cli.probe_path(relay_addr, server_addr);
+        let _ = quic_cli.send_ack_eliciting();
+        for _ in 0..4 {
+            deliver_c2s(&mut conn, &mut quic_cli);
+            drain_s2c_raw(&mut conn, &mut quic_cli);
+        }
+        assert_eq!(
+            conn.quic
+                .path_stats()
+                .find(|p| p.active)
+                .map(|p| p.peer_addr),
+            Some(relay_addr)
+        );
+        // Drain any remaining PATH_RESPONSE/control packets cleanly before queueing test frames.
+        let _ = quic_cli.send_ack_eliciting();
+        deliver_c2s(&mut conn, &mut quic_cli);
+        drain_s2c_raw(&mut conn, &mut quic_cli);
+        deliver_c2s(&mut conn, &mut quic_cli);
+        // Ensure a pre-migration oversized queued DATAGRAM is purged on path activation.
+        conn.quic.dgram_send(&vec![0xaa; 1400]).unwrap();
+        conn.sync_migrated_path_probe();
+        assert_eq!(conn.quic.dgram_send_queue_len(), 0);
+        assert_eq!(
+            conn.quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE),
+            crate::tunnel::ip_mtu::QuicWriteCaps {
+                write_cap: 1200,
+                fallback_cap: 1200,
+            }
+        );
+
+        let shard = &mut server.shards[0];
+        shard.connections.insert(7, conn);
+
+        // Queue the independent >= 1280-byte probe and verify Shard::drive_connections_with_clock
+        // allows the probe past 1200 B while capping ordinary migrated packets at verified_outer_mtu.
+        let t0 = Instant::now();
+        shard
+            .connections
+            .get_mut(&7)
+            .unwrap()
+            .ensure_migrated_path_probe(0, 3, t0);
+        let queued_caps =
+            shard
+                .connections
+                .get(&7)
+                .unwrap()
+                .quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE);
+        assert!(
+            (1320..=1340).contains(&queued_caps.write_cap),
+            "expected bounded queued probe cap, got {queued_caps:?}"
+        );
+
+        let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+        let mut batch = SendPacketBatch::new();
+        let mut now = t0;
+        shard
+            .drive_connections_with_clock(&[7], &mut out, &mut batch, PacingTimer::Precise, || now)
+            .await;
+        assert_eq!(
+            shard
+                .connections
+                .get(&7)
+                .unwrap()
+                .quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE),
+            crate::tunnel::ip_mtu::QuicWriteCaps {
+                write_cap: 1200,
+                fallback_cap: 1200,
+            },
+            "once probe moves InFlight, ordinary send cap must return to 1200 B immediately"
+        );
+
+        // Feed the probe packet from peer_rx into quic_cli and ACK back to verify Path 1.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut pkt_buf = [0u8; 4096];
+        while let Ok((len, _)) = peer_rx.recv_from(&mut pkt_buf) {
+            let _ = quic_cli.recv(
+                &mut pkt_buf[..len],
+                quiche::RecvInfo {
+                    from: server_addr,
+                    to: relay_addr,
+                },
+            );
+        }
+        deliver_c2s(shard.connections.get_mut(&7).unwrap(), &mut quic_cli);
+        assert!(
+            shard
+                .connections
+                .get_mut(&7)
+                .unwrap()
+                .poll_migrated_path_probe(
+                    3,
+                    Duration::from_secs(5),
+                    now + Duration::from_millis(50)
+                )
+        );
+        let crate::connection::migrated_probe::MigratedValidationState::Verified {
+            verified_inner_mtu,
+            verified_outer_mtu,
+        } = shard
+            .connections
+            .get(&7)
+            .unwrap()
+            .migrated_path_probe
+            .validation_for(Some((server_addr, relay_addr)))
+        else {
+            panic!("expected MigratedVerified after probe ACK");
+        };
+        assert_eq!(verified_inner_mtu, 1280);
+        assert!(
+            (1320..=1340).contains(&verified_outer_mtu),
+            "unexpected verified_outer_mtu={verified_outer_mtu}"
+        );
+        assert_eq!(
+            shard
+                .connections
+                .get(&7)
+                .unwrap()
+                .quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE),
+            crate::tunnel::ip_mtu::QuicWriteCaps {
+                write_cap: verified_outer_mtu,
+                fallback_cap: verified_outer_mtu,
+            }
+        );
+
+        // Queue 16 consecutive 690-byte HTTP/3 datagrams (2B header + 688B IPv6/UDP packet = 640B payload)
+        // plus one maximum 1280-byte IPv6 packet (1282B H3 datagram). Without the outer UDP cap, quiche
+        // coalesces two 690-byte DATAGRAMs into a 1424-byte UDP packet exceeding the 1350-byte path.
+        let hdr = DatagramHeader::new(0).unwrap();
+        for seq in 0..16u8 {
+            let mut inner = vec![0u8; 688];
+            inner[0] = 0x60;
+            inner[48] = seq;
+            shard
+                .connections
+                .get_mut(&7)
+                .unwrap()
+                .quic
+                .dgram_send_buf(hdr.encode_bytes(&inner))
+                .unwrap();
+        }
+        let mut full_v6 = vec![0u8; 1280];
+        full_v6[0] = 0x60;
+        full_v6[48] = 0xff;
+        shard
+            .connections
+            .get_mut(&7)
+            .unwrap()
+            .quic
+            .dgram_send_buf(hdr.encode_bytes(&full_v6))
+            .unwrap();
+
+        let mut received_burst = [false; 16];
+        let mut received_1280 = false;
+        let mut dgram_buf = [0u8; 2048];
+        for _ in 0..32 {
+            now += Duration::from_millis(5);
+            deliver_c2s(shard.connections.get_mut(&7).unwrap(), &mut quic_cli);
+            shard
+                .drive_connections_with_clock(
+                    &[7],
+                    &mut out,
+                    &mut batch,
+                    PacingTimer::Precise,
+                    || now,
+                )
+                .await;
+            std::thread::sleep(Duration::from_millis(5));
+            while let Ok((len, _)) = peer_rx.recv_from(&mut pkt_buf) {
+                assert!(
+                    len <= verified_outer_mtu,
+                    "coalesced UDP packet len={len} exceeded verified_outer_mtu={verified_outer_mtu}"
+                );
+                let _ = quic_cli.recv(
+                    &mut pkt_buf[..len],
+                    quiche::RecvInfo {
+                        from: server_addr,
+                        to: relay_addr,
+                    },
+                );
+            }
+            while let Ok(dlen) = quic_cli.dgram_recv(&mut dgram_buf) {
+                if let Ok(dec) = crate::datagram::decode_ref(&dgram_buf[..dlen])
+                    && dec.stream_id == 0
+                    && dec.context_id == 0
+                {
+                    if dec.payload.len() == 688 {
+                        let seq = usize::from(dec.payload[48]);
+                        if seq < 16 {
+                            received_burst[seq] = true;
+                        }
+                    } else if dec.payload.len() == 1280 && dec.payload[48] == 0xff {
+                        received_1280 = true;
+                    }
+                }
+            }
+            if received_burst.iter().all(|&seen| seen) && received_1280 {
+                break;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        relay_thread.join().unwrap();
+
+        assert_eq!(
+            oversized_sends.load(Ordering::Acquire),
+            0,
+            "server must never emit >1350B UDP packets on migrated verified path (max seen={})",
+            max_seen_udp.load(Ordering::Acquire)
+        );
+        assert!(
+            max_seen_udp.load(Ordering::Acquire) <= verified_outer_mtu,
+            "max UDP wire packet {} exceeded verified_outer_mtu={verified_outer_mtu}",
+            max_seen_udp.load(Ordering::Acquire)
+        );
+        assert!(
+            received_burst.iter().all(|&seen| seen),
+            "expected all 16 burst datagrams delivered: {received_burst:?}"
+        );
+        assert!(received_1280, "expected 1280-byte IPv6 datagram delivered");
     }
 }

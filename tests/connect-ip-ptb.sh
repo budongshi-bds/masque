@@ -17,7 +17,9 @@ for offload in 0 1; do
     for name in \
         ip_ptb::http3_capsule_reverse_and_forward_icmp_ptb_delivers_with_default_accept_local_zero \
         ip_ptb::http3_datagram_tokio_reverse_icmp_ptb_delivers_with_default_accept_local_zero \
-        ip_ptb::http3_datagram_io_uring_reverse_icmp_ptb_delivers_with_default_accept_local_zero; do
+        ip_ptb::http3_datagram_io_uring_reverse_icmp_ptb_delivers_with_default_accept_local_zero \
+        ip_ptb::http3_datagram_tokio_migrated_intermediate_mtu_burst_delivers_all_packets \
+        ip_ptb::http3_datagram_io_uring_migrated_intermediate_mtu_burst_delivers_all_packets; do
         unshare --net -- env MASQUE_TEST_NETNS=1 MASQUE_IP_TEST_TUN_OFFLOAD="$offload" \
             bash "$0" --inside "$bin/client_cert_connect_ip" "$name"
     done

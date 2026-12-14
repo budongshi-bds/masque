@@ -42,6 +42,11 @@ pub const QUIC_MIN_UDP_PAYLOAD_SIZE: usize = 1200;
 /// Bounded recheck cadence (in microseconds) while a migrated-path probe sits
 /// queued under congestion or send-queue backpressure.
 pub const MIGRATED_PROBE_RECHECK_US: u64 = 25_000;
+/// Extra zero-byte margin carried by migrated-path IPv6 probes to cover
+/// `MAX_PKT_NUM_LEN - 1` (4-byte vs 1-byte short-header packet numbers),
+/// ensuring `verified_outer_mtu` accommodates worst-case 4-byte PNs for
+/// 1280-byte inner IPv6 packets.
+pub const MIGRATED_PROBE_PN_MARGIN: usize = 3;
 
 /// Path-level PMTU validation state distinguishing native `quiche` DPLPMTUD on
 /// the initial path from server-created migrated paths that lack `Pmtud`.
@@ -54,10 +59,22 @@ pub enum PathMtuValidation {
     /// Newly migrated path without native `Pmtud`; must prove >= 1280-byte delivery
     /// before admitting or keeping IPv6 tunnels.
     MigratedUnverified,
-    /// Migrated path has independently verified delivery up to `verified_inner_mtu`.
-    MigratedVerified { verified_inner_mtu: usize },
+    /// Migrated path has independently verified delivery up to
+    /// `verified_inner_mtu` and outer UDP wire length `verified_outer_mtu`.
+    MigratedVerified {
+        verified_inner_mtu: usize,
+        verified_outer_mtu: usize,
+    },
     /// Migrated path failed independent >= 1280-byte verification or timed out.
     MigratedFailed,
+}
+
+/// Outer QUIC UDP serialization limits for the primary `quic.send()` buffer and
+/// its `BufferTooShort` fallback path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuicWriteCaps {
+    pub write_cap: usize,
+    pub fallback_cap: usize,
 }
 
 /// Pure step outcome for evaluating an in-flight migrated-path IPv6 MTU probe.
@@ -205,8 +222,14 @@ pub const fn classify_h3_ipv6_mtu(
                 Ipv6MtuStatus::ConfirmedInsufficient
             }
         }
-        PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
-            if effective_sufficient && verified_inner_mtu >= IPV6_MIN_TUNNEL_MTU {
+        PathMtuValidation::MigratedVerified {
+            verified_inner_mtu,
+            verified_outer_mtu,
+        } => {
+            if effective_sufficient
+                && verified_inner_mtu >= IPV6_MIN_TUNNEL_MTU
+                && verified_outer_mtu >= IPV6_MIN_TUNNEL_MTU
+            {
                 Ipv6MtuStatus::ConfirmedSufficient
             } else {
                 Ipv6MtuStatus::ConfirmedInsufficient
@@ -349,6 +372,97 @@ pub const fn validated_h3_ip_mtu(
     }
 }
 
+/// Maximum QUIC DATAGRAM frame payload length that fits inside an outer UDP
+/// packet capped at `outer_udp_cap` under worst-case short-header, DCID, AEAD,
+/// and 2-byte DATAGRAM frame length overhead.
+#[inline]
+pub const fn max_dgram_payload_for_outer_udp_cap(outer_udp_cap: usize, dcid_len: usize) -> usize {
+    outer_udp_cap.saturating_sub(
+        MIN_QUIC_PACKET_OVERHEAD
+            .saturating_add(dcid_len)
+            .saturating_add(QUIC_DGRAM_FRAME_OVERHEAD),
+    )
+}
+
+/// Outer UDP packet size cap for ordinary (non-probe) QUIC serialization on a
+/// migrated path lacking native `quiche` PMTUD, or `None` when native PMTUD /
+/// static configuration governs packet sizing.
+#[inline]
+pub const fn migrated_ordinary_outer_udp_cap(path_validation: PathMtuValidation) -> Option<usize> {
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => None,
+        PathMtuValidation::MigratedVerified {
+            verified_outer_mtu, ..
+        } => Some(verified_outer_mtu),
+        PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+            Some(QUIC_MIN_UDP_PAYLOAD_SIZE)
+        }
+    }
+}
+
+/// Outer UDP packet size cap applied to a single `quic.send()` call on
+/// `path_validation`, temporarily raising the limit to `probe_outer` when an
+/// independent >= 1280-byte migrated-path probe sits queued to transmit.
+#[inline]
+pub const fn migrated_send_outer_udp_cap(
+    path_validation: PathMtuValidation,
+    queued_probe_outer_len: Option<usize>,
+) -> Option<usize> {
+    let Some(ordinary_cap) = migrated_ordinary_outer_udp_cap(path_validation) else {
+        return None;
+    };
+    match queued_probe_outer_len {
+        Some(probe_outer) => Some(if probe_outer > ordinary_cap {
+            probe_outer
+        } else {
+            ordinary_cap
+        }),
+        None => Some(ordinary_cap),
+    }
+}
+
+/// Compute primary `write_cap` and `BufferTooShort` `fallback_cap` for QUIC
+/// UDP serialization so multi-DATAGRAM coalescing and fallback retries cannot
+/// exceed the verified outer UDP size of a migrated path.
+#[inline]
+pub const fn effective_quic_write_caps(
+    max_packet_size: usize,
+    listener_max_datagram_size: usize,
+    hard_max_datagram_size: usize,
+    path_validation: PathMtuValidation,
+    queued_probe_outer_len: Option<usize>,
+) -> QuicWriteCaps {
+    let preferred_write = if max_packet_size > listener_max_datagram_size {
+        max_packet_size
+    } else {
+        listener_max_datagram_size
+    };
+    let uncapped_write_cap = if preferred_write < hard_max_datagram_size {
+        preferred_write
+    } else {
+        hard_max_datagram_size
+    };
+    let uncapped_fallback_cap = hard_max_datagram_size;
+    match migrated_send_outer_udp_cap(path_validation, queued_probe_outer_len) {
+        Some(outer_cap) => QuicWriteCaps {
+            write_cap: if uncapped_write_cap < outer_cap {
+                uncapped_write_cap
+            } else {
+                outer_cap
+            },
+            fallback_cap: if uncapped_fallback_cap < outer_cap {
+                uncapped_fallback_cap
+            } else {
+                outer_cap
+            },
+        },
+        None => QuicWriteCaps {
+            write_cap: uncapped_write_cap,
+            fallback_cap: uncapped_fallback_cap,
+        },
+    }
+}
+
 /// Compute the validated maximum inner IP packet size permitted for forwarding
 /// over an HTTP/3 CONNECT-IP tunnel, enforcing verified probe limits on
 /// server-created migrated paths that lack native `quiche` PMTUD state.
@@ -372,9 +486,19 @@ pub const fn validated_forwarding_h3_ip_mtu(
         PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => {
             Some(base_mtu)
         }
-        PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
-            if verified_inner_mtu < base_mtu {
-                Some(verified_inner_mtu)
+        PathMtuValidation::MigratedVerified {
+            verified_inner_mtu,
+            verified_outer_mtu,
+        } => {
+            let outer_inner = max_dgram_payload_for_outer_udp_cap(verified_outer_mtu, dcid_len)
+                .saturating_sub(datagram_header_len);
+            let verified_cap = if verified_inner_mtu < outer_inner {
+                verified_inner_mtu
+            } else {
+                outer_inner
+            };
+            if verified_cap < base_mtu {
+                Some(verified_cap)
             } else {
                 Some(base_mtu)
             }
@@ -745,7 +869,8 @@ mod tests {
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
-        // Once independently verified at 1280, MigratedVerified reaches ConfirmedSufficient (when effective_mtu >= 1280).
+        // Once independently verified at 1280 inner / 1326 outer, MigratedVerified reaches
+        // ConfirmedSufficient (when effective_mtu >= 1280).
         assert_eq!(
             classify_h3_ipv6_mtu(
                 true,
@@ -753,6 +878,7 @@ mod tests {
                 Some(1404),
                 PathMtuValidation::MigratedVerified {
                     verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: 1326,
                 },
                 high_ceiling,
                 false,
@@ -766,6 +892,21 @@ mod tests {
                 Some(1404),
                 PathMtuValidation::MigratedVerified {
                     verified_inner_mtu: IPV6_MIN_TUNNEL_MTU - 1,
+                    verified_outer_mtu: 1326,
+                },
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: IPV6_MIN_TUNNEL_MTU - 1,
                 },
                 high_ceiling,
                 false,
@@ -779,13 +920,15 @@ mod tests {
                 Some(1154),
                 PathMtuValidation::MigratedVerified {
                     verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: 1326,
                 },
                 high_ceiling,
                 false,
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
-        // Forwarding MTU on MigratedVerified { 1280 } must clamp 1404 down to verified 1280,
+        // Forwarding MTU on MigratedVerified { 1280, 1326 } must clamp 1404 down to verified 1280,
+        // and tight verified_outer_mtu (e.g. 1325 -> 1279 inner for 20B DCID) must clamp further,
         // while MigratedUnverified/MigratedFailed stay clamped at the 1200-byte baseline (1154).
         assert_eq!(
             validated_forwarding_h3_ip_mtu(
@@ -795,9 +938,23 @@ mod tests {
                 2,
                 PathMtuValidation::MigratedVerified {
                     verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: 1326,
                 },
             ),
             Some(IPV6_MIN_TUNNEL_MTU)
+        );
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1406),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: 1325,
+                },
+            ),
+            Some(1279)
         );
         assert_eq!(
             validated_forwarding_h3_ip_mtu(
@@ -807,6 +964,7 @@ mod tests {
                 2,
                 PathMtuValidation::MigratedVerified {
                     verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                    verified_outer_mtu: 1326,
                 },
             ),
             Some(1198)
@@ -1154,6 +1312,100 @@ mod tests {
         assert_eq!(
             advance_probe_recheck_deadline_us(u64::MAX - 10, u64::MAX - 10, u64::MAX, 100),
             Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn migrated_outer_udp_write_caps_cover_all_states_probes_and_fallbacks() {
+        const HARD_MAX: usize = 65_535;
+        assert_eq!(max_dgram_payload_for_outer_udp_cap(1326, 20), 1282);
+        assert_eq!(max_dgram_payload_for_outer_udp_cap(1200, 16), 1160);
+
+        // Initial path / discovery disabled impose no migrated outer UDP override.
+        for validation in [
+            PathMtuValidation::DiscoveryDisabled,
+            PathMtuValidation::NativePmtud { confirmed: false },
+            PathMtuValidation::NativePmtud { confirmed: true },
+        ] {
+            assert_eq!(migrated_ordinary_outer_udp_cap(validation), None);
+            assert_eq!(migrated_send_outer_udp_cap(validation, Some(1330)), None);
+            assert_eq!(
+                effective_quic_write_caps(1450, 1450, HARD_MAX, validation, None),
+                QuicWriteCaps {
+                    write_cap: 1450,
+                    fallback_cap: HARD_MAX,
+                }
+            );
+            assert_eq!(
+                effective_quic_write_caps(1200, 1450, HARD_MAX, validation, Some(1330)),
+                QuicWriteCaps {
+                    write_cap: 1450,
+                    fallback_cap: HARD_MAX,
+                }
+            );
+        }
+
+        // MigratedUnverified & MigratedFailed clamp both write_cap and BufferTooShort fallback_cap
+        // to QUIC's 1200-byte baseline unless a queued probe needs probe_outer_cap.
+        for validation in [
+            PathMtuValidation::MigratedUnverified,
+            PathMtuValidation::MigratedFailed,
+        ] {
+            assert_eq!(
+                migrated_ordinary_outer_udp_cap(validation),
+                Some(QUIC_MIN_UDP_PAYLOAD_SIZE)
+            );
+            assert_eq!(
+                effective_quic_write_caps(1450, 1450, HARD_MAX, validation, None),
+                QuicWriteCaps {
+                    write_cap: 1200,
+                    fallback_cap: 1200,
+                }
+            );
+            // Even when path_stats max_packet_size is 1000 (< 1200), fallback_cap never exceeds 1200.
+            assert_eq!(
+                effective_quic_write_caps(1000, 1000, HARD_MAX, validation, None),
+                QuicWriteCaps {
+                    write_cap: 1000,
+                    fallback_cap: 1200,
+                }
+            );
+            // Active queued probe raises both caps just enough to fit the probe without truncating to 1200.
+            assert_eq!(
+                effective_quic_write_caps(1450, 1450, HARD_MAX, validation, Some(1329)),
+                QuicWriteCaps {
+                    write_cap: 1329,
+                    fallback_cap: 1329,
+                }
+            );
+        }
+
+        // MigratedVerified { 1280, 1328 } bounds both primary & fallback caps at 1328 instead of 1450/65535.
+        let verified = PathMtuValidation::MigratedVerified {
+            verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+            verified_outer_mtu: 1328,
+        };
+        assert_eq!(migrated_ordinary_outer_udp_cap(verified), Some(1328));
+        assert_eq!(
+            effective_quic_write_caps(1450, 1450, HARD_MAX, verified, None),
+            QuicWriteCaps {
+                write_cap: 1328,
+                fallback_cap: 1328,
+            }
+        );
+        assert_eq!(
+            effective_quic_write_caps(1000, 1000, HARD_MAX, verified, None),
+            QuicWriteCaps {
+                write_cap: 1000,
+                fallback_cap: 1328,
+            }
+        );
+        assert_eq!(
+            effective_quic_write_caps(1450, 1450, HARD_MAX, verified, Some(1330)),
+            QuicWriteCaps {
+                write_cap: 1330,
+                fallback_cap: 1330,
+            }
         );
     }
 }

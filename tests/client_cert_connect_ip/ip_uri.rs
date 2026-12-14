@@ -1560,7 +1560,7 @@ fn dplpmtud_1200_byte_blackhole_path_aborts_ipv6_before_200() {
     relay_thread.join().unwrap();
 }
 
-fn migrate_to_peer_socket(
+pub(super) fn migrate_to_peer_socket(
     client: &mut Client,
     replacement: std::net::UdpSocket,
     timeout: Duration,
@@ -1621,7 +1621,6 @@ fn spawn_post_validation_1200_blackhole_relay(
     let handle = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut client_addr: Option<SocketAddr> = None;
-        let mut validation_forwarded = false;
         while !stop_flag.load(Ordering::Relaxed) {
             let Ok((len, src)) = relay.recv_from(&mut buf) else {
                 continue;
@@ -1630,25 +1629,14 @@ fn spawn_post_validation_1200_blackhole_relay(
                 let Some(peer) = client_addr else {
                     continue;
                 };
-                if !validation_forwarded {
-                    if len <= 1450 {
-                        let _ = relay.send_to(&buf[..len], peer);
-                        // Flip immediately inside the relay once the server emits its
-                        // 1450-byte PATH_RESPONSE/PATH_CHALLENGE packet so any later
-                        // >1200-byte DATAGRAM probe on the migrated path is dropped.
-                        if len > 1200 {
-                            validation_forwarded = true;
-                        }
-                    }
-                } else if len <= 1200 {
+                if len <= 1200 {
                     let _ = relay.send_to(&buf[..len], peer);
                 } else {
                     dropped_flag.fetch_add(1, Ordering::AcqRel);
                 }
             } else {
                 client_addr = Some(src);
-                let max_len = if validation_forwarded { 1200 } else { 1450 };
-                if len <= max_len {
+                if len <= 1200 {
                     let _ = relay.send_to(&buf[..len], target);
                 }
             }
@@ -1843,4 +1831,248 @@ fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
     stop_v4_2.store(true, Ordering::Relaxed);
     thread_v4_1.join().unwrap();
     thread_v4_2.join().unwrap();
+}
+
+pub(super) fn spawn_1350_capped_relay(
+    target: SocketAddr,
+) -> (
+    SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(25)))
+        .unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let dropped_over_1350 = Arc::new(AtomicUsize::new(0));
+    let dropped_flag = Arc::clone(&dropped_over_1350);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut client_addr: Option<SocketAddr> = None;
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((len, src)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            if src == target {
+                let Some(peer) = client_addr else {
+                    continue;
+                };
+                if len <= 1350 {
+                    let _ = relay.send_to(&buf[..len], peer);
+                } else {
+                    dropped_flag.fetch_add(1, Ordering::AcqRel);
+                }
+            } else {
+                client_addr = Some(src);
+                if len <= 1350 {
+                    let _ = relay.send_to(&buf[..len], target);
+                }
+            }
+        }
+    });
+    (relay_addr, dropped_over_1350, stop, handle)
+}
+
+fn run_migrated_intermediate_mtu_burst(enable_io_uring: bool) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const WARMUP_CMD: u8 = 0x01;
+    const BURST_CMD: u8 = 0x02;
+
+    let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+    echo.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_stop = Arc::new(AtomicBool::new(false));
+    let echo_stop_flag = Arc::clone(&echo_stop);
+    let echo_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while !echo_stop_flag.load(Ordering::Relaxed) {
+            let Ok((len, peer)) = echo.recv_from(&mut buf) else {
+                continue;
+            };
+            if len == 0 {
+                continue;
+            }
+            match buf[0] {
+                WARMUP_CMD => {
+                    let mut reply = [0x33u8; 1280];
+                    reply[0] = WARMUP_CMD;
+                    let _ = echo.send_to(&reply, peer);
+                }
+                BURST_CMD => {
+                    // Blast 16 consecutive 688B UDP payloads (690B H3 DATAGRAMs) without sleeping;
+                    // two coalesced frames would build a 1424B UDP packet exceeding 1350 B.
+                    let mut reply = [0x44u8; 688];
+                    reply[0] = BURST_CMD;
+                    for seq in 0..16u8 {
+                        reply[1] = seq;
+                        let _ = echo.send_to(&reply, peer);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let dir = TempDir::new("h3-dplpmtud-migrated-burst");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.discover_pmtu = true;
+    config.quic.pmtud_max_probes = 3;
+    config.quic.max_datagram_size = 1450;
+    config.quic.enable_io_uring = enable_io_uring;
+    config.udp_proxy.enabled = true;
+    config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
+    config.udp_proxy.deny_targets.clear();
+    config.ip_proxy.ipv4_pool = "192.0.2.0/24".into();
+    config.ip_proxy.ipv6_pool = "fd00:95::/120".into();
+    config.observability.listen_addr = Some(ephemeral_addr());
+    let server = spawn_server_with_observability(config);
+
+    let mut client =
+        Client::connect_anonymous_with_send_recv_mtu(server.addr(), 1200, 1450).unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
+    if enable_io_uring {
+        let metrics = scrape_metrics(server.observability().unwrap());
+        assert!(
+            metric_total(&metrics, "masque_quic_io_uring_shards{") >= 1,
+            "expected io_uring shard active:\n{metrics}"
+        );
+    }
+    client.init_h3().unwrap();
+
+    let ip_stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(ip_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let addrs = assigned_addresses(&mut client, ip_stream);
+    assert!(addrs.iter().any(|ip| matches!(ip, IpAddress::V6(_))));
+
+    let udp_path = format!("/.well-known/masque/udp/127.0.0.1/{}/", echo_addr.port());
+    let udp_stream = client
+        .send_connect_ip_path("connect-udp", &udp_path, None)
+        .unwrap();
+    assert_eq!(
+        client
+            .response_status(udp_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let udp_hdr = DatagramHeader::new(udp_stream).unwrap();
+
+    // Migrate onto a strict 1350-byte UDP relay while max_datagram_size remains 1450 B.
+    let (relay_addr, dropped_over_1350, stop_relay, relay_thread) =
+        spawn_1350_capped_relay(server.addr());
+    let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
+    replacement.connect(relay_addr).unwrap();
+    replacement
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let _old = migrate_to_peer_socket(&mut client, replacement, Duration::from_secs(5));
+
+    // A 1280B UDP echo reply (1282B H3 DATAGRAM) only passes drain_udp_responses once the migrated
+    // path finishes independent probe verification and transitions from 1200B baseline to Verified.
+    let mut verified_ready = false;
+    let verify_deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_warmup = Instant::now() - Duration::from_millis(50);
+    let mut dgram_buf = [0u8; 4096];
+    while Instant::now() < verify_deadline && !verified_ready {
+        if last_warmup.elapsed() >= Duration::from_millis(25) {
+            client
+                .quic
+                .dgram_send(&udp_hdr.encode(&[WARMUP_CMD]))
+                .unwrap();
+            last_warmup = Instant::now();
+        }
+        client.drive().unwrap();
+        while let Ok(n) = client.quic.dgram_recv(&mut dgram_buf) {
+            if let Ok(decoded) = masque::datagram::decode_ref(&dgram_buf[..n])
+                && decoded.stream_id == udp_stream
+                && decoded.context_id == 0
+                && decoded.payload.len() == 1280
+                && decoded.payload[0] == WARMUP_CMD
+            {
+                verified_ready = true;
+            }
+        }
+    }
+    assert!(
+        verified_ready,
+        "migrated path did not reach Verified (1280B echo) within 5s (io_uring={enable_io_uring})"
+    );
+
+    // Trigger the 16-packet 688B burst over CONNECT-UDP and verify 16/16 arrive with zero >1350B UDP drops.
+    client
+        .quic
+        .dgram_send(&udp_hdr.encode(&[BURST_CMD]))
+        .unwrap();
+    let mut seen = [false; 16];
+    let burst_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < burst_deadline && !seen.iter().all(|&v| v) {
+        client.drive().unwrap();
+        loop {
+            match client.h3.as_mut().unwrap().poll(&mut client.quic) {
+                Ok((id, quiche::h3::Event::Reset(code))) if id == ip_stream => {
+                    panic!("IPv6 CONNECT-IP stream unexpectedly reset after verification: {code}");
+                }
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => panic!("HTTP/3 poll error: {e}"),
+            }
+        }
+        while let Ok(n) = client.quic.dgram_recv(&mut dgram_buf) {
+            if let Ok(decoded) = masque::datagram::decode_ref(&dgram_buf[..n])
+                && decoded.stream_id == udp_stream
+                && decoded.context_id == 0
+                && decoded.payload.len() == 688
+                && decoded.payload[0] == BURST_CMD
+            {
+                let seq = usize::from(decoded.payload[1]);
+                if seq < 16 {
+                    seen[seq] = true;
+                }
+            }
+        }
+    }
+
+    stop_relay.store(true, Ordering::Relaxed);
+    relay_thread.join().unwrap();
+    echo_stop.store(true, Ordering::Relaxed);
+    echo_thread.join().unwrap();
+
+    assert_eq!(
+        dropped_over_1350.load(Ordering::Acquire),
+        0,
+        "server emitted >1350B UDP packets on migrated 1350B path (io_uring={enable_io_uring})"
+    );
+    assert!(
+        seen.iter().all(|&v| v),
+        "expected 16/16 688B burst datagrams on 1350B migrated path (io_uring={enable_io_uring}), got {seen:?}"
+    );
+}
+
+#[test]
+fn dplpmtud_migrated_intermediate_mtu_burst_avoids_coalescing_overflow() {
+    run_migrated_intermediate_mtu_burst(false);
+    #[cfg(target_os = "linux")]
+    run_migrated_intermediate_mtu_burst(true);
 }
