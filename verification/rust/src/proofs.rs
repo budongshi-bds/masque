@@ -791,8 +791,60 @@ fn dns_failover_rejects_truncated() {
 }
 
 #[kani::proof]
+fn dns_dual_stack_snapshot_completeness() {
+    use dns_strategy::{DualStackDecision, DualStackFamily, combine_dual_stack_decision};
+
+    let sample = |tag: u8| match tag % 5 {
+        0 => DualStackFamily::Addresses,
+        1 => DualStackFamily::Empty,
+        2 => DualStackFamily::SnapshotIncomplete,
+        3 => DualStackFamily::TimedOut,
+        _ => DualStackFamily::OtherError,
+    };
+    let first = sample(kani::any());
+    let second = sample(kani::any());
+    let decision = combine_dual_stack_decision(first, second);
+
+    match (first, second) {
+        (DualStackFamily::SnapshotIncomplete, _) => {
+            assert_eq!(decision, DualStackDecision::FailFirst);
+        }
+        (_, DualStackFamily::SnapshotIncomplete) => {
+            assert_eq!(decision, DualStackDecision::FailSecond);
+        }
+        (
+            DualStackFamily::Addresses | DualStackFamily::Empty,
+            DualStackFamily::Addresses | DualStackFamily::Empty,
+        ) => {
+            assert_eq!(decision, DualStackDecision::CombineBoth);
+        }
+        (DualStackFamily::Addresses, DualStackFamily::TimedOut | DualStackFamily::OtherError) => {
+            assert_eq!(decision, DualStackDecision::TakeFirst);
+        }
+        (DualStackFamily::TimedOut | DualStackFamily::OtherError, DualStackFamily::Addresses) => {
+            assert_eq!(decision, DualStackDecision::TakeSecond);
+        }
+        (DualStackFamily::Empty, DualStackFamily::TimedOut | DualStackFamily::OtherError) => {
+            assert_eq!(decision, DualStackDecision::FailSecond);
+        }
+        (DualStackFamily::TimedOut | DualStackFamily::OtherError, DualStackFamily::Empty) => {
+            assert_eq!(decision, DualStackDecision::FailFirst);
+        }
+        (DualStackFamily::OtherError, DualStackFamily::TimedOut) => {
+            assert_eq!(decision, DualStackDecision::FailSecond);
+        }
+        (DualStackFamily::TimedOut, DualStackFamily::TimedOut | DualStackFamily::OtherError)
+        | (DualStackFamily::OtherError, DualStackFamily::OtherError) => {
+            assert_eq!(decision, DualStackDecision::FailFirst);
+        }
+    }
+}
+
+#[kani::proof]
 fn dns_permit_lifecycle() {
-    use dns_strategy::{LookupOutcome, PermitAccounting};
+    use dns_strategy::{
+        LookupMode, LookupOutcome, PermitAccounting, PermitReleaseTiming, permit_release_timing,
+    };
 
     let local_cap: usize = kani::any();
     let global_cap: usize = kani::any();
@@ -801,36 +853,77 @@ fn dns_permit_lifecycle() {
 
     let local_used: usize = kani::any();
     let global_used: usize = kani::any();
+    let deferred_blocking: usize = kani::any();
     kani::assume(local_used <= local_cap && global_used <= global_cap);
+    kani::assume(deferred_blocking <= local_used && deferred_blocking <= global_used);
+
+    let mode = if kani::any() {
+        LookupMode::Async
+    } else {
+        LookupMode::BlockingSystem
+    };
+    let cancel_before_global: bool = kani::any();
+    let outcome = match kani::any::<u8>() {
+        0 => LookupOutcome::Success,
+        1 => LookupOutcome::UpstreamError,
+        2 => LookupOutcome::Timeout,
+        _ => LookupOutcome::Cancelled,
+    };
 
     let initial = PermitAccounting {
         local_used,
         local_cap,
         global_used,
         global_cap,
+        deferred_blocking,
     };
     let mut acct = initial;
 
-    match acct.try_acquire() {
-        Ok(permit) => {
-            assert!(local_used < local_cap && global_used < global_cap);
-            assert_eq!(acct.local_used, local_used + 1);
-            assert_eq!(acct.global_used, global_used + 1);
-            assert!(acct.local_used <= acct.local_cap);
-            assert!(acct.global_used <= acct.global_cap);
-
-            let outcome = match kani::any::<u8>() {
-                0 => LookupOutcome::Success,
-                1 => LookupOutcome::UpstreamError,
-                2 => LookupOutcome::Timeout,
-                _ => LookupOutcome::Cancelled,
-            };
-            acct.finish(permit, outcome);
+    match acct.try_acquire_local() {
+        Err(()) => {
+            assert_eq!(local_used, local_cap);
             assert_eq!(acct, initial);
         }
-        Err(()) => {
-            assert!(local_used == local_cap || global_used == global_cap);
-            assert_eq!(acct, initial);
+        Ok(local) => {
+            assert!(local_used < local_cap);
+            assert_eq!(acct.local_used, local_used + 1);
+            assert_eq!(acct.global_used, global_used);
+            if cancel_before_global {
+                acct.abort_local(local);
+                assert_eq!(acct, initial);
+                return;
+            }
+            match acct.try_acquire_global(local, mode) {
+                Err(local) => {
+                    assert_eq!(global_used, global_cap);
+                    acct.abort_local(local);
+                    assert_eq!(acct, initial);
+                }
+                Ok(permit) => {
+                    assert!(global_used < global_cap);
+                    assert_eq!(acct.local_used, local_used + 1);
+                    assert_eq!(acct.global_used, global_used + 1);
+
+                    let expected_deferred = matches!(
+                        permit_release_timing(mode, outcome),
+                        PermitReleaseTiming::DeferredUntilBlockingExit
+                    );
+                    match acct.finish(permit, outcome) {
+                        None => {
+                            assert!(!expected_deferred);
+                            assert_eq!(acct, initial);
+                        }
+                        Some(blocking) => {
+                            assert!(expected_deferred);
+                            assert_eq!(acct.local_used, local_used + 1);
+                            assert_eq!(acct.global_used, global_used + 1);
+                            assert_eq!(acct.deferred_blocking, deferred_blocking + 1);
+                            acct.finish_blocking(blocking);
+                            assert_eq!(acct, initial);
+                        }
+                    }
+                }
+            }
         }
     }
 }

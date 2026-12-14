@@ -18,13 +18,36 @@ use tokio::sync::Mutex;
 
 use crate::config::{DnsProtocol, DnsUpstream};
 use crate::dns::{
-    DnsResponse, MAX_DNS_TCP_MESSAGE, MAX_DNS_UDP_PACKET, RecordType, decode_response, encode_query,
+    DnsResponse, DnsWireError, MAX_DNS_TCP_MESSAGE, MAX_DNS_UDP_PACKET, RecordType,
+    decode_response, encode_query,
 };
 
 const MAX_DOT_IDLE_CONNECTIONS: usize = 8;
 const DOT_IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_HTTP1_HEADER_BYTES: usize = 8 * 1024;
 const DOQ_QUIC_BUFFER_SIZE: usize = 1350;
+
+/// Transport failure distinguishing incomplete DNS snapshots from ordinary I/O errors.
+#[derive(Debug)]
+pub(crate) enum ExchangeError {
+    SnapshotIncomplete(io::Error),
+    Io(io::Error),
+}
+
+impl ExchangeError {
+    pub(crate) fn is_invalid_data(&self) -> bool {
+        match self {
+            Self::SnapshotIncomplete(_) => true,
+            Self::Io(error) => error.kind() == ErrorKind::InvalidData,
+        }
+    }
+}
+
+impl From<io::Error> for ExchangeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
 
 /// Configured upstream resolver transport ready for concurrent async queries.
 pub(crate) enum UpstreamTransport {
@@ -110,7 +133,11 @@ impl UpstreamTransport {
         }
     }
 
-    pub(crate) async fn exchange(&self, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+    pub(crate) async fn exchange(
+        &self,
+        host: &str,
+        qtype: RecordType,
+    ) -> Result<DnsResponse, ExchangeError> {
         match self {
             Self::Udp(addr) => exchange_udp(*addr, host, qtype).await,
             Self::Tcp(addr) => exchange_tcp(*addr, host, qtype).await,
@@ -183,9 +210,13 @@ fn decode_dns_response(
     expected_id: u16,
     host: &str,
     qtype: RecordType,
-) -> io::Result<DnsResponse> {
-    decode_response(packet, expected_id, host, qtype)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+) -> Result<DnsResponse, ExchangeError> {
+    decode_response(packet, expected_id, host, qtype).map_err(|error| match error {
+        DnsWireError::TooManyRecords => {
+            ExchangeError::SnapshotIncomplete(io::Error::new(ErrorKind::InvalidData, error))
+        }
+        other => ExchangeError::Io(io::Error::new(ErrorKind::InvalidData, other)),
+    })
 }
 
 fn bind_addr_for(peer: SocketAddr) -> SocketAddr {
@@ -196,7 +227,11 @@ fn bind_addr_for(peer: SocketAddr) -> SocketAddr {
     }
 }
 
-async fn exchange_udp(addr: SocketAddr, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+async fn exchange_udp(
+    addr: SocketAddr,
+    host: &str,
+    qtype: RecordType,
+) -> Result<DnsResponse, ExchangeError> {
     let socket = UdpSocket::bind(bind_addr_for(addr)).await?;
     socket.connect(addr).await?;
 
@@ -213,7 +248,11 @@ async fn exchange_udp(addr: SocketAddr, host: &str, qtype: RecordType) -> io::Re
     Ok(response)
 }
 
-async fn exchange_tcp(addr: SocketAddr, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+async fn exchange_tcp(
+    addr: SocketAddr,
+    host: &str,
+    qtype: RecordType,
+) -> Result<DnsResponse, ExchangeError> {
     let mut stream = TcpStream::connect(addr).await?;
     let _ = stream.set_nodelay(true);
     let id = random_query_id()?;
@@ -225,7 +264,7 @@ async fn exchange_framed_stream<S>(
     query_id: u16,
     host: &str,
     qtype: RecordType,
-) -> io::Result<DnsResponse>
+) -> Result<DnsResponse, ExchangeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -244,7 +283,8 @@ where
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "DNS TCP/DoT response shorter than 12-byte header",
-        ));
+        )
+        .into());
     }
 
     let mut resp_buf = vec![0_u8; resp_len];
@@ -287,12 +327,16 @@ impl DotUpstream {
         }
     }
 
-    async fn exchange(&self, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+    async fn exchange(&self, host: &str, qtype: RecordType) -> Result<DnsResponse, ExchangeError> {
         if let Some(mut pooled) = self.take_pooled_stream().await {
             let id = random_query_id()?;
-            if let Ok(response) = exchange_framed_stream(&mut pooled, id, host, qtype).await {
-                self.return_pooled_stream(pooled).await;
-                return Ok(response);
+            match exchange_framed_stream(&mut pooled, id, host, qtype).await {
+                Ok(response) => {
+                    self.return_pooled_stream(pooled).await;
+                    return Ok(response);
+                }
+                Err(error @ ExchangeError::SnapshotIncomplete(_)) => return Err(error),
+                Err(ExchangeError::Io(_)) => {}
             }
         }
 
@@ -321,7 +365,7 @@ pub(crate) struct DohUpstream {
 }
 
 impl DohUpstream {
-    async fn exchange(&self, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+    async fn exchange(&self, host: &str, qtype: RecordType) -> Result<DnsResponse, ExchangeError> {
         // RFC 8484 §4.1 requires DNS Message ID 0 for DoH queries.
         let query = encode_dns_query(0, host, qtype)?;
 
@@ -331,7 +375,7 @@ impl DohUpstream {
             match send_h2_doh_query(sender, &self.authority, &self.path, &query, host, qtype).await
             {
                 Ok(response) => return Ok(response),
-                Err(error) if error.kind() == ErrorKind::InvalidData => return Err(error),
+                Err(error) if error.is_invalid_data() => return Err(error),
                 Err(_) => {
                     let mut slot = self.h2_slot.lock().await;
                     if slot
@@ -382,7 +426,7 @@ async fn send_h2_doh_query(
     query: &[u8],
     host: &str,
     qtype: RecordType,
-) -> io::Result<DnsResponse> {
+) -> Result<DnsResponse, ExchangeError> {
     let mut ready = sender
         .ready()
         .await
@@ -410,7 +454,8 @@ async fn send_h2_doh_query(
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("DoH server returned HTTP {}", response.status()),
-        ));
+        )
+        .into());
     }
 
     let mut body = response.into_body();
@@ -418,10 +463,9 @@ async fn send_h2_doh_query(
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|error| io::Error::other(format!("DoH H2 read: {error}")))?;
         if payload.len() + chunk.len() > MAX_DNS_TCP_MESSAGE {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "DoH response exceeds 65535 bytes",
-            ));
+            return Err(
+                io::Error::new(ErrorKind::InvalidData, "DoH response exceeds 65535 bytes").into(),
+            );
         }
         payload.extend_from_slice(&chunk);
         let _ = body.flow_control().release_capacity(chunk.len());
@@ -436,7 +480,7 @@ async fn send_h1_doh_query<S>(
     query: &[u8],
     host: &str,
     qtype: RecordType,
-) -> io::Result<DnsResponse>
+) -> Result<DnsResponse, ExchangeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -461,7 +505,8 @@ where
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "DoH HTTP/1.1 response exceeds size limit",
-            ));
+            )
+            .into());
         }
         raw.extend_from_slice(&chunk[..read]);
         if header_end.is_none() {
@@ -471,7 +516,8 @@ where
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "DoH HTTP/1.1 response headers exceed 8 KiB",
-                ));
+                )
+                .into());
             }
         }
     }
@@ -495,7 +541,8 @@ where
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("DoH server returned HTTP {status_code}"),
-        ));
+        )
+        .into());
     }
 
     let mut content_length: Option<usize> = None;
@@ -520,7 +567,8 @@ where
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "invalid or truncated DoH HTTP/1.1 Content-Length body",
-            ));
+            )
+            .into());
         }
         raw_body[..len].to_vec()
     } else {
@@ -528,7 +576,8 @@ where
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "DoH HTTP/1.1 response body exceeds 65535 bytes",
-            ));
+            )
+            .into());
         }
         raw_body.to_vec()
     };
@@ -598,7 +647,7 @@ pub(crate) struct DoqUpstream {
 }
 
 impl DoqUpstream {
-    async fn exchange(&self, host: &str, qtype: RecordType) -> io::Result<DnsResponse> {
+    async fn exchange(&self, host: &str, qtype: RecordType) -> Result<DnsResponse, ExchangeError> {
         let socket = UdpSocket::bind(bind_addr_for(self.address)).await?;
         socket.connect(self.address).await?;
         let local = socket.local_addr()?;
@@ -657,7 +706,8 @@ impl DoqUpstream {
                         Err(error) => {
                             return Err(io::Error::other(format!(
                                 "DoQ stream send failed: {error}"
-                            )));
+                            ))
+                            .into());
                         }
                     }
                 }
@@ -671,7 +721,8 @@ impl DoqUpstream {
                                 return Err(io::Error::new(
                                     ErrorKind::InvalidData,
                                     "DoQ response exceeds 65535 bytes",
-                                ));
+                                )
+                                .into());
                             }
                             resp_buf.extend_from_slice(&stream_chunk[..len]);
                             if resp_buf.len() >= 2 {
@@ -681,7 +732,8 @@ impl DoqUpstream {
                                     return Err(io::Error::new(
                                         ErrorKind::InvalidData,
                                         "DoQ response shorter than 12-byte header",
-                                    ));
+                                    )
+                                    .into());
                                 }
                                 if resp_buf.len() >= 2 + expected_len {
                                     let _ = quic.close(true, 0x0, b"");
@@ -698,14 +750,16 @@ impl DoqUpstream {
                                 return Err(io::Error::new(
                                     ErrorKind::UnexpectedEof,
                                     "truncated DoQ DNS response",
-                                ));
+                                )
+                                .into());
                             }
                         }
                         Err(quiche::Error::Done) => break,
                         Err(error) => {
                             return Err(io::Error::other(format!(
                                 "DoQ stream recv failed: {error}"
-                            )));
+                            ))
+                            .into());
                         }
                     }
                 }
@@ -717,7 +771,8 @@ impl DoqUpstream {
                 return Err(io::Error::new(
                     ErrorKind::ConnectionAborted,
                     "DoQ connection closed before response completed",
-                ));
+                )
+                .into());
             }
 
             let wait = quic.timeout().unwrap_or(Duration::from_millis(50));
@@ -731,7 +786,8 @@ impl DoqUpstream {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidData,
                                 format!("DoQ QUIC packet error: {error}"),
-                            ));
+                            )
+                            .into());
                         }
                     }
                 }

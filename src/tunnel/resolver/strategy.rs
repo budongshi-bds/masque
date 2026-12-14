@@ -107,9 +107,68 @@ pub(crate) fn classify_upstream_response(truncated: bool, rcode: u8) -> Response
     }
 }
 
+/// Normalized result of one address-family DNS failover chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DualStackFamily {
+    Addresses,
+    Empty,
+    SnapshotIncomplete,
+    TimedOut,
+    OtherError,
+}
+
+/// Fail-closed decision when merging first-choice and fallback address families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DualStackDecision {
+    CombineBoth,
+    TakeFirst,
+    TakeSecond,
+    FailFirst,
+    FailSecond,
+}
+
+/// Combine dual-stack lookup outcomes without discarding snapshot-completeness
+/// failures (`TooManyRecords`, unresolved truncation) from the sibling family.
+pub(crate) const fn combine_dual_stack_decision(
+    first: DualStackFamily,
+    second: DualStackFamily,
+) -> DualStackDecision {
+    match (first, second) {
+        (DualStackFamily::SnapshotIncomplete, _) => DualStackDecision::FailFirst,
+        (_, DualStackFamily::SnapshotIncomplete) => DualStackDecision::FailSecond,
+        (
+            DualStackFamily::Addresses | DualStackFamily::Empty,
+            DualStackFamily::Addresses | DualStackFamily::Empty,
+        ) => DualStackDecision::CombineBoth,
+        (DualStackFamily::Addresses, DualStackFamily::TimedOut | DualStackFamily::OtherError) => {
+            DualStackDecision::TakeFirst
+        }
+        (DualStackFamily::TimedOut | DualStackFamily::OtherError, DualStackFamily::Addresses) => {
+            DualStackDecision::TakeSecond
+        }
+        (DualStackFamily::Empty, DualStackFamily::TimedOut | DualStackFamily::OtherError) => {
+            DualStackDecision::FailSecond
+        }
+        (DualStackFamily::TimedOut | DualStackFamily::OtherError, DualStackFamily::Empty) => {
+            DualStackDecision::FailFirst
+        }
+        (DualStackFamily::OtherError, DualStackFamily::TimedOut) => DualStackDecision::FailSecond,
+        (
+            DualStackFamily::TimedOut | DualStackFamily::OtherError,
+            DualStackFamily::TimedOut | DualStackFamily::OtherError,
+        ) => DualStackDecision::FailFirst,
+    }
+}
+
+/// Execution mode under which a DNS concurrency permit is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupMode {
+    Async,
+    BlockingSystem,
+}
+
 /// Terminal outcome of an admitted DNS lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum LookupOutcome {
     Success,
     UpstreamError,
@@ -117,44 +176,174 @@ pub(crate) enum LookupOutcome {
     Cancelled,
 }
 
-/// Bounded two-level (per-connection local + resolver global) permit state.
+/// When two-level permits are released for a given `(mode, outcome)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+pub(crate) enum PermitReleaseTiming {
+    Immediate,
+    DeferredUntilBlockingExit,
+}
+
+/// Async lookups release both permits immediately on every outcome including
+/// timeout and caller cancellation. Blocking `getaddrinfo` lookups cannot be
+/// cancelled once dispatched, so on caller timeout or cancellation both slots
+/// remain held until the blocking task finishes.
+pub(crate) const fn permit_release_timing(
+    mode: LookupMode,
+    outcome: LookupOutcome,
+) -> PermitReleaseTiming {
+    match (mode, outcome) {
+        (LookupMode::BlockingSystem, LookupOutcome::Timeout | LookupOutcome::Cancelled) => {
+            PermitReleaseTiming::DeferredUntilBlockingExit
+        }
+        _ => PermitReleaseTiming::Immediate,
+    }
+}
+
+/// Bounded two-level (per-connection local + resolver global) permit state
+/// verified by Kani against `permit_release_timing`.
+#[cfg(any(test, kani))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PermitAccounting {
     pub(crate) local_used: usize,
     pub(crate) local_cap: usize,
     pub(crate) global_used: usize,
     pub(crate) global_cap: usize,
+    pub(crate) deferred_blocking: usize,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, kani))]
 impl PermitAccounting {
-    pub(crate) fn try_acquire(&mut self) -> Result<LookupPermit, ()> {
+    pub(crate) fn try_acquire_local(&mut self) -> Result<LocalPermit, ()> {
         if self.local_used >= self.local_cap {
             return Err(());
         }
         self.local_used += 1;
-        if self.global_used >= self.global_cap {
-            // Waiting or failing after acquiring local capacity must release
-            // the local slot before returning.
-            self.local_used -= 1;
-            return Err(());
-        }
-        self.global_used += 1;
-        Ok(LookupPermit { active: true })
+        Ok(LocalPermit { active: true })
     }
 
-    pub(crate) fn finish(&mut self, permit: LookupPermit, _outcome: LookupOutcome) {
+    pub(crate) fn abort_local(&mut self, local: LocalPermit) {
+        if local.active {
+            self.local_used -= 1;
+        }
+    }
+
+    pub(crate) fn try_acquire_global(
+        &mut self,
+        local: LocalPermit,
+        mode: LookupMode,
+    ) -> Result<LookupPermit, LocalPermit> {
+        if self.global_used >= self.global_cap {
+            return Err(local);
+        }
+        self.global_used += 1;
+        Ok(LookupPermit {
+            active: local.active,
+            mode,
+        })
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        permit: LookupPermit,
+        outcome: LookupOutcome,
+    ) -> Option<BlockingPermit> {
+        if !permit.active {
+            return None;
+        }
+        match permit_release_timing(permit.mode, outcome) {
+            PermitReleaseTiming::Immediate => {
+                self.local_used -= 1;
+                self.global_used -= 1;
+                None
+            }
+            PermitReleaseTiming::DeferredUntilBlockingExit => {
+                self.deferred_blocking += 1;
+                Some(BlockingPermit { active: true })
+            }
+        }
+    }
+
+    pub(crate) fn finish_blocking(&mut self, permit: BlockingPermit) {
         if permit.active {
+            self.deferred_blocking -= 1;
             self.local_used -= 1;
             self.global_used -= 1;
         }
     }
 }
 
-/// Linear permit token representing one local and one global concurrency slot.
+/// Partial token representing the per-connection slot held while awaiting a global slot.
+#[cfg(any(test, kani))]
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+pub(crate) struct LocalPermit {
+    pub(crate) active: bool,
+}
+
+/// Linear permit token representing one local and one global concurrency slot.
+#[cfg(any(test, kani))]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LookupPermit {
     pub(crate) active: bool,
+    pub(crate) mode: LookupMode,
+}
+
+/// Linear token representing permits retained by a running `spawn_blocking` task
+/// after the async caller timed out or cancelled.
+#[cfg(any(test, kani))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BlockingPermit {
+    pub(crate) active: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permit_accounting_matches_release_timing_policy() {
+        let initial = PermitAccounting {
+            local_used: 1,
+            local_cap: 2,
+            global_used: 0,
+            global_cap: 1,
+            deferred_blocking: 0,
+        };
+        let mut acct = initial;
+
+        // Abort before acquiring global releases only local slot.
+        let local = acct.try_acquire_local().unwrap();
+        assert_eq!(acct.local_used, 2);
+        assert_eq!(acct.global_used, 0);
+        acct.abort_local(local);
+        assert_eq!(acct, initial);
+
+        // Async outcomes release both slots immediately.
+        for outcome in [
+            LookupOutcome::Success,
+            LookupOutcome::UpstreamError,
+            LookupOutcome::Timeout,
+            LookupOutcome::Cancelled,
+        ] {
+            let local = acct.try_acquire_local().unwrap();
+            let permit = acct.try_acquire_global(local, LookupMode::Async).unwrap();
+            assert!(acct.finish(permit, outcome).is_none());
+            assert_eq!(acct, initial);
+        }
+
+        // BlockingSystem defers release until blocking exit on Timeout/Cancelled.
+        for outcome in [LookupOutcome::Timeout, LookupOutcome::Cancelled] {
+            let local = acct.try_acquire_local().unwrap();
+            let permit = acct
+                .try_acquire_global(local, LookupMode::BlockingSystem)
+                .unwrap();
+            let blocking = acct
+                .finish(permit, outcome)
+                .expect("expected deferred exit");
+            assert_eq!(acct.local_used, 2);
+            assert_eq!(acct.global_used, 1);
+            assert_eq!(acct.deferred_blocking, 1);
+            acct.finish_blocking(blocking);
+            assert_eq!(acct, initial);
+        }
+    }
 }

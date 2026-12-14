@@ -94,7 +94,8 @@ KANI_GROUPS = {
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
     "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
                           "ipv6_pool_cursor", "production_percent_triplet",
-                          "dns_ip_strategy_partition", "dns_failover_rejects_truncated", "dns_permit_lifecycle"}),
+                          "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
+                          "dns_dual_stack_snapshot_completeness", "dns_permit_lifecycle"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {
