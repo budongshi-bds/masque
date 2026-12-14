@@ -1074,6 +1074,9 @@ setting. The header carries no target address or system error text.
 ```toml
 [udp_proxy]
 enabled = true
+enable_bind = false
+bind_max_contexts = 64
+# bind_public_addresses = ["203.0.113.10", "2001:db8::10"]
 connect_timeout_secs = 10
 include_proxy_status = false
 uri_template = "/.well-known/masque/udp/{target_host}/{target_port}/"
@@ -1105,6 +1108,8 @@ userspace buffer. Small payloads continue through `sendmmsg`, where segmentation
 overhead would outweigh the saved kernel work. It is independent of
 `quic.enable_udp_gso`; keep it disabled until the target egress path has passed
 a loss and throughput A/B test.
+
+When `enable_bind = true` (opt-in, default `false`), HTTP/2 and HTTP/3 listeners accept `CONNECT-UDP Bind` (`*/*` wildcard sockets and concrete bound upgrades). `bind_max_contexts` (`1..=1024`, default `64`) bounds simultaneously active compression contexts per bound UDP tunnel. `bind_public_addresses` optionally specifies external IPv4/IPv6 addresses for `Proxy-Public-Address` (at most one per address family; no private or listener IP is leaked when set). Per-listener and per-account `udp_targets` CIDR/port restrictions and account `max_tunnels` quotas apply to bound UDP tunnels identically on both transports and revoke cleanly on `SIGHUP`.
 
 ## CONNECT-IP
 

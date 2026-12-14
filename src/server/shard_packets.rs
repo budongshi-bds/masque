@@ -769,7 +769,16 @@ impl Shard {
                             list.iter().map(|header| (header.name(), header.value())),
                         );
                         let headers = headers.map(|h| {
-                            let request = super::request::classify_connect_request(
+                            let parse_sf = |val: Option<&[u8]>, dup: bool| {
+                                if dup {
+                                    crate::wire_udp_bind::SfBooleanHeader::Invalid
+                                } else if let Some(val) = val {
+                                    crate::wire_udp_bind::parse_sf_boolean_value(val)
+                                } else {
+                                    crate::wire_udp_bind::SfBooleanHeader::Absent
+                                }
+                            };
+                            let mut request = super::request::classify_connect_request(
                                 h.method.unwrap_or_default(),
                                 h.protocol.unwrap_or_default(),
                                 h.authority.unwrap_or_default(),
@@ -777,6 +786,17 @@ impl Shard {
                                 h.scheme.unwrap_or_default(),
                                 &self.config,
                             );
+                            if let Some(ConnectRequest::Udp {
+                                connect_udp_bind,
+                                capsule_protocol,
+                                ..
+                            }) = &mut request
+                            {
+                                *connect_udp_bind =
+                                    parse_sf(h.connect_udp_bind, h.duplicate_connect_udp_bind);
+                                *capsule_protocol =
+                                    parse_sf(h.capsule_protocol, h.duplicate_capsule_protocol);
+                            }
                             (h, request)
                         });
                         let supports = matches!(
@@ -795,6 +815,7 @@ impl Shard {
                             auth: self.auth.as_deref(),
                             identity: client.identity.as_deref(),
                             first_auth_deadline: &mut client.first_auth_deadline,
+                            enable_udp_bind: self.config.udp_proxy.enable_bind,
                         };
                         if let Some(pending) = Self::handle_request(
                             h3,
@@ -839,11 +860,15 @@ impl Shard {
                         }
                         if pending_setups.udp.len() > udp_setup_count {
                             debug_assert_eq!(pending_setups.udp.len(), udp_setup_count + 1);
-                            let (pending_stream, _, header, account) =
+                            let (pending_stream, mode, header, account) =
                                 pending_setups.udp.last().expect("one UDP setup added");
                             debug_assert_eq!(*pending_stream, stream_id);
                             let mut pending_udp =
                                 PendingUdpTunnel::new(*header, client.early_udp_budget.clone());
+                            pending_udp.set_bound_wildcard(matches!(
+                                mode,
+                                crate::tunnel::udp_bind::UdpRequestMode::BoundWildcard
+                            ));
                             pending_udp.basic_account = account.clone();
                             client.streams.insert(stream_id, pending_udp);
                         }

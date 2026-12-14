@@ -541,6 +541,13 @@ pub struct Http2Section {
 #[serde(default, deny_unknown_fields)]
 pub struct UdpProxySection {
     pub enabled: bool,
+    /// Enable `CONNECT-UDP Bind` (`draft-ietf-masque-connect-udp-listen`).
+    pub enable_bind: bool,
+    /// Maximum active compression contexts permitted per bound UDP tunnel.
+    pub bind_max_contexts: usize,
+    /// Public IPv4/IPv6 addresses advertised in `Proxy-Public-Address`.
+    /// When omitted, non-unspecified listener addresses are used per family.
+    pub bind_public_addresses: Vec<std::net::IpAddr>,
     /// Total deadline for DNS resolution and target socket setup.
     pub connect_timeout_secs: u64,
     /// Include RFC 9209 error categories on authenticated setup failures.
@@ -1036,6 +1043,9 @@ impl Default for UdpProxySection {
     fn default() -> Self {
         Self {
             enabled: true,
+            enable_bind: false,
+            bind_max_contexts: crate::tunnel::udp_bind::state::DEFAULT_BIND_MAX_CONTEXTS,
+            bind_public_addresses: Vec::new(),
             connect_timeout_secs: 10,
             include_proxy_status: false,
             uri_template: "/.well-known/masque/udp/{target_host}/{target_port}/".into(),
@@ -1161,6 +1171,9 @@ enabled = false
         assert!(cfg.tcp_proxy.enabled);
         assert_eq!(cfg.tcp_proxy.connect_timeout_secs, 10);
         assert!(cfg.udp_proxy.enabled);
+        assert!(!cfg.udp_proxy.enable_bind);
+        assert_eq!(cfg.udp_proxy.bind_max_contexts, 64);
+        assert!(cfg.udp_proxy.bind_public_addresses.is_empty());
         assert_eq!(cfg.udp_proxy.connect_timeout_secs, 10);
         assert!(cfg.ip_proxy.enabled);
         assert!(!cfg.ip_proxy.require_tun);

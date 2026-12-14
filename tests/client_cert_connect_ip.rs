@@ -65,6 +65,9 @@ mod tcp_backpressure;
 #[path = "client_cert_connect_ip/udp_capsules.rs"]
 mod udp_capsules;
 
+#[path = "client_cert_connect_ip/udp_bind.rs"]
+mod udp_bind;
+
 const MAX_DATAGRAM_SIZE: usize = 1350;
 const CLIENT_IPV4: &str = "10.89.0.2";
 const CLIENT_IPV6: &str = "fd00:abcd::2";

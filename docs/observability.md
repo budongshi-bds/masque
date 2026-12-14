@@ -141,6 +141,8 @@ All metric names start with `masque_`.
 | `masque_auth_running` | gauge | `listener`, `transport`, `auth` | Argon2 jobs currently executing |
 | `masque_auth_running_max` | gauge | `listener`, `transport`, `auth` | Largest concurrent Argon2 count since process start |
 | `masque_packets_dropped_total` | counter | `listener`, `transport`, `auth`, `reason` | Queue drops and oversized CONNECT-UDP/CONNECT-IP packets |
+| `masque_udp_bind_policy_drops_total` | counter | `listener`, `transport`, `auth` | CONNECT-UDP Bind egress/ingress datagrams and `COMPRESSION_ASSIGN` requests rejected by target policy |
+| `masque_udp_bind_no_context_drops_total` | counter | `listener`, `transport`, `auth` | Inbound CONNECT-UDP Bind packets dropped when no matching compressed or uncompressed context exists |
 | `masque_ip_icmp_ptb_sent_total` | counter | `listener`, `transport`, `auth`, `direction` | Proxy-synthesized ICMPv4 Fragmentation Needed / ICMPv6 Packet Too Big replies (`to_client`, `to_tun`) |
 | `masque_tls_reloads_total` | counter | `result` | Successful and rejected SIGHUP TLS identity reloads |
 | `masque_roster_reloads_total` | counter | `result` | Successful and rejected active client-roster reloads |

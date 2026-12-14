@@ -24,6 +24,10 @@ use crate::uri::UdpTarget;
 
 use super::resolver::TargetResolver;
 use super::target::{TargetSetupFailure, resolve_allowed};
+use super::udp_bind::{
+    BoundUdpConfig, BoundUdpTarget, BoundUdpTunnelState, PreparedHttp3BoundUdp, UdpRequestMode,
+    setup_bound_udp_target,
+};
 
 /// Early client DATAGRAMs retained while authorization or target setup is in
 /// flight. A peer may send its first packet immediately after CONNECT headers,
@@ -158,11 +162,18 @@ pub(crate) struct Http3TokioUdpTarget {
     pub(crate) udp_gso: bool,
 }
 
+/// Result of preparing a single-target or bound UDP tunnel.
+pub(crate) enum PreparedUdpSetup {
+    Connected(ConnectedUdpTarget),
+    Bound(BoundUdpTarget),
+}
+
 /// Target UDP socket descriptors prepared before sending HTTP `200`.
 pub(crate) enum PreparedHttp3Udp {
     Tokio(Http3TokioUdpTarget),
     #[cfg(target_os = "linux")]
     Uring(ConnectedUdpTarget),
+    Bound(PreparedHttp3BoundUdp),
 }
 
 impl ConnectedUdpTarget {
@@ -217,12 +228,13 @@ pub(crate) fn connect_udp_target_for_test(
 pub(crate) struct UdpSetupResult {
     pub(crate) connection_index: u64,
     pub(crate) stream_id: u64,
-    pub(crate) result: Result<ConnectedUdpTarget, TargetSetupFailure>,
+    pub(crate) result: Result<PreparedUdpSetup, TargetSetupFailure>,
 }
 
 /// A CONNECT-UDP stream whose one-shot resolution/socket setup is in flight.
 pub(crate) struct PendingUdpTunnel {
     header: crate::datagram::DatagramHeader,
+    bound_wildcard: bool,
     started_at: Instant,
     setup_task: Option<JoinHandle<()>>,
     early_datagrams: EarlyUdpDatagrams,
@@ -238,6 +250,7 @@ impl PendingUdpTunnel {
     ) -> Self {
         Self {
             header,
+            bound_wildcard: false,
             started_at: Instant::now(),
             setup_task: None,
             early_datagrams: EarlyUdpDatagrams::new(early_udp_budget),
@@ -253,6 +266,7 @@ impl PendingUdpTunnel {
     ) -> Self {
         Self {
             header,
+            bound_wildcard: false,
             started_at: Instant::now(),
             setup_task: None,
             early_datagrams,
@@ -260,6 +274,14 @@ impl PendingUdpTunnel {
             basic_account: None,
             account_guard: None,
         }
+    }
+
+    pub(crate) fn set_bound_wildcard(&mut self, bound_wildcard: bool) {
+        self.bound_wildcard = bound_wildcard;
+    }
+
+    pub(crate) fn is_bound_wildcard(&self) -> bool {
+        self.bound_wildcard
     }
 
     pub(crate) fn start_setup(&mut self, task: JoinHandle<()>) {
@@ -369,7 +391,8 @@ fn open_connected_udp(
 pub(crate) fn spawn_udp_setup(
     connection_index: u64,
     stream_id: u64,
-    target: UdpTarget,
+    mode: UdpRequestMode,
+    bind_config: BoundUdpConfig,
     policy: TargetPolicy,
     timeout: Duration,
     enable_udp_gso: bool,
@@ -378,15 +401,23 @@ pub(crate) fn spawn_udp_setup(
     resolver: TargetResolver,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let result = connect_udp_target(
-            target,
-            &policy,
-            timeout,
-            enable_udp_gso,
-            max_datagram_size,
-            &resolver,
-        )
-        .await;
+        let result = match &mode {
+            UdpRequestMode::Connected(target) => connect_udp_target(
+                target.clone(),
+                &policy,
+                timeout,
+                enable_udp_gso,
+                max_datagram_size,
+                &resolver,
+            )
+            .await
+            .map(PreparedUdpSetup::Connected),
+            UdpRequestMode::BoundWildcard | UdpRequestMode::BoundTarget(_) => {
+                setup_bound_udp_target(&mode, &policy, &bind_config, timeout, &resolver)
+                    .await
+                    .map(PreparedUdpSetup::Bound)
+            }
+        };
         let _ = result_tx
             .send(UdpSetupResult {
                 connection_index,
@@ -409,7 +440,9 @@ pub struct UdpTunnel {
     /// `WouldBlock` without issuing a syscall immediately after registration.
     /// Keeping a standard-library duplicate avoids dropping the first client
     /// datagram while Tokio is still observing the socket's writable state.
-    send_socket: Arc<std::net::UdpSocket>,
+    send_socket: Option<Arc<std::net::UdpSocket>>,
+    /// State for `CONNECT-UDP Bind` tunnels (`None` for connected RFC 9298 tunnels).
+    pub(crate) bound: Option<Box<BoundUdpTunnelState>>,
     /// Resolved target address.
     pub target_addr: SocketAddr,
     /// Timestamp of last datagram relayed (either direction).
@@ -454,7 +487,8 @@ impl UdpTunnel {
         Ok(Self {
             stream_id,
             socket: Some(socket),
-            send_socket: Arc::new(send_socket),
+            send_socket: Some(Arc::new(send_socket)),
+            bound: None,
             target_addr,
             last_activity: Instant::now(),
             recv_task: None,
@@ -483,7 +517,8 @@ impl UdpTunnel {
         Self {
             stream_id,
             socket: Some(socket),
-            send_socket: Arc::new(send_socket),
+            send_socket: Some(Arc::new(send_socket)),
+            bound: None,
             target_addr,
             last_activity: Instant::now(),
             recv_task: Some(recv_task),
@@ -509,7 +544,8 @@ impl UdpTunnel {
         Self {
             stream_id,
             socket: None,
-            send_socket,
+            send_socket: Some(send_socket),
+            bound: None,
             target_addr,
             last_activity: Instant::now(),
             recv_task: None,
@@ -520,6 +556,35 @@ impl UdpTunnel {
             basic_account: None,
             account_guard: None,
         }
+    }
+
+    pub(crate) fn from_bound(stream_id: u64, bound: BoundUdpTunnelState) -> Self {
+        let target_addr = bound
+            .contexts
+            .initial_context_zero()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        Self {
+            stream_id,
+            socket: None,
+            send_socket: None,
+            bound: Some(Box::new(bound)),
+            target_addr,
+            last_activity: Instant::now(),
+            recv_task: None,
+            #[cfg(target_os = "linux")]
+            _uring_recv_cancel: None,
+            send_stage: Vec::new(),
+            in_flush_list: false,
+            #[cfg(target_os = "linux")]
+            udp_gso: false,
+            basic_account: None,
+            account_guard: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_bound(&self) -> bool {
+        self.bound.is_some()
     }
 
     /// Forward a payload from the client to the target.
@@ -535,7 +600,11 @@ impl UdpTunnel {
     /// Forward a payload immediately without depending on Tokio's cached
     /// writable readiness for this newly registered socket.
     pub fn try_send_to_target(&mut self, payload: &[u8]) -> std::io::Result<()> {
-        let sent = self.send_socket.send(payload)?;
+        let send_socket = self
+            .send_socket
+            .as_ref()
+            .expect("connected UDP tunnel send socket");
+        let sent = send_socket.send(payload)?;
         if sent != payload.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -563,7 +632,9 @@ impl UdpTunnel {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn send_socket_arc(&self) -> &Arc<std::net::UdpSocket> {
-        &self.send_socket
+        self.send_socket
+            .as_ref()
+            .expect("connected UDP tunnel send socket")
     }
 
     #[cfg(target_os = "linux")]
@@ -631,13 +702,17 @@ impl UdpTunnel {
     }
 
     fn send_staged_datagrams(&mut self, oversize: &mut usize) -> std::io::Result<()> {
+        let send_socket = self
+            .send_socket
+            .as_ref()
+            .expect("connected UDP tunnel send socket");
         let mut pending = self.send_stage.as_slice();
         while !pending.is_empty() {
             #[cfg(target_os = "linux")]
             {
                 use std::os::fd::AsRawFd as _;
 
-                match target_udp::send_mmsg(self.send_socket.as_raw_fd(), pending, self.udp_gso) {
+                match target_udp::send_mmsg(send_socket.as_raw_fd(), pending, self.udp_gso) {
                     Ok(sent) => {
                         pending = &pending[sent..];
                         if pending.is_empty() {
@@ -665,7 +740,7 @@ impl UdpTunnel {
                 }
             }
 
-            match self.send_socket.send(&pending[0]) {
+            match send_socket.send(&pending[0]) {
                 Ok(_) => {}
                 Err(error) if target_udp::is_message_too_large(&error) => *oversize += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,

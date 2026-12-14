@@ -10,7 +10,9 @@ use crate::client_identity::ClientIdentity;
 use crate::config::ServerConfig;
 use crate::policy::TargetPolicy;
 use crate::tunnel::ip_scope::ConnectIpScope;
+use crate::tunnel::udp_bind::{UdpRequestMode, classify_wire_udp_request};
 use crate::uri;
+use crate::wire_udp_bind::SfBooleanHeader;
 
 use super::{Shard, request_headers::RequestHeaders};
 
@@ -22,6 +24,8 @@ pub(super) enum ConnectRequest {
     },
     Udp {
         path: String,
+        connect_udp_bind: SfBooleanHeader,
+        capsule_protocol: SfBooleanHeader,
     },
     Ip {
         path: String,
@@ -46,7 +50,7 @@ pub(super) struct PendingConnectSetups {
     pub(super) tcp: Vec<(u64, uri::TcpTarget, Option<Arc<BasicAccount>>)>,
     pub(super) udp: Vec<(
         u64,
-        uri::UdpTarget,
+        UdpRequestMode,
         crate::datagram::DatagramHeader,
         Option<Arc<BasicAccount>>,
     )>,
@@ -98,6 +102,8 @@ pub(super) fn classify_connect_request(
     } else if protocol == b"connect-udp" && config.udp_proxy.enabled {
         Some(ConnectRequest::Udp {
             path: String::from_utf8_lossy(path).into_owned(),
+            connect_udp_bind: SfBooleanHeader::Absent,
+            capsule_protocol: SfBooleanHeader::Absent,
         })
     } else if config.ip_proxy.enabled
         && accepts_connect_ip(&config.ip_proxy.connect_protocols, protocol)
@@ -146,6 +152,7 @@ pub(super) struct RequestContext<'a> {
     pub(super) auth: Option<&'a SharedBasicAuthenticator>,
     pub(super) identity: Option<&'a ClientIdentity>,
     pub(super) first_auth_deadline: &'a mut Option<std::time::Instant>,
+    pub(super) enable_udp_bind: bool,
 }
 
 impl Shard {
@@ -299,13 +306,20 @@ impl Shard {
                     Self::send_error_response(h3, quic, pending_errors, stream_id, 400);
                 }
             },
-            ConnectRequest::Udp { path } => {
+            ConnectRequest::Udp {
+                path,
+                connect_udp_bind,
+                capsule_protocol,
+            } => {
                 Self::handle_connect_udp(
                     h3,
                     quic,
                     pending_errors,
                     stream_id,
                     path,
+                    *connect_udp_bind,
+                    *capsule_protocol,
+                    context.enable_udp_bind,
                     &context.shared.udp_template,
                     basic_account,
                     &mut pending.udp,
@@ -354,25 +368,49 @@ impl Shard {
         pending_errors: &mut crate::connection::PendingErrorResponses,
         stream_id: u64,
         path: &str,
+        connect_udp_bind: SfBooleanHeader,
+        capsule_protocol: SfBooleanHeader,
+        enable_bind: bool,
         template: &uri::ConnectUdpTemplate,
         basic_account: Option<Arc<BasicAccount>>,
         pending_udp_setups: &mut Vec<(
             u64,
-            uri::UdpTarget,
+            UdpRequestMode,
             crate::datagram::DatagramHeader,
             Option<Arc<BasicAccount>>,
         )>,
     ) {
-        let target = match template.capture(path) {
-            Ok(target) => target,
-            Err(e) => {
-                warn!(stream_id, %e, "bad CONNECT-UDP URI");
-                Self::send_error_response(h3, quic, pending_errors, stream_id, 400);
+        let mode = match classify_wire_udp_request(
+            template.capture_request(path),
+            connect_udp_bind,
+            capsule_protocol,
+            false,
+            enable_bind,
+        ) {
+            Ok(mode) => mode,
+            Err(status) => {
+                warn!(stream_id, status, "rejected CONNECT-UDP request");
+                Self::send_error_response(h3, quic, pending_errors, stream_id, status);
                 return;
             }
         };
 
-        info!(stream_id, host = %target.host, port = target.port, "CONNECT-UDP");
+        match &mode {
+            UdpRequestMode::Connected(target) => {
+                info!(stream_id, host = %target.host, port = target.port, "CONNECT-UDP");
+            }
+            UdpRequestMode::BoundWildcard => {
+                info!(stream_id, "CONNECT-UDP Bind (*/*)");
+            }
+            UdpRequestMode::BoundTarget(target) => {
+                info!(
+                    stream_id,
+                    host = %target.host,
+                    port = target.port,
+                    "CONNECT-UDP Bind"
+                );
+            }
+        }
         let header = match crate::datagram::DatagramHeader::new(stream_id) {
             Ok(header) => header,
             Err(error) => {
@@ -381,7 +419,7 @@ impl Shard {
                 return;
             }
         };
-        pending_udp_setups.push((stream_id, target, header, basic_account));
+        pending_udp_setups.push((stream_id, mode, header, basic_account));
     }
 }
 

@@ -45,6 +45,9 @@ mod timeouts;
 #[path = "http2_connect/udp_capsules.rs"]
 mod udp_capsules;
 
+#[path = "http2_connect/udp_bind.rs"]
+mod udp_bind;
+
 #[cfg(unix)]
 static SIGHUP_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));

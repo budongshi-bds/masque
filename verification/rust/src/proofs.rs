@@ -9,6 +9,9 @@ mod intervals;
 #[allow(dead_code)]
 #[path = "../../../src/tunnel/ip_mtu.rs"]
 mod ip_mtu;
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/udp_bind/state.rs"]
+mod udp_bind_state;
 
 macro_rules! interval_proof {
     ($name:ident, $address:ty) => {
@@ -2190,4 +2193,326 @@ fn connect_ip_ipv6_pmtud_state_machine() {
         MIGRATED_PROBE_RECHECK_US,
     );
     assert_eq!(default_advanced.is_some(), now_us < hard_deadline_us);
+}
+
+#[kani::proof]
+fn udp_bind_request_classification() {
+    use udp_bind_state::{HeaderBoolState, UdpRequestMode, UriTargetKind, classify_udp_request};
+
+    let target_kind: u8 = kani::any();
+    kani::assume(target_kind < 3);
+    let target = match target_kind {
+        0 => UriTargetKind::Invalid,
+        1 => UriTargetKind::Wildcard,
+        _ => UriTargetKind::Concrete(42u16),
+    };
+    let any_bool = || -> HeaderBoolState {
+        match kani::any::<u8>() % 4 {
+            0 => HeaderBoolState::Absent,
+            1 => HeaderBoolState::True,
+            2 => HeaderBoolState::False,
+            _ => HeaderBoolState::Invalid,
+        }
+    };
+    let connect_udp_bind = any_bool();
+    let capsule_protocol = any_bool();
+    let require_capsule_protocol: bool = kani::any();
+    let enable_bind: bool = kani::any();
+
+    let result = classify_udp_request(
+        target,
+        connect_udp_bind,
+        capsule_protocol,
+        require_capsule_protocol,
+        enable_bind,
+    );
+
+    if (require_capsule_protocol && capsule_protocol != HeaderBoolState::True)
+        || capsule_protocol == HeaderBoolState::Invalid
+        || connect_udp_bind == HeaderBoolState::Invalid
+    {
+        assert_eq!(result, Err(400));
+        return;
+    }
+
+    match target_kind {
+        0 => assert_eq!(result, Err(400)),
+        1 => {
+            if connect_udp_bind != HeaderBoolState::True
+                || capsule_protocol == HeaderBoolState::False
+            {
+                assert_eq!(result, Err(400));
+            } else if !enable_bind {
+                assert_eq!(result, Err(501));
+            } else {
+                assert_eq!(result, Ok(UdpRequestMode::BoundWildcard));
+            }
+        }
+        _ => {
+            if connect_udp_bind == HeaderBoolState::True {
+                if capsule_protocol == HeaderBoolState::False {
+                    assert_eq!(result, Err(400));
+                } else if enable_bind {
+                    assert_eq!(result, Ok(UdpRequestMode::BoundTarget(42)));
+                } else {
+                    assert_eq!(result, Ok(UdpRequestMode::Connected(42)));
+                }
+            } else {
+                assert_eq!(result, Ok(UdpRequestMode::Connected(42)));
+            }
+        }
+    }
+
+    if !enable_bind {
+        assert!(!matches!(
+            result,
+            Ok(UdpRequestMode::BoundWildcard | UdpRequestMode::BoundTarget(_))
+        ));
+    }
+}
+
+#[kani::proof]
+fn udp_bind_family_selection_invariants() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use udp_bind_state::{BindFamilyError, select_bind_families};
+
+    let has_cfg_v4: bool = kani::any();
+    let v4_octets: [u8; 4] = kani::any();
+    let cfg_v4 = has_cfg_v4.then(|| Ipv4Addr::from(v4_octets));
+
+    let has_cfg_v6: bool = kani::any();
+    let v6_segments: [u16; 8] = kani::any();
+    let cfg_v6 = has_cfg_v6.then(|| Ipv6Addr::from(v6_segments));
+
+    let listener_is_v4: bool = kani::any();
+    let listener_v4: [u8; 4] = kani::any();
+    let listener_v6: [u16; 8] = kani::any();
+    let listener_ip = if listener_is_v4 {
+        IpAddr::V4(Ipv4Addr::from(listener_v4))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(listener_v6))
+    };
+
+    let allow_v4: bool = kani::any();
+    let allow_v6: bool = kani::any();
+
+    let result = select_bind_families(cfg_v4, cfg_v6, listener_ip, allow_v4, allow_v6);
+    if !allow_v4 && !allow_v6 {
+        assert_eq!(result, Err(BindFamilyError::PolicyDenied));
+        return;
+    }
+
+    if let Ok(selected) = result {
+        assert!(selected.ipv4.is_some() || selected.ipv6.is_some());
+        if let Some(ip) = selected.ipv4 {
+            assert!(allow_v4);
+            assert!(!ip.is_unspecified() && !ip.is_multicast());
+            if has_cfg_v4 || has_cfg_v6 {
+                assert_eq!(Some(ip), cfg_v4);
+            } else {
+                assert_eq!(IpAddr::V4(ip), listener_ip.to_canonical());
+            }
+        }
+        if let Some(ip) = selected.ipv6 {
+            assert!(allow_v6);
+            assert!(!ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none());
+            if has_cfg_v4 || has_cfg_v6 {
+                assert_eq!(Some(ip), cfg_v6);
+            } else {
+                assert_eq!(IpAddr::V6(ip), listener_ip.to_canonical());
+            }
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn udp_bind_context_table_invariants() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use udp_bind_state::{
+        ActiveContext, AssignInput, AssignStep, AssignTarget, ClientIdState, CloseOutcome,
+        ContextEntry, EgressDecision, IngressDecision, evaluate_assign, evaluate_close,
+        is_valid_unicast_udp_peer, resolve_egress_in, resolve_ingress_in,
+    };
+
+    let peer_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 5000));
+    let peer_b = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 11), 5001));
+    let peer_v6 = SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+        5002,
+        0,
+        0,
+    ));
+    let mapped_v6 = Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped();
+
+    // Phase 1: zero-heap assign/close/duplicate/mapped-v6/capacity evaluation.
+    let has_c0: bool = kani::any();
+    let max_contexts: usize = if kani::any() { 1 } else { 2 };
+    let initial_c0 = has_c0.then_some(peer_a);
+    let existing_active = if kani::any::<bool>() {
+        [ContextEntry {
+            id: 2,
+            kind: ActiveContext::Uncompressed,
+        }]
+    } else {
+        [ContextEntry {
+            id: 2,
+            kind: ActiveContext::Compressed(peer_b),
+        }]
+    };
+    let active_len: usize = if kani::any::<bool>() { 0 } else { 1 };
+    let seen_buf = [
+        (2, ClientIdState::Active),
+        (4, ClientIdState::ProxyRejected),
+    ];
+    let seen_len: usize = match kani::any::<u8>() % 3 {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+
+    let id1: u64 = kani::any();
+    kani::assume(id1 <= 6);
+    let target_kind: u8 = kani::any();
+    let target1 = match target_kind % 4 {
+        0 => AssignTarget::Uncompressed,
+        1 => AssignTarget::V4(Ipv4Addr::new(192, 0, 2, 10), 5000),
+        2 => AssignTarget::V4(Ipv4Addr::new(192, 0, 2, 11), 5001),
+        _ => AssignTarget::V6(mapped_v6, 5000),
+    };
+    let policy1: bool = kani::any();
+    let family1: bool = kani::any();
+    let step = evaluate_assign(
+        initial_c0,
+        &existing_active[..active_len],
+        &seen_buf[..seen_len],
+        max_contexts,
+        4,
+        AssignInput {
+            context_id: id1,
+            target: target1,
+        },
+        |_| policy1,
+        |_| family1,
+    );
+    if id1 == 0
+        || !id1.is_multiple_of(2)
+        || (seen_len >= 1 && id1 == 2)
+        || (seen_len >= 2 && id1 == 4)
+    {
+        assert_eq!(step, AssignStep::AbortStream);
+    }
+    if target_kind % 4 == 3 {
+        assert!(!matches!(step, AssignStep::Ack(_)));
+    }
+    if target_kind % 4 == 1
+        && has_c0
+        && id1 != 0
+        && id1.is_multiple_of(2)
+        && !(seen_len >= 1 && id1 == 2)
+        && !(seen_len >= 2 && id1 == 4)
+    {
+        assert_eq!(step, AssignStep::AbortStream);
+    }
+    if active_len >= max_contexts && !matches!(step, AssignStep::AbortStream) {
+        assert!(matches!(step, AssignStep::RejectCapacityOrFamily(_)));
+    }
+
+    let (close_outcome, close_idx) = evaluate_close(&seen_buf[..seen_len], id1);
+    if id1 == 0 || !id1.is_multiple_of(2) {
+        assert_eq!(close_outcome, CloseOutcome::AbortStream);
+        assert!(close_idx.is_none());
+    } else if seen_len >= 1 && id1 == 2 {
+        assert_eq!(close_outcome, CloseOutcome::Closed);
+        assert_eq!(close_idx, Some(0));
+    } else if seen_len >= 2 && id1 == 4 {
+        assert_eq!(close_outcome, CloseOutcome::AlreadyClosed);
+        assert_eq!(close_idx, Some(1));
+    } else {
+        assert_eq!(close_outcome, CloseOutcome::AbortStream);
+    }
+
+    // Phase 2: zero-heap egress/ingress evaluation over bounded active slice.
+    let active = [
+        ContextEntry {
+            id: 2,
+            kind: ActiveContext::Uncompressed,
+        },
+        ContextEntry {
+            id: 4,
+            kind: ActiveContext::Compressed(peer_b),
+        },
+        ContextEntry {
+            id: 6,
+            kind: ActiveContext::Compressed(peer_v6),
+        },
+    ];
+    let cid = match kani::any::<u8>() % 5 {
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        3 => 6,
+        _ => 8,
+    };
+    let payload_len: usize = kani::any();
+    let max_udp_payload: usize = kani::any();
+    kani::assume(payload_len <= 8 && max_udp_payload <= 8);
+    let buf = [0u8; 8];
+    let policy_ok: bool = kani::any();
+    let family_ok: bool = kani::any();
+    let is_mapped: bool = kani::any();
+    let raw_peer = if is_mapped {
+        SocketAddr::V6(SocketAddrV6::new(mapped_v6, 5000, 0, 0))
+    } else {
+        peer_b
+    };
+
+    let dec_egress = resolve_egress_in(
+        initial_c0,
+        &active,
+        cid,
+        &buf[..payload_len],
+        max_udp_payload,
+        |data| Some((raw_peer, data)),
+        |_| policy_ok,
+        |_| family_ok,
+    );
+    if cid == 0 && !has_c0 {
+        assert_eq!(dec_egress, EgressDecision::AbortStream);
+    } else if cid == 8 {
+        assert_eq!(dec_egress, EgressDecision::DropUnknownContext);
+    } else if payload_len > max_udp_payload {
+        assert_eq!(dec_egress, EgressDecision::AbortStream);
+    } else if cid == 2 && is_mapped {
+        assert_eq!(dec_egress, EgressDecision::DropPolicy);
+    } else if !policy_ok || !family_ok {
+        assert_eq!(dec_egress, EgressDecision::DropPolicy);
+    } else if let EgressDecision::Forward { peer, udp_payload } = dec_egress {
+        assert!(is_valid_unicast_udp_peer(peer));
+        assert!(udp_payload.len() <= max_udp_payload);
+    }
+
+    let ingress_peer = match kani::any::<u8>() % 3 {
+        0 => peer_a,
+        1 => peer_b,
+        _ => peer_v6,
+    };
+    let ing = resolve_ingress_in(initial_c0, &active, ingress_peer, |_| policy_ok);
+    if !policy_ok {
+        assert_eq!(ing, IngressDecision::DropPolicy);
+    } else if has_c0 && ingress_peer == peer_a {
+        assert_eq!(ing, IngressDecision::ForwardCompressed { context_id: 0 });
+    } else if ingress_peer == peer_b {
+        assert_eq!(ing, IngressDecision::ForwardCompressed { context_id: 4 });
+    } else if ingress_peer == peer_v6 {
+        assert_eq!(ing, IngressDecision::ForwardCompressed { context_id: 6 });
+    } else {
+        assert_eq!(
+            ing,
+            IngressDecision::ForwardUncompressed {
+                context_id: 2,
+                peer: ingress_peer,
+            }
+        );
+    }
 }

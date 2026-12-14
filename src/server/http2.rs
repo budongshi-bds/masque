@@ -14,6 +14,7 @@ mod request;
 mod support;
 mod tcp;
 mod udp;
+mod udp_bind;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -160,6 +161,7 @@ impl Http2Listener {
 
                     let context = ConnectionContext {
                         resolver: self.shared.resolver.connection(),
+                        listen_addr: self.listen_addr,
                         acceptor: Arc::clone(&self.acceptor),
                         config: Arc::clone(&self.config),
                         shared: Arc::clone(&self.shared),
@@ -201,6 +203,7 @@ impl Http2Listener {
 #[derive(Clone)]
 struct ConnectionContext {
     resolver: TargetResolver,
+    listen_addr: SocketAddr,
     acceptor: Arc<SslAcceptor>,
     config: Arc<ServerConfig>,
     shared: Arc<Shared>,

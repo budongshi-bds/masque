@@ -10,14 +10,19 @@ use crate::account::ProxyProtocol;
 use crate::config::ServerConfig;
 use crate::policy::TargetPolicy;
 use crate::tunnel::ip_scope::ConnectIpScope;
+use crate::tunnel::udp_bind::{UdpRequestMode, classify_wire_udp_request};
 use crate::uri::{self, TcpTarget, UdpTarget};
+use crate::wire_udp_bind::parse_sf_boolean_headers;
 
 pub(super) const CAPSULE_PROTOCOL: HeaderName = HeaderName::from_static("capsule-protocol");
+pub(super) const CONNECT_UDP_BIND: HeaderName = HeaderName::from_static("connect-udp-bind");
+pub(super) const PROXY_PUBLIC_ADDRESS: HeaderName = HeaderName::from_static("proxy-public-address");
 const LEGACY_CONNECT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("cf-connect-proto");
 
 pub(super) enum RequestKind {
     Tcp(TcpTarget),
     Udp(UdpTarget),
+    UdpBind(UdpRequestMode),
     Ip(IpCapsuleMode, ConnectIpScope),
 }
 
@@ -112,15 +117,38 @@ pub(super) fn prepare(
         ConnectRequest::Tcp { authority } => uri::parse_connect_authority(&authority)
             .map(RequestKind::Tcp)
             .map_err(|_| StatusCode::BAD_REQUEST),
-        ConnectRequest::Udp { path } => {
-            if !uses_capsule_protocol(request) {
+        ConnectRequest::Udp { path, .. } => {
+            if !has_absolute_uri_shape(request) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            shared
-                .udp_template
-                .capture(&path)
-                .map(RequestKind::Udp)
-                .map_err(|_| StatusCode::BAD_REQUEST)
+            let capsule_protocol = parse_sf_boolean_headers(
+                request
+                    .headers()
+                    .get_all(&CAPSULE_PROTOCOL)
+                    .iter()
+                    .map(HeaderValue::as_bytes),
+            );
+            let connect_udp_bind = parse_sf_boolean_headers(
+                request
+                    .headers()
+                    .get_all(&CONNECT_UDP_BIND)
+                    .iter()
+                    .map(HeaderValue::as_bytes),
+            );
+            let mode = classify_wire_udp_request(
+                shared.udp_template.capture_request(&path),
+                connect_udp_bind,
+                capsule_protocol,
+                true,
+                shared.enable_udp_bind,
+            )
+            .map_err(|status| StatusCode::from_u16(status).expect("valid HTTP status"))?;
+            match mode {
+                UdpRequestMode::Connected(target) => Ok(RequestKind::Udp(target)),
+                bound @ (UdpRequestMode::BoundWildcard | UdpRequestMode::BoundTarget(_)) => {
+                    Ok(RequestKind::UdpBind(bound))
+                }
+            }
         }
         ConnectRequest::Ip {
             path,
@@ -152,12 +180,16 @@ pub(super) fn prepare(
     }
 }
 
-/// HTTP/2 Extended CONNECT has no native datagram frame, so both datagram
-/// protocols require the Capsule Protocol on a fully formed absolute URI.
-fn uses_capsule_protocol(request: &Request<h2::RecvStream>) -> bool {
+fn has_absolute_uri_shape(request: &Request<h2::RecvStream>) -> bool {
     request.uri().scheme().is_some()
         && request.uri().authority().is_some()
         && !request.uri().path().is_empty()
+}
+
+/// HTTP/2 Extended CONNECT has no native datagram frame, so both datagram
+/// protocols require the Capsule Protocol on a fully formed absolute URI.
+fn uses_capsule_protocol(request: &Request<h2::RecvStream>) -> bool {
+    has_absolute_uri_shape(request)
         && request.headers().get_all(&CAPSULE_PROTOCOL).iter().count() == 1
         && request.headers().get(&CAPSULE_PROTOCOL) == Some(&HeaderValue::from_static("?1"))
 }

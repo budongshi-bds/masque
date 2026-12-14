@@ -13,6 +13,10 @@ use crate::server::tun_dispatch::{
     flush_pending_tun_batches, relay_http2_tun_packet, stage_forwarded_tun_packet,
 };
 use crate::tunnel::udp::UdpTunnel;
+use crate::tunnel::udp_bind::state::{EgressDecision, IngressDecision};
+use crate::wire_udp_bind::{
+    decode_uncompressed_payload, encode_bound_datagram_payload, encoded_bound_datagram_payload_len,
+};
 
 #[inline]
 pub(crate) fn advance_datagram_payload(mut wire: Bytes, payload_offset: usize) -> Bytes {
@@ -208,6 +212,75 @@ impl Shard {
         }
     }
 
+    pub(super) fn relay_early_bound_udp_datagrams(
+        tunnel: &mut UdpTunnel,
+        early_datagrams: crate::tunnel::udp::EarlyUdpDatagrams,
+        metrics: &ShardMetrics,
+    ) {
+        let now = Instant::now();
+        for payload in early_datagrams.into_payloads() {
+            let _ = Self::relay_bound_udp_egress(tunnel, 0, &payload, now, metrics);
+        }
+    }
+
+    /// Forward one outbound `CONNECT-UDP Bind` datagram payload (after Context ID).
+    /// Returns `false` when the protocol state requires aborting the request stream.
+    pub(super) fn relay_bound_udp_egress(
+        tunnel: &mut UdpTunnel,
+        context_id: u64,
+        payload_after_context: &[u8],
+        now: Instant,
+        metrics: &ShardMetrics,
+    ) -> bool {
+        let Some(bound) = tunnel.bound.as_deref() else {
+            return true;
+        };
+        match bound.contexts.resolve_egress(
+            context_id,
+            payload_after_context,
+            capsules::MAX_UDP_PAYLOAD,
+            decode_uncompressed_payload,
+            |peer| bound.policy.is_allowed_socket(peer),
+            |is_v4| bound.supports_family(is_v4),
+        ) {
+            EgressDecision::Forward { peer, udp_payload } => {
+                tunnel.last_activity = now;
+                match bound.try_send_to(peer, udp_payload) {
+                    Ok(()) => {}
+                    Err(error) if crate::net::target_udp::is_message_too_large(&error) => {
+                        metrics.record_udp_target_send_oversize(1);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        debug!(stream_id = tunnel.stream_id, %peer, %error, "bound UDP send_to failed");
+                    }
+                }
+                true
+            }
+            EgressDecision::DropPolicy => {
+                metrics.record_udp_bind_policy_drop(1);
+                true
+            }
+            EgressDecision::DropMalformedPayload | EgressDecision::DropUnknownContext => true,
+            EgressDecision::AbortStream => false,
+        }
+    }
+
+    fn abort_bound_udp_stream(client: &mut ClientConnection, stream_id: u64, code: u64) {
+        client
+            .streams
+            .remove::<crate::tunnel::udp::PendingUdpTunnel>(&stream_id);
+        client.streams.remove::<UdpTunnel>(&stream_id);
+        client.remove_capsule_stream(stream_id);
+        client.request_datagrams.remove(&stream_id);
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Read, code);
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Write, code);
+    }
+
     /// Relay QUIC DATAGRAMs from clients to target UDP sockets and TUN device.
     ///
     /// A connection only has datagrams to hand over after receiving a packet,
@@ -292,7 +365,9 @@ impl Shard {
                 } else {
                     None
                 };
-                let Ok((0, context_len)) = masque_wire::varint::decode(&wire[header_len..]) else {
+                let Ok((context_id, context_len)) =
+                    masque_wire::varint::decode(&wire[header_len..])
+                else {
                     continue;
                 };
                 let payload_offset = header_len + context_len;
@@ -302,6 +377,31 @@ impl Shard {
                     use crate::connection::NativeDatagramRoute;
                     match route {
                         NativeDatagramRoute::Udp(row_index) => {
+                            let is_bound = client.streams.udp_at_mut(row_index).is_bound();
+                            if is_bound {
+                                let keep = {
+                                    let payload = &wire[payload_offset..];
+                                    let tunnel = client.streams.udp_at_mut(row_index);
+                                    Self::relay_bound_udp_egress(
+                                        tunnel,
+                                        context_id,
+                                        payload,
+                                        now,
+                                        &self.metrics,
+                                    )
+                                };
+                                if !keep {
+                                    Self::abort_bound_udp_stream(
+                                        client,
+                                        stream_id,
+                                        datagram::H3_DATAGRAM_ERROR,
+                                    );
+                                }
+                                continue;
+                            }
+                            if context_id != 0 {
+                                continue;
+                            }
                             let tunnel = client.streams.udp_at_mut(row_index);
                             if !tunnel.in_flush_list {
                                 tunnel.in_flush_list = true;
@@ -317,6 +417,9 @@ impl Shard {
                             continue;
                         }
                         NativeDatagramRoute::Ip(row_index) => {
+                            if context_id != 0 {
+                                continue;
+                            }
                             let outcome = {
                                 let payload = &wire[payload_offset..];
                                 let tunnel = client.streams.ip_at_mut(row_index);
@@ -367,6 +470,26 @@ impl Shard {
                     // as a batch once the connection's queue is drained, so a
                     // client burst costs one syscall rather than one per datagram.
                     if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
+                        if tunnel.is_bound() {
+                            let keep = Self::relay_bound_udp_egress(
+                                tunnel,
+                                context_id,
+                                &wire[payload_offset..],
+                                now,
+                                &self.metrics,
+                            );
+                            if !keep {
+                                Self::abort_bound_udp_stream(
+                                    client,
+                                    stream_id,
+                                    quiche::h3::WireErrorCode::MessageError as u64,
+                                );
+                            }
+                            continue;
+                        }
+                        if context_id != 0 {
+                            continue;
+                        }
                         if !tunnel.in_flush_list {
                             tunnel.in_flush_list = true;
                             staged_udp_tunnels.push(stream_id);
@@ -382,6 +505,9 @@ impl Shard {
                         continue;
                     }
 
+                    if context_id != 0 {
+                        continue;
+                    }
                     // Check IP tunnels — validate source and destination before TUN.
                     let outcome = {
                         let payload = &wire[payload_offset..];
@@ -431,6 +557,23 @@ impl Shard {
                 }
 
                 let payload = &wire[payload_offset..];
+                if client
+                    .streams
+                    .get::<crate::tunnel::udp::PendingUdpTunnel>(&stream_id)
+                    .is_some_and(crate::tunnel::udp::PendingUdpTunnel::is_bound_wildcard)
+                {
+                    if context_id == 0 {
+                        Self::abort_bound_udp_stream(
+                            client,
+                            stream_id,
+                            datagram::H3_DATAGRAM_ERROR,
+                        );
+                    }
+                    continue;
+                }
+                if context_id != 0 {
+                    continue;
+                }
                 match client.buffer_early_udp_datagram(stream_id, payload) {
                     EarlyUdpDatagramResult::Buffered => {
                         debug!(
@@ -560,7 +703,9 @@ impl Shard {
                 } else {
                     None
                 };
-                let Ok((0, context_len)) = masque_wire::varint::decode(&wire[header_len..]) else {
+                let Ok((context_id, context_len)) =
+                    masque_wire::varint::decode(&wire[header_len..])
+                else {
                     continue;
                 };
                 let payload_offset = header_len + context_len;
@@ -569,6 +714,31 @@ impl Shard {
                     use crate::connection::NativeDatagramRoute;
                     match route {
                         NativeDatagramRoute::Udp(row_index) => {
+                            let is_bound = client.streams.udp_at_mut(row_index).is_bound();
+                            if is_bound {
+                                let keep = {
+                                    let payload = &wire[payload_offset..];
+                                    let tunnel = client.streams.udp_at_mut(row_index);
+                                    Self::relay_bound_udp_egress(
+                                        tunnel,
+                                        context_id,
+                                        payload,
+                                        now,
+                                        &self.metrics,
+                                    )
+                                };
+                                if !keep {
+                                    Self::abort_bound_udp_stream(
+                                        client,
+                                        stream_id,
+                                        datagram::H3_DATAGRAM_ERROR,
+                                    );
+                                }
+                                continue;
+                            }
+                            if context_id != 0 {
+                                continue;
+                            }
                             let tunnel = client.streams.udp_at_mut(row_index);
                             if !tunnel.in_flush_list {
                                 tunnel.in_flush_list = true;
@@ -591,6 +761,9 @@ impl Shard {
                             continue;
                         }
                         NativeDatagramRoute::Ip(row_index) => {
+                            if context_id != 0 {
+                                continue;
+                            }
                             let outcome = {
                                 let payload = &wire[payload_offset..];
                                 let tunnel = client.streams.ip_at_mut(row_index);
@@ -638,6 +811,26 @@ impl Shard {
                     }
                 } else {
                     if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id) {
+                        if tunnel.is_bound() {
+                            let keep = Self::relay_bound_udp_egress(
+                                tunnel,
+                                context_id,
+                                &wire[payload_offset..],
+                                now,
+                                &self.metrics,
+                            );
+                            if !keep {
+                                Self::abort_bound_udp_stream(
+                                    client,
+                                    stream_id,
+                                    quiche::h3::WireErrorCode::MessageError as u64,
+                                );
+                            }
+                            continue;
+                        }
+                        if context_id != 0 {
+                            continue;
+                        }
                         if !tunnel.in_flush_list {
                             tunnel.in_flush_list = true;
                             staged_udp_tunnels.push(stream_id);
@@ -657,6 +850,9 @@ impl Shard {
                         continue;
                     }
 
+                    if context_id != 0 {
+                        continue;
+                    }
                     let outcome = {
                         let payload = &wire[payload_offset..];
                         client
@@ -705,7 +901,23 @@ impl Shard {
                 }
 
                 let payload = &wire[payload_offset..];
-
+                if client
+                    .streams
+                    .get::<crate::tunnel::udp::PendingUdpTunnel>(&stream_id)
+                    .is_some_and(crate::tunnel::udp::PendingUdpTunnel::is_bound_wildcard)
+                {
+                    if context_id == 0 {
+                        Self::abort_bound_udp_stream(
+                            client,
+                            stream_id,
+                            datagram::H3_DATAGRAM_ERROR,
+                        );
+                    }
+                    continue;
+                }
+                if context_id != 0 {
+                    continue;
+                }
                 match client.buffer_early_udp_datagram(stream_id, payload) {
                     EarlyUdpDatagramResult::Buffered => {
                         debug!(
@@ -787,54 +999,167 @@ impl Shard {
                 let native = client.native_datagrams();
                 let max_migrated_dgram = client.migrated_max_dgram_payload(discover_pmtu);
                 if let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&batch.stream_id) {
-                    self.dirty.mark(batch.connection_index);
-                    let datagrams = match batch.datagrams {
-                        Ok(datagrams) => datagrams,
+                    let response_payload = match batch.payload {
+                        Ok(payload) => payload,
                         Err(error) => {
+                            self.dirty.mark(batch.connection_index);
                             debug!(stream_id = batch.stream_id, %error, "target recv failed");
                             Self::reset_udp_stream(client, batch.stream_id);
                             continue;
                         }
                     };
-                    tunnel.last_activity = now;
-
-                    let datagram_count = datagrams.len();
-                    delivered_datagrams = delivered_datagrams.saturating_add(datagram_count);
-                    let mut oversize = 0;
-                    for (index, datagram) in datagrams.into_packets().enumerate() {
-                        if !native {
-                            if let Ok(decoded) = datagram::decode_ref(&datagram)
-                                && !client.queue_datagram_capsule(batch.stream_id, decoded.payload)
-                            {
-                                self.metrics.record_datagram_queue_drop(1);
+                    match response_payload {
+                        crate::server::udp_response::UdpResponsePayload::Connected(datagrams) => {
+                            self.dirty.mark(batch.connection_index);
+                            tunnel.last_activity = now;
+                            let datagram_count = datagrams.len();
+                            delivered_datagrams =
+                                delivered_datagrams.saturating_add(datagram_count);
+                            let mut oversize = 0;
+                            for (index, datagram) in datagrams.into_packets().enumerate() {
+                                if !native {
+                                    if let Ok(decoded) = datagram::decode_ref(&datagram)
+                                        && !client.queue_datagram_capsule(
+                                            batch.stream_id,
+                                            decoded.payload,
+                                        )
+                                    {
+                                        self.metrics.record_datagram_queue_drop(1);
+                                    }
+                                    continue;
+                                }
+                                if max_migrated_dgram.is_some_and(|cap| datagram.len() > cap) {
+                                    oversize += 1;
+                                    continue;
+                                }
+                                match client.quic.dgram_send_buf(datagram) {
+                                    Ok(()) => {}
+                                    // The send queue is full: stop draining and let the
+                                    // flush at the end of the loop make room.
+                                    Err(quiche::Error::Done) => {
+                                        queue_full = true;
+                                        self.metrics
+                                            .record_datagram_queue_drop(datagram_count - index);
+                                        break;
+                                    }
+                                    Err(quiche::Error::BufferTooShort) => oversize += 1,
+                                    Err(e) => {
+                                        debug!(
+                                            stream_id = batch.stream_id,
+                                            %e,
+                                            "dgram_send failed"
+                                        );
+                                    }
+                                }
                             }
-                            continue;
+                            self.metrics.record_udp_quic_oversize(oversize);
                         }
-                        if max_migrated_dgram.is_some_and(|cap| datagram.len() > cap) {
-                            oversize += 1;
-                            continue;
-                        }
-                        match client.quic.dgram_send_buf(datagram) {
-                            Ok(()) => {}
-                            // The send queue is full: stop draining and let the
-                            // flush at the end of the loop make room.
-                            Err(quiche::Error::Done) => {
-                                queue_full = true;
-                                self.metrics
-                                    .record_datagram_queue_drop(datagram_count - index);
+                        crate::server::udp_response::UdpResponsePayload::Bound {
+                            peer,
+                            payload,
+                        } => {
+                            let decision = {
+                                let Some(bound) = tunnel.bound.as_deref() else {
+                                    continue;
+                                };
+                                bound
+                                    .contexts
+                                    .resolve_ingress(peer, |p| bound.policy.is_allowed_socket(p))
+                            };
+                            let (context_id, uncompressed_peer) = match decision {
+                                IngressDecision::ForwardCompressed { context_id } => {
+                                    (context_id, None)
+                                }
+                                IngressDecision::ForwardUncompressed { context_id, peer } => {
+                                    (context_id, Some(peer))
+                                }
+                                IngressDecision::DropPolicy => {
+                                    self.metrics.record_udp_bind_policy_drop(1);
+                                    continue;
+                                }
+                                IngressDecision::DropNoContext => {
+                                    self.metrics.record_udp_bind_no_context_drop(1);
+                                    continue;
+                                }
+                            };
+                            self.dirty.mark(batch.connection_index);
+                            tunnel.last_activity = now;
+                            delivered_datagrams = delivered_datagrams.saturating_add(1);
+                            if !native {
+                                if payload.len() > capsules::MAX_UDP_PAYLOAD {
+                                    self.metrics.record_udp_target_oversize(1);
+                                    continue;
+                                }
+                                if !client.queue_bound_datagram_capsule(
+                                    batch.stream_id,
+                                    context_id,
+                                    uncompressed_peer,
+                                    &payload,
+                                ) {
+                                    self.metrics.record_datagram_queue_drop(1);
+                                }
+                                continue;
+                            }
+                            if client.quic.is_dgram_send_queue_full() {
+                                self.metrics.record_datagram_queue_drop(1);
                                 break;
                             }
-                            Err(quiche::Error::BufferTooShort) => oversize += 1,
-                            Err(e) => {
-                                debug!(
-                                    stream_id = batch.stream_id,
-                                    %e,
-                                    "dgram_send failed"
-                                );
+                            let Ok(qsid_len) =
+                                masque_wire::varint::encoded_len(batch.stream_id / 4)
+                            else {
+                                continue;
+                            };
+                            let Some(bound_len) = encoded_bound_datagram_payload_len(
+                                context_id,
+                                uncompressed_peer,
+                                payload.len(),
+                            ) else {
+                                self.metrics.record_udp_quic_oversize(1);
+                                continue;
+                            };
+                            let total_len = qsid_len + bound_len;
+                            if max_migrated_dgram.is_some_and(|cap| total_len > cap)
+                                || client
+                                    .quic
+                                    .dgram_max_writable_len()
+                                    .is_some_and(|max| total_len > max)
+                            {
+                                self.metrics.record_udp_quic_oversize(1);
+                                continue;
+                            }
+                            let mut wire = bytes::BytesMut::with_capacity(total_len);
+                            let _ =
+                                masque_wire::varint::encode_to_buf(batch.stream_id / 4, &mut wire);
+                            if encode_bound_datagram_payload(
+                                context_id,
+                                uncompressed_peer,
+                                &payload,
+                                &mut wire,
+                            )
+                            .is_err()
+                            {
+                                self.metrics.record_udp_quic_oversize(1);
+                                continue;
+                            }
+                            match client.quic.dgram_send_buf(wire.freeze()) {
+                                Ok(()) => {}
+                                Err(quiche::Error::Done) => {
+                                    self.metrics.record_datagram_queue_drop(1);
+                                    break;
+                                }
+                                Err(quiche::Error::BufferTooShort) => {
+                                    self.metrics.record_udp_quic_oversize(1);
+                                }
+                                Err(e) => {
+                                    debug!(
+                                        stream_id = batch.stream_id,
+                                        %e,
+                                        "dgram_send failed"
+                                    );
+                                }
                             }
                         }
                     }
-                    self.metrics.record_udp_quic_oversize(oversize);
                 }
             }
 

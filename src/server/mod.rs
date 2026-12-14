@@ -517,6 +517,7 @@ impl Server {
         let shared = Arc::new(Shared {
             loaded_config,
             udp_template: crate::uri::ConnectUdpTemplate::new(&config.udp_proxy.uri_template),
+            enable_udp_bind: config.udp_proxy.enable_bind,
             ip_template: (config.ip_proxy.enabled
                 && config
                     .ip_proxy
@@ -1194,6 +1195,7 @@ pub(crate) fn runtime_tls_fingerprints(
 struct Shared {
     loaded_config: Arc<crate::runtime_status::LoadedConfig>,
     udp_template: crate::uri::ConnectUdpTemplate,
+    enable_udp_bind: bool,
     ip_template: Option<crate::uri::ConnectIpTemplate>,
     /// Immutable destination ACL, shared by both CONNECT-IP transports.
     ip_policy: TargetPolicy,

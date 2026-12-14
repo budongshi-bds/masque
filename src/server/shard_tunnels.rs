@@ -7,15 +7,16 @@ use crate::connection::streams::PendingIpResponse;
 use crate::server::tun_dispatch::{
     IpLeaseError, lease_ip_addresses_for_scope, prepare_ip_setup_capsules,
 };
-use crate::server::udp_response::UdpDatagrams;
+use crate::server::udp_response::{UdpDatagrams, UdpResponsePayload};
 use crate::tunnel::ip::IpTunnel;
 use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::tunnel::target::TargetSetupFailure;
 use crate::tunnel::tcp::{PendingTcpTunnel, TcpTunnel, spawn_tcp_connect};
 use crate::tunnel::udp::{
-    ConnectedUdpTarget, Http3TokioUdpTarget, PendingUdpTunnel, PreparedHttp3Udp,
+    Http3TokioUdpTarget, PendingUdpTunnel, PreparedHttp3Udp, PreparedUdpSetup, UdpSetupResult,
+    UdpTunnel, spawn_udp_setup,
 };
-use crate::tunnel::udp::{UdpTunnel, spawn_udp_setup};
+use crate::tunnel::udp_bind::{BoundUdpConfig, BoundUdpTunnelState};
 
 const TCP_UPLOAD_SCRATCH_SIZE: usize = 16 * 1024;
 const TCP_UPLOAD_POOL_SLOTS: usize = 32;
@@ -345,7 +346,12 @@ impl Shard {
         // per tunnel.
         let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
         let enable_target_udp_gso = self.config.udp_proxy.enable_udp_gso;
-        for (stream_id, target, _header, basic_account) in pending_udp_setups {
+        let bound_config = BoundUdpConfig {
+            listener_ip: self.listen_addr.ip(),
+            public_addresses: self.config.udp_proxy.bind_public_addresses.clone(),
+            max_contexts: self.config.udp_proxy.bind_max_contexts,
+        };
+        for (stream_id, mode, _header, basic_account) in pending_udp_setups {
             if !client.streams.get::<PendingUdpTunnel>(&stream_id).is_some() {
                 continue;
             }
@@ -401,7 +407,8 @@ impl Shard {
             let setup_task = spawn_udp_setup(
                 conn_idx,
                 stream_id,
-                target,
+                mode,
+                bound_config.clone(),
                 udp_policy,
                 Duration::from_secs(self.config.udp_proxy.connect_timeout_secs),
                 enable_target_udp_gso,
@@ -1139,11 +1146,35 @@ impl Shard {
         ready: PreparedHttp3Udp,
     ) -> Option<(PendingUdpTunnel, PreparedHttp3Udp)> {
         let h3 = client.h3.as_mut()?;
-        let headers = [
-            quiche::h3::Header::new(b":status", b"200"),
-            quiche::h3::Header::new(b"capsule-protocol", b"?1"),
-        ];
-        if let Err(error) = h3.send_response(&mut client.quic, stream_id, &headers, false) {
+        let result = match &ready {
+            PreparedHttp3Udp::Bound(bound) => {
+                let public_addrs =
+                    crate::wire_udp_bind::format_proxy_public_address(&bound.public_addresses);
+                let headers = [
+                    quiche::h3::Header::new(b":status", b"200"),
+                    quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+                    quiche::h3::Header::new(b"connect-udp-bind", b"?1"),
+                    quiche::h3::Header::new(b"proxy-public-address", public_addrs.as_bytes()),
+                ];
+                h3.send_response(&mut client.quic, stream_id, &headers, false)
+            }
+            PreparedHttp3Udp::Tokio(_) => {
+                let headers = [
+                    quiche::h3::Header::new(b":status", b"200"),
+                    quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+                ];
+                h3.send_response(&mut client.quic, stream_id, &headers, false)
+            }
+            #[cfg(target_os = "linux")]
+            PreparedHttp3Udp::Uring(_) => {
+                let headers = [
+                    quiche::h3::Header::new(b":status", b"200"),
+                    quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+                ];
+                h3.send_response(&mut client.quic, stream_id, &headers, false)
+            }
+        };
+        if let Err(error) = result {
             if matches!(
                 error,
                 quiche::h3::Error::StreamBlocked | quiche::h3::Error::Done
@@ -1162,10 +1193,10 @@ impl Shard {
         client: &mut ClientConnection,
         stream_id: u64,
         pending: PendingUdpTunnel,
-        result: Result<ConnectedUdpTarget, TargetSetupFailure>,
+        result: Result<PreparedUdpSetup, TargetSetupFailure>,
         include_proxy_status: bool,
         has_auth: bool,
-        prepare: impl FnOnce(ConnectedUdpTarget) -> std::io::Result<PreparedHttp3Udp>,
+        prepare: impl FnOnce(PreparedUdpSetup) -> std::io::Result<PreparedHttp3Udp>,
     ) -> Option<(PendingUdpTunnel, PreparedHttp3Udp)> {
         let prepared = match result {
             Ok(prepared) => prepared,
@@ -1241,13 +1272,16 @@ impl Shard {
             result,
             include_proxy_status,
             has_auth,
-            |connected| {
-                #[cfg(target_os = "linux")]
-                if use_uring {
-                    return Ok(PreparedHttp3Udp::Uring(connected));
+            |prepared| match prepared {
+                PreparedUdpSetup::Connected(connected) => {
+                    #[cfg(target_os = "linux")]
+                    if use_uring {
+                        return Ok(PreparedHttp3Udp::Uring(connected));
+                    }
+                    let _ = use_uring;
+                    connected.into_http3().map(PreparedHttp3Udp::Tokio)
                 }
-                let _ = use_uring;
-                connected.into_http3().map(PreparedHttp3Udp::Tokio)
+                PreparedUdpSetup::Bound(bound) => bound.into_http3().map(PreparedHttp3Udp::Bound),
             },
         ) else {
             return;
@@ -1296,6 +1330,7 @@ impl Shard {
         let account_guard = pending.account_guard.take();
         drop(pending);
         let capsule_transport = !client.native_datagrams();
+        let is_bound = matches!(ready, PreparedHttp3Udp::Bound(_));
 
         let (mut tunnel, target_addr, target_udp_gso) = match ready {
             #[cfg(target_os = "linux")]
@@ -1363,8 +1398,8 @@ impl Shard {
                                 .send(UdpResponse {
                                     connection_index,
                                     stream_id,
-                                    datagrams: Ok(UdpDatagrams::single(
-                                        header.encode_bytes(&buffer[..len]),
+                                    payload: Ok(UdpResponsePayload::Connected(
+                                        UdpDatagrams::single(header.encode_bytes(&buffer[..len])),
                                     )),
                                 })
                                 .await
@@ -1416,7 +1451,7 @@ impl Shard {
                             .send(UdpResponse {
                                 connection_index,
                                 stream_id,
-                                datagrams: Ok(datagrams),
+                                payload: Ok(UdpResponsePayload::Connected(datagrams)),
                             })
                             .await
                             .is_err()
@@ -1435,20 +1470,99 @@ impl Shard {
                 );
                 (tunnel, target_addr, target_udp_gso)
             }
+            PreparedHttp3Udp::Bound(bound) => {
+                let recv_limit = if capsule_transport {
+                    capsules::MAX_UDP_PAYLOAD
+                } else {
+                    max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE)
+                };
+                let send_v4 = bound.send_v4.map(Arc::new);
+                let send_v6 = bound.send_v6.map(Arc::new);
+                let mut recv_tasks = Vec::new();
+                for recv_socket in [bound.recv_v4, bound.recv_v6].into_iter().flatten() {
+                    let tx = response_tx.clone();
+                    let task_metrics = Arc::clone(metrics);
+                    let policy = bound.policy.clone();
+                    recv_tasks.push(tokio::spawn(async move {
+                        let mut buffer = vec![0u8; recv_limit + 1];
+                        loop {
+                            let (len, raw_peer) = match recv_socket.recv_from(&mut buffer).await {
+                                Ok(received) => received,
+                                #[cfg(target_os = "linux")]
+                                Err(error)
+                                    if crate::net::target_udp::is_message_too_large(&error) =>
+                                {
+                                    continue;
+                                }
+                                Err(error) => {
+                                    report_udp_receive_error(
+                                        &tx,
+                                        connection_index,
+                                        stream_id,
+                                        error,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
+                            if len > recv_limit {
+                                task_metrics.record_udp_target_oversize(1);
+                                continue;
+                            }
+                            let peer =
+                                crate::tunnel::udp_bind::state::canonical_socket_addr(raw_peer);
+                            if !crate::tunnel::udp_bind::state::is_valid_unicast_udp_peer(peer)
+                                || !policy.is_allowed_socket(peer)
+                            {
+                                task_metrics.record_udp_bind_policy_drop(1);
+                                continue;
+                            }
+                            if tx
+                                .send(UdpResponse {
+                                    connection_index,
+                                    stream_id,
+                                    payload: Ok(UdpResponsePayload::Bound {
+                                        peer,
+                                        payload: bytes::Bytes::copy_from_slice(&buffer[..len]),
+                                    }),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }));
+                }
+                let state = BoundUdpTunnelState::new(
+                    send_v4,
+                    send_v6,
+                    recv_tasks,
+                    bound.policy,
+                    bound.initial_context_zero,
+                    bound.max_contexts,
+                );
+                let tunnel = UdpTunnel::from_bound(stream_id, state);
+                let target_addr = tunnel.target_addr;
+                (tunnel, target_addr, false)
+            }
         };
         tunnel.basic_account = basic_account;
         tunnel.account_guard = account_guard;
         info!(
             stream_id,
             target = %target_addr,
+            bound = is_bound,
             udp_gso = target_udp_gso,
             "UDP tunnel established"
         );
         client.streams.insert(stream_id, tunnel);
-        client.capsule_streams.insert(
-            stream_id,
-            capsules::CapsuleStream::new_udp(capsules::MAX_UDP_PAYLOAD, early_datagrams),
-        );
+        let capsule_stream = if is_bound {
+            capsules::CapsuleStream::new_udp_bind(capsules::MAX_UDP_PAYLOAD, early_datagrams)
+        } else {
+            capsules::CapsuleStream::new_udp(capsules::MAX_UDP_PAYLOAD, early_datagrams)
+        };
+        client.capsule_streams.insert(stream_id, capsule_stream);
         // Also run for HEADERS+FIN: there may be no future Data/Finished event
         // after async authentication/setup or a blocked 200 response.
         client.capsule_readable.insert(stream_id);
@@ -2057,7 +2171,7 @@ async fn report_udp_receive_error(
         .send(UdpResponse {
             connection_index,
             stream_id,
-            datagrams: Err(error),
+            payload: Err(error),
         })
         .await;
 }
@@ -2070,7 +2184,9 @@ mod udp_receive_tests {
         UdpResponse {
             connection_index: 7,
             stream_id: 4,
-            datagrams: Ok(UdpDatagrams::single(bytes::Bytes::from_static(&[0]))),
+            payload: Ok(UdpResponsePayload::Connected(UdpDatagrams::single(
+                bytes::Bytes::from_static(&[0]),
+            ))),
         }
     }
 
@@ -2085,7 +2201,7 @@ mod udp_receive_tests {
         });
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
-        assert!(rx.recv().await.unwrap().datagrams.is_ok());
+        assert!(rx.recv().await.unwrap().payload.is_ok());
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
@@ -2094,7 +2210,7 @@ mod udp_receive_tests {
         assert_eq!(failed.connection_index, 7);
         assert_eq!(failed.stream_id, 4);
         assert_eq!(
-            failed.datagrams.unwrap_err().kind(),
+            failed.payload.unwrap_err().kind(),
             std::io::ErrorKind::ConnectionRefused
         );
         assert!(rx.recv().await.is_none());
@@ -2119,7 +2235,7 @@ mod udp_receive_tests {
         drop(tunnel);
         tokio::task::yield_now().await;
         assert!(abort.is_finished());
-        assert!(rx.recv().await.unwrap().datagrams.is_ok());
+        assert!(rx.recv().await.unwrap().payload.is_ok());
         assert!(rx.recv().await.is_none());
     }
 
@@ -2262,7 +2378,7 @@ mod udp_receive_tests {
             &mut client,
             stream_id,
             pending,
-            Ok(connected),
+            Ok(PreparedUdpSetup::Connected(connected)),
             false,
             false,
             |_| Err(std::io::Error::other("injected socket clone failure")),
@@ -2356,10 +2472,13 @@ mod udp_receive_tests {
             &mut client,
             udp_id,
             pending,
-            Ok(connected),
+            Ok(PreparedUdpSetup::Connected(connected)),
             false,
             false,
-            |c| {
+            |prepared| {
+                let PreparedUdpSetup::Connected(c) = prepared else {
+                    panic!("expected connected setup");
+                };
                 prepare_calls.fetch_add(1, Ordering::Relaxed);
                 c.into_http3().map(PreparedHttp3Udp::Tokio)
             },

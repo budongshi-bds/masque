@@ -10,6 +10,7 @@
 | [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441) | HTTP/2 Extended CONNECT |
 | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and Capsule Protocol |
 | [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298) | CONNECT-UDP |
+| [draft-ietf-masque-connect-udp-listen](https://datatracker.ietf.org/doc/draft-ietf-masque-connect-udp-listen/) | CONNECT-UDP Bind (opt-in) |
 | [RFC 9484](https://www.rfc-editor.org/rfc/rfc9484) | CONNECT-IP |
 | [RFC 7617](https://www.rfc-editor.org/rfc/rfc7617) | Basic authentication syntax |
 
@@ -101,6 +102,14 @@ so this mode is for compatibility rather than maximum datagram performance.
 Capsules are decoded incrementally and oversized declarations are rejected
 before their values are buffered. Unknown capsule types are ignored. The same
 stream fallback carries CONNECT-IP packets over HTTP/2.
+
+### CONNECT-UDP Bind
+
+When `[udp_proxy].enable_bind = true` (opt-in, `false` by default), authenticated Extended CONNECT (`:protocol = connect-udp`) requests also support `CONNECT-UDP Bind` (`draft-ietf-masque-connect-udp-listen`) on both HTTP/3 (native QUIC DATAGRAM and stream capsules, Tokio and Linux `io_uring`) and HTTP/2:
+
+- **Wildcard `*/*` binding**: `{target_host}` and `{target_port}` both set to `*` require `Connect-UDP-Bind: ?1` and `Capsule-Protocol: ?1` (missing or malformed returns `400`; when `enable_bind = false`, `*/*` with `Connect-UDP-Bind: ?1` returns `501`). Partial wildcards (`*/443`, `host/*`) always return `400`. On success the server binds UDP sockets matching the eligible IPv4/IPv6 families and returns `200` with `Connect-UDP-Bind: ?1`, `Capsule-Protocol: ?1`, and `Proxy-Public-Address`. Context ID `0` is forbidden in `*/*` mode (`H3_DATAGRAM_ERROR` / HTTP/2 `PROTOCOL_ERROR`).
+- **Concrete target fallback and upgrade**: Requests targeting a concrete host/port with `Connect-UDP-Bind: ?1` enter bound mode with Context ID `0` compressed to the resolved peer when `enable_bind = true`, and gracefully fall back to plain RFC 9298 (omitting `Connect-UDP-Bind` and `Proxy-Public-Address`) when `enable_bind = false`.
+- **Compression context capsules**: Clients register contexts with even nonzero IDs using `COMPRESSION_ASSIGN` (`0x11`: IPv4, IPv6, or uncompressed) and close them unilaterally with `COMPRESSION_CLOSE` (`0x13`); the proxy responds with `COMPRESSION_ACK` (`0x12`) or rejects policy/capacity/family violations with `COMPRESSION_CLOSE`. Duplicate active targets, odd/zero client Context IDs, unsolicited client `COMPRESSION_ACK`, or reusing a previously closed Context ID resets the stream. Incoming packets prefer the matching compressed Context ID over an active uncompressed context, and inbound/outbound traffic enforces target CIDR/port ACLs and canonicalized unicast/mapped-IPv6 checks.
 
 ## CONNECT-IP
 
@@ -223,7 +232,7 @@ head-of-line block unrelated IP packets after loss.
 | `403` | Target rejected by policy or proxy type disabled |
 | `404` | Unsupported request, or missing, invalid, or unverified Basic credentials |
 | `429` / `503` | Per-connection or global setup capacity exhausted |
-| `501` | Unsupported CONNECT-IP scope (for example DNS hostname targets or explicit `ipproto = 0`) |
+| `501` | Unsupported CONNECT-IP scope (for example DNS hostname targets or explicit `ipproto = 0`), or `CONNECT-UDP Bind` `*/*` when `udp_proxy.enable_bind` is `false` |
 | `502` | DNS, target socket, or upstream TCP setup failed |
 
 Once a tunnel is established, relay errors normally reset that stream rather

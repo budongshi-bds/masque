@@ -13,6 +13,10 @@ pub(super) struct RequestHeaders<'a> {
     pub(super) authority: Option<&'a [u8]>,
     pub(super) basic_authorization: Option<&'a [u8]>,
     pub(super) duplicate_basic_authorization: bool,
+    pub(super) connect_udp_bind: Option<&'a [u8]>,
+    pub(super) duplicate_connect_udp_bind: bool,
+    pub(super) capsule_protocol: Option<&'a [u8]>,
+    pub(super) duplicate_capsule_protocol: bool,
 }
 
 impl<'a> RequestHeaders<'a> {
@@ -74,6 +78,14 @@ impl<'a> RequestHeaders<'a> {
                 {
                     request.duplicate_basic_authorization |=
                         request.basic_authorization.replace(value).is_some();
+                }
+                b"connect-udp-bind" => {
+                    request.duplicate_connect_udp_bind |=
+                        request.connect_udp_bind.replace(value).is_some();
+                }
+                b"capsule-protocol" => {
+                    request.duplicate_capsule_protocol |=
+                        request.capsule_protocol.replace(value).is_some();
                 }
                 _ => {}
             }

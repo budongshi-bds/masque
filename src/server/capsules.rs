@@ -7,13 +7,16 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::{Shard, Shared};
-use crate::capsule::CapsuleFrame;
 use crate::capsule::datagram::DatagramCapsules;
 use crate::capsule::decoder::DecodeError;
 use crate::capsule::ip::{AddressRequests, IpCapsules};
+use crate::capsule::udp_bind::{UdpBindCapsuleEvent, UdpBindCapsules};
+use crate::capsule::{self, CapsuleFrame};
 use crate::connection::{AwaitingAuth, ClientConnection};
 use crate::tunnel::udp::EarlyUdpDatagrams;
-use crate::{capsule, varint};
+use crate::tunnel::udp_bind::assign_input_from_wire;
+use crate::tunnel::udp_bind::state::{AssignOutcome, CloseOutcome};
+use crate::{varint, wire_udp_bind};
 
 const MAX_STREAM_SEND_BYTES: usize = 256 * 1024;
 const MAX_CONNECTION_SEND_BYTES: usize = 1024 * 1024;
@@ -27,6 +30,7 @@ const MAX_IP_CAPSULE_DECODE_PAYLOAD: usize = 64 * 1024;
 enum StreamDecoder {
     Datagram(DatagramCapsules),
     Ip(IpCapsules),
+    UdpBind(UdpBindCapsules),
 }
 
 impl StreamDecoder {
@@ -41,6 +45,7 @@ impl StreamDecoder {
                 decoder.decode_slices_with(data, |_, value| on_datagram(value))
             }
             Self::Ip(decoder) => decoder.decode_with(data, on_datagram, on_control),
+            Self::UdpBind(decoder) => decoder.decode_with(data, on_datagram, on_control),
         }
     }
 
@@ -48,6 +53,7 @@ impl StreamDecoder {
         match self {
             Self::Datagram(decoder) => decoder.is_partial(),
             Self::Ip(decoder) => decoder.is_partial(),
+            Self::UdpBind(decoder) => decoder.is_partial(),
         }
     }
 }
@@ -69,6 +75,16 @@ pub(crate) struct CapsuleStream {
 impl CapsuleStream {
     pub(super) fn new_udp(max_payload: usize, early_datagrams: EarlyUdpDatagrams) -> Self {
         Self {
+            early_udp_datagrams: Some(early_datagrams),
+            ..Self::new(max_payload)
+        }
+    }
+
+    pub(super) fn new_udp_bind(max_payload: usize, early_datagrams: EarlyUdpDatagrams) -> Self {
+        Self {
+            decoder: StreamDecoder::UdpBind(UdpBindCapsules::new(
+                max_payload + wire_udp_bind::MAX_BOUND_UDP_CONTEXT_HEADER_LEN,
+            )),
             early_udp_datagrams: Some(early_datagrams),
             ..Self::new(max_payload)
         }
@@ -153,6 +169,55 @@ impl ClientConnection {
         }
         let mut capsule = Vec::with_capacity(payload.len() + 17);
         capsule::encoder::encode_datagram_context_zero(payload, &mut capsule);
+        self.queue_capsule_bytes(stream_id, capsule)
+    }
+
+    pub(super) fn queue_bound_datagram_capsule(
+        &mut self,
+        stream_id: u64,
+        context_id: u64,
+        uncompressed_peer: Option<std::net::SocketAddr>,
+        payload: &[u8],
+    ) -> bool {
+        let Some(stream) = self.capsule_streams.get(&stream_id) else {
+            return false;
+        };
+        let Some(value_len) = wire_udp_bind::encoded_bound_datagram_payload_len(
+            context_id,
+            uncompressed_peer,
+            payload.len(),
+        ) else {
+            return false;
+        };
+        let Ok(len_varint) = varint::encoded_len(value_len as u64) else {
+            return false;
+        };
+        let capsule_len = 1 + len_varint + value_len;
+        // Reserve 8 packet slots per stream (16 per connection) for control replies.
+        const CONTROL_HEADROOM_STREAM: usize = 8;
+        const CONTROL_HEADROOM_CONN: usize = 16;
+        if stream.finished_at.is_some()
+            || self.capsule_send_bytes.saturating_add(capsule_len) > MAX_CONNECTION_SEND_BYTES
+            || stream.bytes.saturating_add(capsule_len) > MAX_STREAM_SEND_BYTES
+            || stream.send.len() >= MAX_STREAM_SEND_PACKETS.saturating_sub(CONTROL_HEADROOM_STREAM)
+            || self.capsule_send_packets
+                >= MAX_CONNECTION_SEND_PACKETS.saturating_sub(CONTROL_HEADROOM_CONN)
+        {
+            return false;
+        }
+        let mut capsule = Vec::with_capacity(capsule_len);
+        let _ = varint::encode_to_buf(capsule::CAPSULE_DATAGRAM, &mut capsule);
+        let _ = varint::encode_to_buf(value_len as u64, &mut capsule);
+        if wire_udp_bind::encode_bound_datagram_payload(
+            context_id,
+            uncompressed_peer,
+            payload,
+            &mut capsule,
+        )
+        .is_err()
+        {
+            return false;
+        }
         self.queue_capsule_bytes(stream_id, capsule)
     }
 
@@ -322,15 +387,24 @@ impl Shard {
                     }
                 };
                 let mut control_frames = Vec::new();
-                {
+                let mut bind_events: Vec<UdpBindCapsuleEvent> = Vec::new();
+                let is_udp_bind = {
                     let stream = client.capsule_streams.get_mut(&stream_id).unwrap();
                     let max_decode_payload = stream.max_decode_payload;
+                    let is_udp_bind = matches!(stream.decoder, StreamDecoder::UdpBind(_));
                     let received_capsules = &mut client.received_capsules;
                     let received_capsule_bytes = &mut client.received_capsule_bytes;
                     let metrics = &self.metrics;
-                    if stream
-                        .decoder
-                        .decode_with(
+                    let decode_res = if let StreamDecoder::UdpBind(decoder) = &mut stream.decoder {
+                        match decoder.decode(&input[..count]) {
+                            Ok(events) => {
+                                bind_events = events;
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        stream.decoder.decode_with(
                             &input[..count],
                             |payload| {
                                 let Ok((context, context_len)) = varint::decode(payload) else {
@@ -366,11 +440,132 @@ impl Shard {
                                 Ok(())
                             },
                         )
-                        .is_err()
-                    {
+                    };
+                    if decode_res.is_err() {
                         failed = true;
                         break;
                     }
+                    is_udp_bind
+                };
+                if is_udp_bind {
+                    let now = Instant::now();
+                    let mut reply_batch: Vec<u8> = Vec::new();
+                    for event in bind_events {
+                        match event {
+                            UdpBindCapsuleEvent::Datagram(raw) => {
+                                let Ok((context_id, context_len)) = varint::decode(&raw) else {
+                                    failed = true;
+                                    break;
+                                };
+                                let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id)
+                                else {
+                                    failed = true;
+                                    break;
+                                };
+                                if !Self::relay_bound_udp_egress(
+                                    tunnel,
+                                    context_id,
+                                    &raw[context_len..],
+                                    now,
+                                    &self.metrics,
+                                ) {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            UdpBindCapsuleEvent::Control(frame) => {
+                                let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id)
+                                else {
+                                    failed = true;
+                                    break;
+                                };
+                                let Some(bound) = tunnel.bound.as_deref_mut() else {
+                                    failed = true;
+                                    break;
+                                };
+                                match frame {
+                                    CapsuleFrame::CompressionAssign(assign) => {
+                                        let has_v4 = bound.supports_family(true);
+                                        let has_v6 = bound.supports_family(false);
+                                        let crate::tunnel::udp_bind::BoundUdpTunnelState {
+                                            policy,
+                                            contexts,
+                                            ..
+                                        } = bound;
+                                        let outcome = contexts.on_compression_assign(
+                                            assign_input_from_wire(assign),
+                                            |peer| policy.is_allowed_socket(peer),
+                                            |is_v4| if is_v4 { has_v4 } else { has_v6 },
+                                        );
+                                        match outcome {
+                                            AssignOutcome::Ack(id) => {
+                                                tunnel.last_activity = now;
+                                                capsule::encoder::encode_compression_ack(
+                                                    id,
+                                                    &mut reply_batch,
+                                                );
+                                            }
+                                            AssignOutcome::ClosePolicy(id) => {
+                                                tunnel.last_activity = now;
+                                                self.metrics.record_udp_bind_policy_drop(1);
+                                                capsule::encoder::encode_compression_close(
+                                                    id,
+                                                    &mut reply_batch,
+                                                );
+                                            }
+                                            AssignOutcome::CloseCapacityOrFamily(id) => {
+                                                tunnel.last_activity = now;
+                                                capsule::encoder::encode_compression_close(
+                                                    id,
+                                                    &mut reply_batch,
+                                                );
+                                            }
+                                            AssignOutcome::AbortStream => {
+                                                failed = true;
+                                            }
+                                        }
+                                        if !failed && reply_batch.len() >= 4096 {
+                                            let batch = std::mem::take(&mut reply_batch);
+                                            if !client.queue_capsule_bytes(stream_id, batch) {
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    CapsuleFrame::CompressionAck(id) => {
+                                        let _ = bound.contexts.on_compression_ack(id);
+                                        failed = true;
+                                        break;
+                                    }
+                                    CapsuleFrame::CompressionClose(id) => {
+                                        match bound.contexts.on_compression_close(id) {
+                                            CloseOutcome::AbortStream => {
+                                                failed = true;
+                                                break;
+                                            }
+                                            CloseOutcome::Closed | CloseOutcome::AlreadyClosed => {
+                                                tunnel.last_activity = now;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if failed {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !failed
+                        && !reply_batch.is_empty()
+                        && !client.queue_capsule_bytes(stream_id, reply_batch)
+                    {
+                        failed = true;
+                    }
+                    if failed {
+                        break;
+                    }
+                    continue;
                 }
                 for frame in control_frames {
                     let CapsuleFrame::AddressRequest(requests) = frame else {
@@ -438,7 +633,15 @@ impl Shard {
                     && let Some(early_datagrams) = early_datagrams
                     && let Some(tunnel) = client.streams.get_mut::<UdpTunnel>(&stream_id)
                 {
-                    Self::relay_early_udp_datagrams(tunnel, early_datagrams, &self.metrics);
+                    if tunnel.is_bound() {
+                        Self::relay_early_bound_udp_datagrams(
+                            tunnel,
+                            early_datagrams,
+                            &self.metrics,
+                        );
+                    } else {
+                        Self::relay_early_udp_datagrams(tunnel, early_datagrams, &self.metrics);
+                    }
                 }
             }
         }
@@ -461,8 +664,10 @@ impl Shard {
                     .capsule_streams
                     .get(&stream_id)
                     .is_some_and(|stream| {
-                        matches!(stream.decoder, StreamDecoder::Ip(_))
-                            && !stream.decoder.is_partial()
+                        matches!(
+                            stream.decoder,
+                            StreamDecoder::Ip(_) | StreamDecoder::UdpBind(_)
+                        ) && !stream.decoder.is_partial()
                             && !stream.send.is_empty()
                     })
                 {
@@ -508,7 +713,12 @@ impl Shard {
             // UDP is lossy: discard whole unsent capsules on FIN, but never
             // send them after a retried FIN. IP control output has already
             // drained before reaching this path.
-            if !client.streams.get::<IpTunnel>(&stream_id).is_some() {
+            if !client.streams.get::<IpTunnel>(&stream_id).is_some()
+                && !client
+                    .streams
+                    .get::<UdpTunnel>(&stream_id)
+                    .is_some_and(UdpTunnel::is_bound)
+            {
                 client.discard_capsule_output(stream_id);
             }
             if let Some(h3) = &mut client.h3

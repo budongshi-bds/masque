@@ -254,10 +254,48 @@ impl TargetPolicy {
 
     pub(crate) fn allows_any_v4(&self) -> bool {
         !self.effective_v4_ranges().is_empty()
+            && !self
+                .effective_ports
+                .as_ref()
+                .is_some_and(|ports| ports.is_empty())
     }
 
     pub(crate) fn allows_any_v6(&self) -> bool {
         !self.effective_v6_ranges().is_empty()
+            && !self
+                .effective_ports
+                .as_ref()
+                .is_some_and(|ports| ports.is_empty())
+    }
+
+    /// Whether any non-mapped native IPv6 address can pass this policy.
+    ///
+    /// Bound UDP sockets set `IPV6_V6ONLY = true` so IPv4 targets always route
+    /// via canonical IPv4; mapped `::ffff:0:0/96` ranges therefore do not imply
+    /// native IPv6 reachability.
+    pub(crate) fn allows_any_native_v6(&self) -> bool {
+        if self
+            .effective_ports
+            .as_ref()
+            .is_some_and(|ports| ports.is_empty())
+        {
+            return false;
+        }
+        let CompiledPolicy { allow, deny } = self.effective.as_ref();
+        let native_v6 = subtract_intervals(&allow.v6, &deny.v6);
+        let non_mapped = subtract_intervals(
+            &native_v6,
+            &[(
+                intervals::IPV4_MAPPED_V6_START,
+                intervals::IPV4_MAPPED_V6_END,
+            )],
+        );
+        !non_mapped.is_empty()
+    }
+
+    #[inline]
+    pub fn is_allowed_socket(&self, addr: std::net::SocketAddr) -> bool {
+        self.is_allowed(addr.ip()) && self.allows_port(addr.port())
     }
 }
 

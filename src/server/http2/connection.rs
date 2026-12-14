@@ -21,7 +21,7 @@ use super::super::MAX_PENDING_AUTH_PER_CONNECTION;
 use super::auth::{self, Authorization};
 use super::request::{self as request_handling, RequestKind};
 use super::support::{ConnectionMetricsGuard, send_error};
-use super::{ConnectionContext, DRAIN_TIMEOUT, HANDSHAKE_TIMEOUT, ip, tcp, udp};
+use super::{ConnectionContext, DRAIN_TIMEOUT, HANDSHAKE_TIMEOUT, ip, tcp, udp, udp_bind};
 use crate::account::{AccountKey, AccountPolicy};
 use crate::admission::SourceAdmission;
 use crate::auth::{BasicAccount, SharedBasicAuthenticator};
@@ -428,6 +428,18 @@ async fn handle_request(
                 udp::serve(
                     stream_id,
                     target,
+                    body,
+                    respond,
+                    context.clone(),
+                    effective_udp_policy,
+                    tunnel_slot,
+                )
+                .await
+            }
+            RequestKind::UdpBind(mode) => {
+                udp_bind::serve(
+                    stream_id,
+                    mode,
                     body,
                     respond,
                     context.clone(),

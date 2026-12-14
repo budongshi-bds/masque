@@ -16,6 +16,14 @@ pub struct UdpTarget {
     pub port: u16,
 }
 
+/// Parsed CONNECT-UDP URI request, distinguishing concrete targets from `*/*`
+/// bound UDP requests (`draft-ietf-masque-connect-udp-listen`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpRequestTarget {
+    Target(UdpTarget),
+    Wildcard,
+}
+
 /// A standard CONNECT target parsed from the `:authority` pseudo-header.
 pub type TcpTarget = UdpTarget;
 
@@ -105,7 +113,19 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// `/.well-known/masque/udp/`). The two trailing segments are
 /// `{target_host}/{target_port}/`.
 pub fn parse_udp_path(path: &str, template: &str) -> Result<UdpTarget, UriError> {
-    parse_udp_prefix(path, extract_prefix(template))
+    match parse_udp_request_prefix(path, extract_prefix(template))? {
+        UdpRequestTarget::Target(target) => Ok(target),
+        UdpRequestTarget::Wildcard => Err(UriError::InvalidTarget),
+    }
+}
+
+/// Parse a CONNECT-UDP or CONNECT-UDP Bind URI path.
+///
+/// Accepts either `{target_host}/{target_port}/` or the bind wildcard `*/*`
+/// (typically percent-encoded as `%2A/%2A`). Partial wildcards such as `*/443`
+/// or `host/*` are rejected as [`UriError::InvalidTarget`].
+pub fn parse_udp_request_path(path: &str, template: &str) -> Result<UdpRequestTarget, UriError> {
+    parse_udp_request_prefix(path, extract_prefix(template))
 }
 
 /// A CONNECT-UDP URI template with its literal path prefix prepared once.
@@ -117,11 +137,64 @@ impl ConnectUdpTemplate {
     }
 
     pub fn capture(&self, path: &str) -> Result<UdpTarget, UriError> {
-        parse_udp_prefix(path, &self.0)
+        match parse_udp_request_prefix(path, &self.0)? {
+            UdpRequestTarget::Target(target) => Ok(target),
+            UdpRequestTarget::Wildcard => Err(UriError::InvalidTarget),
+        }
+    }
+
+    pub fn capture_request(&self, path: &str) -> Result<UdpRequestTarget, UriError> {
+        parse_udp_request_prefix(path, &self.0)
     }
 }
 
-fn parse_udp_prefix(path: &str, prefix: &str) -> Result<UdpTarget, UriError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpSegmentClassification {
+    Wildcard,
+    Concrete(u16),
+    EmptyHost,
+    InvalidTarget,
+    InvalidPort,
+}
+
+pub(crate) fn parse_nonzero_decimal_port_bytes(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u16;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
+    }
+    (acc != 0).then_some(acc)
+}
+
+pub(crate) fn parse_nonzero_decimal_port_str(s: &str) -> Option<u16> {
+    parse_nonzero_decimal_port_bytes(s.as_bytes())
+}
+
+pub(crate) fn classify_udp_target_segments(
+    host_text: &str,
+    port_text: &str,
+) -> UdpSegmentClassification {
+    if host_text == "*" && port_text == "*" {
+        return UdpSegmentClassification::Wildcard;
+    }
+    if host_text == "*" || port_text == "*" {
+        return UdpSegmentClassification::InvalidTarget;
+    }
+    if host_text.is_empty() {
+        return UdpSegmentClassification::EmptyHost;
+    }
+    match parse_nonzero_decimal_port_str(port_text) {
+        Some(port) => UdpSegmentClassification::Concrete(port),
+        None => UdpSegmentClassification::InvalidPort,
+    }
+}
+
+fn parse_udp_request_prefix(path: &str, prefix: &str) -> Result<UdpRequestTarget, UriError> {
     let rest = path.strip_prefix(prefix).ok_or(UriError::PathMismatch)?;
     let mut segments = rest.split('/').filter(|segment| !segment.is_empty());
     let host = segments
@@ -130,17 +203,21 @@ fn parse_udp_prefix(path: &str, prefix: &str) -> Result<UdpTarget, UriError> {
     let port = segments
         .next()
         .ok_or_else(|| UriError::MissingSegment("target_port".into()))?;
-    let port_text = percent_decode(port);
-    let port = port_text
-        .parse::<u16>()
-        .map_err(|_| UriError::InvalidPort(port_text.into_owned()))?;
-    if port == 0 {
-        return Err(UriError::InvalidPort("0".into()));
+    if segments.next().is_some() {
+        return Err(UriError::PathMismatch);
     }
-    Ok(UdpTarget {
-        host: percent_decode(host).into_owned(),
-        port,
-    })
+    let host_text = percent_decode(host);
+    let port_text = percent_decode(port);
+    match classify_udp_target_segments(&host_text, &port_text) {
+        UdpSegmentClassification::Wildcard => Ok(UdpRequestTarget::Wildcard),
+        UdpSegmentClassification::InvalidTarget => Err(UriError::InvalidTarget),
+        UdpSegmentClassification::EmptyHost => Err(UriError::MissingSegment("target_host".into())),
+        UdpSegmentClassification::InvalidPort => Err(UriError::InvalidPort(port_text.into_owned())),
+        UdpSegmentClassification::Concrete(port) => Ok(UdpRequestTarget::Target(UdpTarget {
+            host: host_text.into_owned(),
+            port,
+        })),
+    }
 }
 
 /// Parse the authority form used by standard HTTP CONNECT.
@@ -424,6 +501,41 @@ mod tests {
     #[test]
     fn extract_prefix_no_braces() {
         assert_eq!(extract_prefix("/static/path/"), "/static/path/");
+    }
+
+    #[test]
+    fn parse_udp_wildcard_and_reject_partial_or_trailing_segments() {
+        assert_eq!(
+            parse_udp_request_path("/.well-known/masque/udp/%2A/%2A/", UDP_TEMPLATE),
+            Ok(UdpRequestTarget::Wildcard)
+        );
+        assert_eq!(
+            parse_udp_request_path("/.well-known/masque/udp/%2a/%2a", UDP_TEMPLATE),
+            Ok(UdpRequestTarget::Wildcard)
+        );
+        assert_eq!(
+            parse_udp_request_path("/.well-known/masque/udp/*/*", UDP_TEMPLATE),
+            Ok(UdpRequestTarget::Wildcard)
+        );
+        assert_eq!(
+            parse_udp_path("/.well-known/masque/udp/%2A/%2A/", UDP_TEMPLATE),
+            Err(UriError::InvalidTarget)
+        );
+        for partial in [
+            "/.well-known/masque/udp/%2A/443/",
+            "/.well-known/masque/udp/192.0.2.1/%2A/",
+            "/.well-known/masque/udp/*/443/",
+        ] {
+            assert_eq!(
+                parse_udp_request_path(partial, UDP_TEMPLATE),
+                Err(UriError::InvalidTarget),
+                "{partial}"
+            );
+        }
+        assert_eq!(
+            parse_udp_request_path("/.well-known/masque/udp/%2A/%2A/extra", UDP_TEMPLATE),
+            Err(UriError::PathMismatch)
+        );
     }
 }
 
