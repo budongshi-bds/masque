@@ -270,6 +270,11 @@ connect, and vice versa. To serve both kinds of client, define two listeners.
 | `[[listeners.auth.users]]` | `basic` only; one or more accounts on this socket |
 | `users[].username` | Unique Basic username on this listener |
 | `users[].password_hash` | Argon2id PHC string |
+| `users[].account_id` | Optional ASCII identifier (`1..=128` printable non-whitespace bytes) sharing `max_tunnels` concurrency accounting across listeners; all entries sharing an `account_id` must declare identical `max_tunnels` (without `account_id`, Basic quotas stay isolated per listener) |
+| `users[].enabled` | Allow this Basic account to authenticate (`true` by default; `false` rejects before Argon2) |
+| `users[].allow_tcp`, `allow_udp`, `allow_ip` | Optional per-account protocol overrides (`false` denies with `403`; `true` never re-enables a globally disabled proxy) |
+| `users[].max_tunnels` | Optional concurrent tunnel cap (`1..=1000000`, returns `503` when full): shared across HTTP/2 and HTTP/3 listeners that specify the same `account_id` (every entry sharing that ID, including disabled ones, must agree on `max_tunnels`), or per-listener when `account_id` is omitted |
+| `users[].tcp_targets`, `users[].udp_targets`, `users[].ip_targets` | Optional per-account CIDRs (`allow_targets`, `deny_targets`) and `allow_ports` (`tcp_targets`/`udp_targets` only) monotonically narrowing global and listener policies; `ip_targets` enforces bidirectional CONNECT-IP egress and ingress filtering (preserving quoted RFC 9484 §6 router ICMP errors) and narrows advertised routes on both scoped and unscoped tunnels |
 | `[[clients]]` | `client_cert` only; the roster of allowed clients |
 
 Choose `basic` for peers that send HTTP Basic credentials, or `client_cert`
@@ -338,10 +343,20 @@ mixed with `[[listeners.auth.users]]`.
 
 #### Basic account management
 
-All accounts on one Basic listener use the same address, port, transport, TLS
-identity, and proxy policy. Only their username and password differ. The
-management commands preserve comments, validate the complete result, hold the
-same advisory edit lock as `add-listener`, and replace the file atomically:
+Accounts on one Basic listener share the socket's address, port, transport, and
+TLS identity, while each `[[listeners.auth.users]]` entry may set `enabled`,
+`account_id`, `allow_tcp`/`allow_udp`/`allow_ip`, `max_tunnels`, and
+`tcp_targets` / `udp_targets` / `ip_targets` to monotonically narrow global and
+listener rules. When two listeners share the same user and should enforce one
+combined `max_tunnels` ceiling across transports, set identical `account_id`
+values on those entries and keep their `max_tunnels` setting consistent (either
+all omitted or the same limit; mismatched limits across entries sharing an
+`account_id` are rejected on startup, `check-config`, and `SIGHUP`); otherwise
+same-named accounts on different listeners keep independent quotas. Even when
+`enabled = false`, all account fields remain
+validated on startup, `check-config`, and `SIGHUP` reload. The management commands preserve comments,
+validate the complete result, hold the same advisory edit lock as
+`add-listener`, and replace the file atomically:
 
 ```sh
 printf '%s\n' 'phone-password' | sudo masque-server \
@@ -370,8 +385,10 @@ once before committing its hash.
 The first account edit migrates the legacy scalar pair to repeated user tables.
 Duplicate additions and unknown users are rejected without changing the file;
 the final account cannot be removed. Send `SIGHUP` after a successful edit.
-Future requests on existing HTTP/2 and HTTP/3 connections use the new account
-snapshot, while tunnels already authorized continue uninterrupted.
+Unchanged Basic accounts keep their existing tunnels across `SIGHUP` reloads
+and preserve their `max_tunnels` live accounting, whereas removed, disabled,
+password-rotated, or policy-modified accounts have their active tunnels closed on
+both HTTP/2 and HTTP/3.
 
 When adding an account, the command can export the endpoint, transport,
 username, and password as JSON before discarding the plaintext password.
@@ -448,6 +465,10 @@ ipv6 = "fd00:abcd::3"
 | `public_key` | The client's ECDSA P-256 public key: base64 SubjectPublicKeyInfo DER, or a `-----BEGIN PUBLIC KEY-----` block |
 | `ipv4` | Fixed CONNECT-IP address, inside `ip_proxy.ipv4_pool` |
 | `ipv6` | Fixed CONNECT-IP address, inside `ip_proxy.ipv6_pool` |
+| `enabled` | Allow this client to handshake (`true` by default; `false` rejects at TLS while preserving pinned IP reservations) |
+| `allow_tcp`, `allow_udp`, `allow_ip` | Optional per-client protocol overrides (never widens global switches; disallowed requests return `403`) |
+| `max_tunnels` | Optional process-wide concurrent tunnel cap for this client's key across all `client_cert` listeners (`1..=1000000`, `503` when full) |
+| `tcp_targets`, `udp_targets`, `ip_targets` | Optional CIDRs (`allow_targets`, `deny_targets`) and `allow_ports` (`tcp_targets`/`udp_targets` only) monotonically narrowing global and listener policies; `ip_targets` enforces bidirectional CONNECT-IP egress/ingress filtering (preserving quoted RFC 9484 §6 router ICMP errors) and narrows advertised routes on both scoped and unscoped tunnels |
 
 #### Enrolling a client
 
@@ -632,12 +653,14 @@ systemctl reload masque            # or: kill -HUP $(pidof masque-server)
 ```
 
 The server always reloads the certificate chain, private key, and every active
-Basic account set. When any listener uses `auth.mode = "client_cert"`, it also
-re-reads `[[clients]]` from
-the same configuration file, disconnects a live connection whose entry was
-removed or changed, and leaves every other tunnel untouched. A removed client's
-next attempt is refused at the handshake like any unenrolled key. Adding an
-entry works the same way, so a client can be re-enrolled without a restart.
+Basic account set, disconnecting live HTTP/2 and HTTP/3 tunnels whose Basic
+user was removed, disabled, had its password hash rotated, or had its account
+policy changed, while keeping unrelated accounts untouched. When any listener
+uses `auth.mode = "client_cert"`, it also re-reads `[[clients]]` from the same
+configuration file, disconnects a live connection whose entry was removed,
+disabled, or changed, and leaves every other tunnel untouched. A removed or
+disabled client's next attempt is refused at the handshake. Adding or re-enabling
+an entry works the same way, so a client can be re-enrolled without a restart.
 
 TLS identity and active Basic/certificate credentials form one validated reload
 transaction. A malformed certificate, mismatched private key, duplicate Basic
@@ -1131,12 +1154,16 @@ general-purpose URI Template implementation.
 
 Standard `connect-ip` tunnels support unscoped `*/*` as well as scoped
 IP/CIDR `target` filters and non-zero `ipproto` (`1` through `255`) filters.
-Scoped tunnels intersect the requested address family with `ip_proxy` policy,
-advertise `ROUTE_ADVERTISEMENT` ranges for the leased families (returning `503`
-without allocating leases or sending `200` if no usable family overlaps or if
-more than 256 routes would be needed), always permit version-matched ICMP per
-RFC 9484 §4.6 / §4.7.3 and quoted out-of-scope router ICMP errors per RFC 9484
-§6, and enforce the target and protocol filter on egress and ingress packets.
+When an account restricts `ip_targets` or the request carries a scope, the
+server intersects the requested family with effective `ip_proxy` policy and
+advertises narrowed `ROUTE_ADVERTISEMENT` ranges for the leased families
+(returning `503` without allocating leases or sending `200` if no usable family
+overlaps or if more than 256 routes would be needed); unscoped requests for
+unrestricted accounts continue advertising the dual-stack default routes. Both
+scoped tunnels and account-restricted CONNECT-IP tunnels enforce allowed
+address and `ipproto` filters on egress and ingress packets while permitting
+version-matched ICMP per RFC 9484 §4.6 / §4.7.3 and quoted out-of-scope or
+policy-excluded router ICMP errors per RFC 9484 §6.
 DNS hostnames in `target` and explicit `ipproto = 0` return an empty `501`
 after authentication, while scopes completely denied by `ip_proxy` policy return
 `403`, and malformed scope values return `400` — all before address allocation

@@ -66,6 +66,100 @@ impl Shard {
         }
     }
 
+    /// Disconnect any pending or established HTTP/3 streams whose Basic user
+    /// was disabled, removed, had credentials rotated, or had policy modified.
+    pub(super) fn enforce_basic_accounts(&mut self) {
+        let Some(auth) = self.auth.as_ref() else {
+            return;
+        };
+        let current = auth.load();
+        let code = quiche::h3::WireErrorCode::RequestCancelled as u64;
+        let mut revoked_ip_tunnels = Vec::new();
+        let dirty = &mut self.dirty;
+
+        for (conn_id, client) in &mut self.connections {
+            let mut revoked_streams = Vec::new();
+            let is_revoked = |acct: Option<&Arc<crate::auth::BasicAccount>>| {
+                acct.is_some_and(|account| !current.still_authorizes(account))
+            };
+
+            client
+                .streams
+                .retain::<PendingTcpTunnel>(|stream_id, tunnel| {
+                    if is_revoked(tunnel.basic_account.as_ref()) {
+                        revoked_streams.push(*stream_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            client.streams.retain::<TcpTunnel>(|stream_id, tunnel| {
+                if is_revoked(tunnel.basic_account.as_ref()) {
+                    revoked_streams.push(*stream_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            client
+                .streams
+                .retain::<PendingUdpTunnel>(|stream_id, tunnel| {
+                    if is_revoked(tunnel.basic_account.as_ref()) {
+                        revoked_streams.push(*stream_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            client.streams.retain::<UdpTunnel>(|stream_id, tunnel| {
+                if is_revoked(tunnel.basic_account.as_ref()) {
+                    revoked_streams.push(*stream_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            client
+                .streams
+                .retain::<PendingIpResponse>(|stream_id, pending| {
+                    if is_revoked(pending.basic_account.as_ref()) {
+                        revoked_streams.push(*stream_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            for (stream_id, tunnel) in client.streams.rows::<IpTunnel>() {
+                if is_revoked(tunnel.basic_account.as_ref()) {
+                    revoked_streams.push(*stream_id);
+                    revoked_ip_tunnels.push((*conn_id, *stream_id));
+                }
+            }
+
+            if !revoked_streams.is_empty() {
+                for stream_id in revoked_streams {
+                    let _ = client
+                        .quic
+                        .stream_shutdown(stream_id, quiche::Shutdown::Read, code);
+                    let _ = client
+                        .quic
+                        .stream_shutdown(stream_id, quiche::Shutdown::Write, code);
+                    client.tcp_read_resumes.remove(&stream_id);
+                    client.request_datagrams.remove(&stream_id);
+                    client.pending_error_responses.remove(stream_id);
+                    client.remove_capsule_stream(stream_id);
+                }
+                dirty.mark(*conn_id);
+            }
+        }
+
+        for (conn_id, stream_id) in revoked_ip_tunnels {
+            if let Some(client) = self.connections.get_mut(&conn_id) {
+                Self::teardown_ip_tunnel(&self.shared, client, stream_id, conn_id);
+            }
+        }
+    }
+
     pub(super) fn cleanup_idle_tunnels(&mut self) {
         let now = Instant::now();
         let server = &self.config.server;

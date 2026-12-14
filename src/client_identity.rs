@@ -20,6 +20,8 @@ use boring::ssl::{Ssl, SslAlert, SslContextBuilder, SslRef, SslVerifyError, SslV
 use boring::x509::{X509, X509Ref};
 use tracing::{debug, warn};
 
+use crate::account::rules::{account_still_authorized, next_revocation_epoch};
+use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput};
 use crate::config::ClientEntry;
 
 /// One pre-registered client.
@@ -36,9 +38,37 @@ pub struct ClientIdentity {
     pub ipv4: Option<Ipv4Addr>,
     /// Fixed IPv6 for this client's CONNECT-IP tunnels, if configured.
     pub ipv6: Option<Ipv6Addr>,
+    /// Whether this client identity may authenticate and hold tunnels.
+    pub enabled: bool,
+    /// Per-account governance policy snapshot active at handshake time.
+    pub policy: AccountPolicy,
+    /// Monotonic reload epoch bound when this identity snapshot was admitted.
+    pub(crate) revocation_epoch: u64,
 }
 
 impl ClientIdentity {
+    #[inline]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    fn matches_binding(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.key == other.key
+            && self.ipv4 == other.ipv4
+            && self.ipv6 == other.ipv6
+    }
+
+    fn matches_binding_and_policy(&self, other: &Self) -> bool {
+        self.matches_binding(other) && self.policy == other.policy
+    }
+
+    pub(crate) fn account_key(&self) -> AccountKey {
+        AccountKey::ClientCert {
+            spki: self.key.clone(),
+        }
+    }
+
     /// The fixed addresses this client is pinned to, in no particular order.
     pub fn static_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.ipv4
@@ -103,12 +133,26 @@ impl ClientRegistry {
                         .with_context(|| format!("client {label}: invalid ipv6 {text:?}"))
                 })
                 .transpose()?;
+            let policy = AccountPolicy::from_input(AccountPolicyInput {
+                enabled: entry.enabled,
+                allow_tcp: entry.allow_tcp,
+                allow_udp: entry.allow_udp,
+                allow_ip: entry.allow_ip,
+                max_tunnels: entry.max_tunnels,
+                tcp_targets: entry.tcp_targets.as_ref(),
+                udp_targets: entry.udp_targets.as_ref(),
+                ip_targets: entry.ip_targets.as_ref(),
+            })
+            .with_context(|| format!("client {label}"))?;
 
             let identity = Arc::new(ClientIdentity {
                 name: label.clone(),
                 key: spki.clone(),
                 ipv4,
                 ipv6,
+                enabled: entry.enabled,
+                policy,
+                revocation_epoch: 0,
             });
 
             // Two entries sharing a key means one of them can never be
@@ -155,10 +199,32 @@ impl ClientRegistry {
         self.by_spki.get(key)
     }
 
-    /// Whether `identity` is still current, i.e. present and unchanged.
+    /// Whether `identity` is still current, i.e. enabled, present, and unchanged.
     pub fn still_authorizes(&self, identity: &ClientIdentity) -> bool {
-        self.lookup_key(&identity.key)
-            .is_some_and(|current| **current == *identity)
+        self.lookup_key(&identity.key).is_some_and(|current| {
+            account_still_authorized(
+                current.enabled,
+                current.matches_binding(identity),
+                current.policy == identity.policy,
+                identity.revocation_epoch,
+                current.revocation_epoch,
+            )
+        })
+    }
+
+    fn rebind_epochs(&mut self, previous: &Self, reload_epoch: u64) {
+        for (spki, id_arc) in &mut self.by_spki {
+            let incoming = Arc::make_mut(id_arc);
+            let prev = previous.by_spki.get(spki).map(Arc::as_ref);
+            let unchanged = prev.is_some_and(|prev| prev.matches_binding_and_policy(incoming));
+            incoming.revocation_epoch = next_revocation_epoch(
+                prev.map(ClientIdentity::revocation_epoch),
+                prev.is_some_and(|prev| prev.enabled),
+                incoming.enabled,
+                unchanged,
+                reload_epoch,
+            );
+        }
     }
 
     /// Every fixed address across the roster.
@@ -190,7 +256,8 @@ impl ClientRegistry {
     fn identify_certificate(&self, cert: &X509Ref) -> Result<Arc<ClientIdentity>, IdentityError> {
         let spki = spki_from_certificate(cert).map_err(|_| IdentityError::MalformedCertificate)?;
         match self.by_spki.get(&spki) {
-            Some(identity) => Ok(Arc::clone(identity)),
+            Some(identity) if identity.enabled => Ok(Arc::clone(identity)),
+            Some(identity) => Err(IdentityError::Disabled(identity.name.clone())),
             // Hand back the key so the operator can paste it straight into a
             // `[[clients]]` entry instead of reverse-engineering it.
             None => Err(IdentityError::UnknownKey(STANDARD.encode(&spki))),
@@ -236,10 +303,17 @@ impl SharedRoster {
     }
 
     /// Install a new roster, returning its generation.
-    pub fn replace(&self, registry: ClientRegistry) -> u64 {
+    pub fn replace(&self, mut registry: ClientRegistry) -> u64 {
         let mut current = self.current.write().expect("roster poisoned");
+        let generation = self
+            .generation
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .expect("roster reload generation overflow");
+        registry.rebind_epochs(&current, generation);
         *current = Arc::new(registry);
-        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
+        self.generation.store(generation, Ordering::Release);
+        drop(current);
         self.changes.send_replace(());
         generation
     }
@@ -258,15 +332,18 @@ impl SharedRoster {
         let identity = if let Some((cached, verified_generation)) =
             identity_index().ok().and_then(|index| ssl.ex_data(index))
         {
-            if generation == *verified_generation {
+            if generation == *verified_generation || current.still_authorizes(cached) {
                 Arc::clone(cached)
             } else {
-                Arc::clone(current.lookup_key(&cached.key)?)
+                return None;
             }
         } else {
             let cert = ssl.peer_certificate()?;
             current.identify_certificate(&cert).ok()?
         };
+        if !identity.enabled {
+            return None;
+        }
         Some((identity, generation))
     }
 }
@@ -313,6 +390,10 @@ pub(crate) fn configure_client_cert_verification(
                 }
                 Ok(())
             }
+            Err(IdentityError::Disabled(name)) => {
+                warn!(client = %name, "rejecting disabled client certificate");
+                denied
+            }
             Err(IdentityError::UnknownKey(key)) => {
                 warn!(
                     public_key = %key,
@@ -337,6 +418,8 @@ pub enum IdentityError {
     /// A well-formed key that is not in the roster. Carries the base64 SPKI so
     /// it can be logged for enrollment.
     UnknownKey(String),
+    /// The client entry is present in the roster with `enabled = false`.
+    Disabled(String),
 }
 
 impl std::fmt::Display for IdentityError {
@@ -350,6 +433,9 @@ impl std::fmt::Display for IdentityError {
             }
             IdentityError::UnknownKey(key) => {
                 write!(f, "client public key is not registered: {key}")
+            }
+            IdentityError::Disabled(name) => {
+                write!(f, "client {name:?} is disabled")
             }
         }
     }
@@ -452,6 +538,7 @@ mod tests {
             public_key,
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }
     }
 
@@ -550,6 +637,7 @@ mod tests {
             public_key: public_key_b64(&key),
             ipv4: Some("10.89.0.999".into()),
             ipv6: None,
+            ..ClientEntry::default()
         };
         assert!(ClientRegistry::from_config(&[bad_ipv4]).is_err());
     }
@@ -572,6 +660,7 @@ mod tests {
             public_key: public_key_b64(key),
             ipv4: Some("10.89.0.2".into()),
             ipv6: None,
+            ..ClientEntry::default()
         };
         let duplicate = [pinned("a", &p256_key()), pinned("b", &p256_key())];
         let error = ClientRegistry::from_config(&duplicate).unwrap_err();
@@ -592,6 +681,7 @@ mod tests {
                 public_key: public_key_b64(&p256_key()),
                 ipv4: Some("10.89.0.2".into()),
                 ipv6: Some("fd00:abcd::2".into()),
+                ..ClientEntry::default()
             },
             entry("b", public_key_b64(&p256_key())),
         ];
@@ -607,5 +697,145 @@ mod tests {
                 "fd00:abcd::2".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn disabled_client_cert_is_rejected_while_retaining_static_reservations() {
+        let key = p256_key();
+        let cert = self_signed_der(&key);
+        let disabled = ClientEntry {
+            name: "quarantined".into(),
+            public_key: public_key_b64(&key),
+            ipv4: Some("10.89.0.10".into()),
+            ipv6: Some("fd00:abcd::10".into()),
+            enabled: false,
+            ..ClientEntry::default()
+        };
+        let registry = ClientRegistry::from_config(&[disabled]).unwrap();
+        assert_eq!(
+            registry.identify(&cert),
+            Err(IdentityError::Disabled("quarantined".into()))
+        );
+        let reserved: Vec<IpAddr> = registry.static_addresses().collect();
+        assert!(reserved.contains(&"10.89.0.10".parse::<IpAddr>().unwrap()));
+        assert!(reserved.contains(&"fd00:abcd::10".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn still_authorizes_detects_disabled_renamed_and_policy_edits() {
+        let key = p256_key();
+        let b64 = public_key_b64(&key);
+        let base_entry = ClientEntry {
+            name: "alice".into(),
+            public_key: b64,
+            ipv4: Some("10.89.0.20".into()),
+            ipv6: None,
+            enabled: true,
+            allow_udp: Some(true),
+            max_tunnels: Some(3),
+            ..ClientEntry::default()
+        };
+        let base_reg = ClientRegistry::from_config(std::slice::from_ref(&base_entry)).unwrap();
+        let snapshot = base_reg.identify(&self_signed_der(&key)).unwrap();
+
+        assert!(base_reg.still_authorizes(&snapshot));
+        assert!(
+            ClientRegistry::from_config(std::slice::from_ref(&base_entry))
+                .unwrap()
+                .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                enabled: false,
+                ..base_entry.clone()
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                name: "renamed".into(),
+                ..base_entry.clone()
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                max_tunnels: Some(1),
+                ..base_entry
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
+        );
+    }
+
+    #[test]
+    fn continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_identity() {
+        let key_a = p256_key();
+        let key_b = p256_key();
+        let cert_a = self_signed_der(&key_a);
+        let entry_a = ClientEntry {
+            name: "alice".into(),
+            public_key: public_key_b64(&key_a),
+            max_tunnels: Some(2),
+            ..ClientEntry::default()
+        };
+        let entry_b = ClientEntry {
+            name: "bob".into(),
+            public_key: public_key_b64(&key_b),
+            ..ClientEntry::default()
+        };
+
+        let shared = SharedRoster::new(
+            ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap(),
+        );
+        let a_initial = shared.load().identify(&cert_a).unwrap();
+        let b_initial = shared.load().identify(&self_signed_der(&key_b)).unwrap();
+
+        // Reload 1: disable alice -> Reload 2: re-enable identical alice.
+        shared.replace(
+            ClientRegistry::from_config(&[
+                ClientEntry {
+                    enabled: false,
+                    ..entry_a.clone()
+                },
+                entry_b.clone(),
+            ])
+            .unwrap(),
+        );
+        shared.replace(ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_initial));
+        assert!(reg.still_authorizes(&b_initial));
+
+        let a_restored = reg.identify(&cert_a).unwrap();
+        assert_ne!(a_restored.revocation_epoch(), a_initial.revocation_epoch());
+        assert!(reg.still_authorizes(&a_restored));
+
+        // Reload 3: remove alice -> Reload 4: re-add identical alice.
+        shared.replace(ClientRegistry::from_config(std::slice::from_ref(&entry_b)).unwrap());
+        shared.replace(ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_initial));
+        assert!(!reg.still_authorizes(&a_restored));
+        assert!(reg.still_authorizes(&b_initial));
+
+        // Reload 5: change alice policy -> Reload 6: revert alice policy.
+        let a_readded = reg.identify(&cert_a).unwrap();
+        shared.replace(
+            ClientRegistry::from_config(&[
+                ClientEntry {
+                    max_tunnels: Some(1),
+                    ..entry_a.clone()
+                },
+                entry_b.clone(),
+            ])
+            .unwrap(),
+        );
+        shared.replace(ClientRegistry::from_config(&[entry_a, entry_b]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_readded));
+        assert!(reg.still_authorizes(&b_initial));
     }
 }

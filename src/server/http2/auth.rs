@@ -13,11 +13,11 @@ use zeroize::Zeroizing;
 use super::ConnectionContext;
 use super::support::send_error;
 use crate::admission::SourceAdmission;
-use crate::auth::{AuthPrecheck, BasicCredential};
+use crate::auth::{AuthPrecheck, BasicAccount, BasicCredential};
 use crate::metrics::ShardMetrics;
 
 pub(super) enum Authorization {
-    Granted,
+    Granted(Option<Arc<BasicAccount>>),
     ResponseSent,
 }
 
@@ -31,7 +31,7 @@ pub(super) async fn authorize_request(
     source_ip: std::net::IpAddr,
 ) -> Authorization {
     let Some(auth) = &context.auth else {
-        return Authorization::Granted;
+        return Authorization::Granted(None);
     };
 
     let authorization = accepts_authorization
@@ -49,10 +49,10 @@ pub(super) async fn authorize_request(
         return Authorization::ResponseSent;
     }
     let (credential, password) = match auth.precheck(first) {
-        AuthPrecheck::Authenticated => {
+        AuthPrecheck::Authenticated(account) => {
             context.metrics.record_auth_cache_hit();
             context.metrics.record_auth_success();
-            return Authorization::Granted;
+            return Authorization::Granted(Some(account));
         }
         AuthPrecheck::Rejected => {
             context.metrics.record_auth_failure();
@@ -80,6 +80,7 @@ pub(super) async fn authorize_request(
             return Authorization::ResponseSent;
         }
     };
+    let account = credential.account();
     let verification = verify_password(
         credential,
         password,
@@ -95,7 +96,14 @@ pub(super) async fn authorize_request(
         _ = poll_fn(|cx| respond.poll_reset(cx)) => return Authorization::ResponseSent,
     };
     match authorized {
-        AuthResult::Authorized => Authorization::Granted,
+        AuthResult::Authorized => {
+            if !auth.still_authorizes(&account) {
+                let _ = send_auth_rejection(respond);
+                Authorization::ResponseSent
+            } else {
+                Authorization::Granted(Some(account))
+            }
+        }
         AuthResult::Rejected => {
             let _ = send_auth_rejection(respond);
             Authorization::ResponseSent

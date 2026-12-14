@@ -130,12 +130,13 @@ pub(super) fn reload_configuration(shared: &Shared) -> anyhow::Result<ReloadOutc
         basic_auth.push(
             (startup.auth == ReloadAuthKind::Basic)
                 .then(|| {
-                    BasicAuthenticator::from_section(&current.auth)
+                    BasicAuthenticator::from_section_for_listener(&current.auth, index)
                         .with_context(|| format!("listener {} Basic credentials", index + 1))
                 })
                 .transpose()?,
         );
     }
+    crate::account::validate_listeners_shared_account_caps(&config.listeners)?;
     let tls_identity = shared
         .tls
         .load_replacement(&reload.tls)
@@ -195,6 +196,9 @@ pub(super) fn reload_configuration(shared: &Shared) -> anyhow::Result<ReloadOutc
     });
     let tls_generation = shared.tls.replace(tls_identity);
     shared.loaded_config.commit_reload(loaded_config);
+    if basic.is_some() || roster.is_some() {
+        shared.wake_shards();
+    }
     Ok(ReloadOutcome {
         tls_generation,
         roster,

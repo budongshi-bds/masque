@@ -6,7 +6,9 @@ use http::{Request, StatusCode};
 use super::super::request::{ConnectRequest, classify_connect_request, prepare_connect_ip};
 use super::super::request_headers::accepts_resource_authorization;
 use super::ip::IpCapsuleMode;
+use crate::account::ProxyProtocol;
 use crate::config::ServerConfig;
+use crate::policy::TargetPolicy;
 use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::uri::{self, TcpTarget, UdpTarget};
 
@@ -34,6 +36,14 @@ impl RecognizedRequest {
                 accepts_resource_authorization(Some(b"connect-ip"))
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn protocol(&self) -> ProxyProtocol {
+        match &self.connect {
+            ConnectRequest::Tcp { .. } => ProxyProtocol::Tcp,
+            ConnectRequest::Udp { .. } => ProxyProtocol::Udp,
+            ConnectRequest::Ip { .. } => ProxyProtocol::Ip,
         }
     }
 }
@@ -96,6 +106,7 @@ pub(super) fn prepare(
     request: &Request<h2::RecvStream>,
     recognized: RecognizedRequest,
     shared: &super::super::Shared,
+    ip_policy: &TargetPolicy,
 ) -> Result<RequestKind, StatusCode> {
     match recognized.connect {
         ConnectRequest::Tcp { authority } => uri::parse_connect_authority(&authority)
@@ -133,7 +144,7 @@ pub(super) fn prepare(
                 standard,
                 valid_pseudo_headers,
                 shared.ip_template.as_ref(),
-                &shared.ip_policy,
+                ip_policy,
             )
             .map_err(|status| StatusCode::from_u16(status).expect("valid IP request status"))?;
             Ok(RequestKind::Ip(IpCapsuleMode::Standard, scope))

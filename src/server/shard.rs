@@ -239,6 +239,41 @@ impl Shard {
         })
     }
 
+    /// Report whether roster or Basic credentials have been replaced since this
+    /// shard last applied them.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn has_pending_auth_reload(
+        &self,
+        applied_roster_generation: u64,
+        applied_basic_generation: u64,
+    ) -> bool {
+        self.shared.clients.generation() != applied_roster_generation
+            || self
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.generation() != applied_basic_generation)
+    }
+
+    /// Apply any newly published client-roster or Basic-account replacements.
+    fn enforce_auth_reloads(
+        &mut self,
+        applied_roster_generation: &mut u64,
+        applied_basic_generation: &mut u64,
+    ) {
+        let generation = self.shared.clients.generation();
+        if generation != *applied_roster_generation {
+            *applied_roster_generation = generation;
+            self.enforce_roster();
+        }
+        if let Some(auth) = &self.auth {
+            let basic_generation = auth.generation();
+            if basic_generation != *applied_basic_generation {
+                *applied_basic_generation = basic_generation;
+                self.enforce_basic_accounts();
+            }
+        }
+    }
+
     /// Run the server event loop.
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
@@ -321,7 +356,10 @@ impl Shard {
         let mut next_idle_sweep = Instant::now() + IDLE_SWEEP_INTERVAL;
         self.metrics
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
+        let mut roster_changes = self.client_certs.as_ref().map(|roster| roster.subscribe());
+        let mut basic_changes = self.auth.as_ref().map(|auth| auth.subscribe());
         let mut applied_roster_generation = self.shared.clients.generation();
+        let mut applied_basic_generation = self.auth.as_ref().map_or(0, |auth| auth.generation());
         let mut serviced: Vec<u64> = Vec::new();
         let mut deadline_timer = if self.force_coarse_timer {
             DeadlineTimer::default()
@@ -354,6 +392,7 @@ impl Shard {
                 Forwarded(Option<ForwardedPacketBatch>),
                 TunInbound(Option<ForwardedTunBatch>),
                 AuthDone(Option<AuthOutcome>),
+                AuthReload,
                 Shutdown,
                 Timeout,
             }
@@ -363,6 +402,28 @@ impl Shard {
                 tokio::select! {
                     _ = shutdown.wait_for(|requested| *requested), if !shutting_down => {
                         Event::Shutdown
+                    }
+                    changed = async {
+                        match roster_changes.as_mut() {
+                            Some(rx) => rx.changed().await.is_ok(),
+                            None => std::future::pending().await,
+                        }
+                    }, if roster_changes.is_some() && !shutting_down => {
+                        if !changed {
+                            roster_changes = None;
+                        }
+                        Event::AuthReload
+                    }
+                    changed = async {
+                        match basic_changes.as_mut() {
+                            Some(rx) => rx.changed().await.is_ok(),
+                            None => std::future::pending().await,
+                        }
+                    }, if basic_changes.is_some() && !shutting_down => {
+                        if !changed {
+                            basic_changes = None;
+                        }
+                        Event::AuthReload
                     }
                     response = self.udp_response_rx.recv(), if !shutting_down => {
                         Event::TargetDatagram(response)
@@ -403,6 +464,12 @@ impl Shard {
                     },
                 }
             };
+            if !shutting_down {
+                self.enforce_auth_reloads(
+                    &mut applied_roster_generation,
+                    &mut applied_basic_generation,
+                );
+            }
 
             let udp_gso = self
                 .socket
@@ -505,7 +572,7 @@ impl Shard {
                 Event::AuthDone(Some(outcome)) => {
                     self.handle_auth_result(outcome);
                 }
-                Event::AuthDone(None) => {}
+                Event::AuthDone(None) | Event::AuthReload => {}
                 Event::Timeout => {
                     if is_pacing_wakeup {
                         let overshoot = Instant::now().saturating_duration_since(next_wakeup);
@@ -565,11 +632,10 @@ impl Shard {
                     .record_heartbeat(self.shared.metrics.elapsed_millis(), event_loop_lag);
                 next_idle_sweep = now + IDLE_SWEEP_INTERVAL;
                 if !shutting_down {
-                    let generation = self.shared.clients.generation();
-                    if generation != applied_roster_generation {
-                        applied_roster_generation = generation;
-                        self.enforce_roster();
-                    }
+                    self.enforce_auth_reloads(
+                        &mut applied_roster_generation,
+                        &mut applied_basic_generation,
+                    );
                     self.cleanup_idle_tunnels();
                     self.dirty.take_into(&mut serviced);
                 }
@@ -767,6 +833,8 @@ impl Shard {
         let abort_flag = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Handle::current();
 
+        let mut roster_changes = self.client_certs.as_ref().map(|roster| roster.subscribe());
+        let mut basic_changes = self.auth.as_ref().map(|auth| auth.subscribe());
         let thread_wake = Arc::clone(&wake);
         let thread_shutdown = Arc::clone(&shutdown_flag);
         let thread_abort = Arc::clone(&abort_flag);
@@ -853,9 +921,40 @@ impl Shard {
                 let watcher_flag = Arc::clone(&shutdown_flag);
                 let watcher_wake = Arc::clone(&guard.wake);
                 guard.shutdown_watcher = Some(tokio::spawn(async move {
-                    if shutdown.wait_for(|requested| *requested).await.is_ok() {
-                        watcher_flag.store(true, Ordering::Release);
-                        watcher_wake.wake_always();
+                    loop {
+                        tokio::select! {
+                            res = shutdown.wait_for(|requested| *requested) => {
+                                if res.is_ok() {
+                                    watcher_flag.store(true, Ordering::Release);
+                                    watcher_wake.wake_always();
+                                }
+                                return;
+                            }
+                            changed = async {
+                                match roster_changes.as_mut() {
+                                    Some(rx) => rx.changed().await.is_ok(),
+                                    None => std::future::pending().await,
+                                }
+                            }, if roster_changes.is_some() => {
+                                if changed {
+                                    watcher_wake.notify();
+                                } else {
+                                    roster_changes = None;
+                                }
+                            }
+                            changed = async {
+                                match basic_changes.as_mut() {
+                                    Some(rx) => rx.changed().await.is_ok(),
+                                    None => std::future::pending().await,
+                                }
+                            }, if basic_changes.is_some() => {
+                                if changed {
+                                    watcher_wake.notify();
+                                } else {
+                                    basic_changes = None;
+                                }
+                            }
+                        }
                     }
                 }));
                 let outcome = done_rx
@@ -934,6 +1033,7 @@ impl Shard {
         self.metrics
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
         let mut applied_roster_generation = self.shared.clients.generation();
+        let mut applied_basic_generation = self.auth.as_ref().map_or(0, |auth| auth.generation());
         let mut serviced: Vec<u64> = Vec::new();
 
         let mut pending = PendingUringChannels::default();
@@ -971,6 +1071,11 @@ impl Shard {
                     client.quic.close(true, 0x0, b"server shutting down").ok();
                     self.dirty.mark(client.index);
                 }
+            } else if !shutting_down {
+                self.enforce_auth_reloads(
+                    &mut applied_roster_generation,
+                    &mut applied_basic_generation,
+                );
             }
 
             // Service both bounded QUIC receive completions and bounded
@@ -1233,11 +1338,10 @@ impl Shard {
                     .record_heartbeat(self.shared.metrics.elapsed_millis(), event_loop_lag);
                 next_idle_sweep = now + IDLE_SWEEP_INTERVAL;
                 if !shutting_down {
-                    let generation = self.shared.clients.generation();
-                    if generation != applied_roster_generation {
-                        applied_roster_generation = generation;
-                        self.enforce_roster();
-                    }
+                    self.enforce_auth_reloads(
+                        &mut applied_roster_generation,
+                        &mut applied_basic_generation,
+                    );
                     self.cleanup_idle_tunnels();
                     self.dirty.take_into(&mut serviced);
                 }
@@ -1299,6 +1403,11 @@ impl Shard {
 
             let now = Instant::now();
             if (!shutting_down && shutdown_flag.load(Ordering::Acquire))
+                || (!shutting_down
+                    && self.has_pending_auth_reload(
+                        applied_roster_generation,
+                        applied_basic_generation,
+                    ))
                 || uring.has_completions()
                 || pending.has_any()
                 || tun_remainder.is_some()
@@ -1350,6 +1459,11 @@ impl Shard {
 
             let wake_now = abort_flag.load(Ordering::Acquire)
                 || (!shutting_down && shutdown_flag.load(Ordering::Acquire))
+                || (!shutting_down
+                    && self.has_pending_auth_reload(
+                        applied_roster_generation,
+                        applied_basic_generation,
+                    ))
                 || uring.has_completions()
                 || pending.has_any();
             if wake_now {

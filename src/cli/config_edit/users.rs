@@ -44,8 +44,12 @@ pub fn list_basic_users(config_path: &Path, selector: BasicListenerSelector) -> 
             listener.listen_addr,
             listener.transport.as_str()
         );
-        for (username, _) in listener.auth.effective_basic_users() {
-            println!("  {username}");
+        for user in listener.auth.effective_basic_user_entries() {
+            if user.enabled {
+                println!("  {}", user.username);
+            } else {
+                println!("  {} (disabled)", user.username);
+            }
         }
     }
     Ok(())
@@ -182,6 +186,7 @@ fn edit_basic_user(config_path: &Path, edit: UserEdit) -> anyhow::Result<()> {
                     .as_ref()
                     .expect("password edits resolve a hash")
                     .clone(),
+                ..BasicUser::default()
             });
         }
         UserEdit::SetPassword(_) => {
@@ -281,6 +286,7 @@ fn migrate_legacy_basic_user(auth: &mut AuthSection) {
         auth.users.push(BasicUser {
             username: std::mem::take(&mut auth.username),
             password_hash: std::mem::take(&mut auth.password_hash),
+            ..BasicUser::default()
         });
     }
 }

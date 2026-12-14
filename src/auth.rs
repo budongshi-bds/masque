@@ -16,7 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use crate::config::AuthSection;
+use crate::account::rules::{account_still_authorized, next_revocation_epoch};
+use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput, validate_account_id};
+use crate::config::{AuthSection, BasicUser};
 use crate::crypto::{HmacSha256Key, rand_bytes};
 
 const MAX_AUTHORIZATION_LEN: usize = 8 * 1024;
@@ -33,9 +35,50 @@ pub(crate) struct BasicAuthenticator {
     users: HashMap<Vec<u8>, Arc<BasicCredential>>,
 }
 
+/// Snapshot of one Basic-auth user's identity and effective governance policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicAccount {
+    pub listener_index: usize,
+    pub username: String,
+    pub account_id: Option<String>,
+    pub hash_fingerprint: [u8; 32],
+    pub policy: AccountPolicy,
+    pub(crate) revocation_epoch: u64,
+}
+
+impl BasicAccount {
+    #[inline]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    fn matches_binding(&self, other: &Self) -> bool {
+        self.listener_index == other.listener_index
+            && self.account_id == other.account_id
+            && self.hash_fingerprint == other.hash_fingerprint
+    }
+
+    fn matches_binding_and_policy(&self, other: &Self) -> bool {
+        self.matches_binding(other) && self.policy == other.policy
+    }
+
+    pub(crate) fn account_key(&self) -> AccountKey {
+        match &self.account_id {
+            Some(account_id) => AccountKey::SharedBasic {
+                account_id: account_id.clone(),
+            },
+            None => AccountKey::Basic {
+                listener_index: self.listener_index,
+                username: self.username.clone(),
+            },
+        }
+    }
+}
+
 /// One selected credential. A request keeps this snapshot while Argon2 runs,
 /// so a concurrent SIGHUP cannot pair its password with a different hash.
 pub(crate) struct BasicCredential {
+    account: Arc<BasicAccount>,
     version: Option<u32>,
     params: ParamsString,
     salt: Option<SaltString>,
@@ -152,6 +195,8 @@ impl Drop for PasswordLeader {
 /// HTTP/2 connection of one listener.
 pub(crate) struct SharedBasicAuthenticator {
     current: RwLock<Arc<BasicAuthenticator>>,
+    generation: atomics::AtomicU64,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 /// Reject a username the Basic scheme cannot carry.
@@ -173,13 +218,25 @@ pub fn check_username(username: &str) -> anyhow::Result<()> {
 impl BasicAuthenticator {
     #[allow(dead_code)]
     pub(crate) fn new(username: &str, password_hash: &str) -> anyhow::Result<Self> {
-        Self::from_entries(std::iter::once((username, password_hash)))
+        let user = BasicUser {
+            username: username.to_owned(),
+            password_hash: password_hash.to_owned(),
+            ..BasicUser::default()
+        };
+        Self::from_entries(0, [user])
     }
 
     /// Build the effective credential set from either the legacy scalar pair
     /// or repeated multi-user tables. Mixing the spellings is rejected so it
     /// is always clear which credentials are active.
     pub(crate) fn from_section(auth: &AuthSection) -> anyhow::Result<Self> {
+        Self::from_section_for_listener(auth, 0)
+    }
+
+    pub(crate) fn from_section_for_listener(
+        auth: &AuthSection,
+        listener_index: usize,
+    ) -> anyhow::Result<Self> {
         if !auth.users.is_empty() && (!auth.username.is_empty() || !auth.password_hash.is_empty()) {
             bail!(
                 "auth.username/auth.password_hash cannot be combined with \
@@ -187,30 +244,65 @@ impl BasicAuthenticator {
             );
         }
 
-        Self::from_entries(auth.effective_basic_users())
+        Self::from_entries(listener_index, auth.effective_basic_user_entries())
     }
 
-    fn from_entries<'a>(
-        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    fn from_entries(
+        listener_index: usize,
+        entries: impl IntoIterator<Item = BasicUser>,
     ) -> anyhow::Result<Self> {
         let mut users = HashMap::new();
-        for (index, (username, password_hash)) in entries.into_iter().enumerate() {
+        for (index, user) in entries.into_iter().enumerate() {
             if index >= MAX_BASIC_USERS_PER_LISTENER {
                 bail!(
                     "a Basic listener may configure at most {MAX_BASIC_USERS_PER_LISTENER} users"
                 );
             }
-            check_username(username).with_context(|| format!("invalid Basic user {username:?}"))?;
-            let parsed = PasswordHash::new(password_hash).with_context(|| {
-                format!("Basic user {username:?} password_hash is not a valid PHC password hash")
+            check_username(&user.username)
+                .with_context(|| format!("invalid Basic user {:?}", user.username))?;
+            let parsed = PasswordHash::new(&user.password_hash).with_context(|| {
+                format!(
+                    "Basic user {:?} password_hash is not a valid PHC password hash",
+                    user.username
+                )
             })?;
             if parsed.algorithm.as_str() != "argon2id" {
-                bail!("Basic user {username:?} password_hash must use Argon2id");
+                bail!(
+                    "Basic user {:?} password_hash must use Argon2id",
+                    user.username
+                );
             }
+            if let Some(account_id) = user.account_id.as_deref() {
+                validate_account_id(account_id)
+                    .with_context(|| format!("Basic user {:?}", user.username))?;
+            }
+            let policy = AccountPolicy::from_input(AccountPolicyInput {
+                enabled: user.enabled,
+                allow_tcp: user.allow_tcp,
+                allow_udp: user.allow_udp,
+                allow_ip: user.allow_ip,
+                max_tunnels: user.max_tunnels,
+                tcp_targets: user.tcp_targets.as_ref(),
+                udp_targets: user.udp_targets.as_ref(),
+                ip_targets: user.ip_targets.as_ref(),
+            })
+            .with_context(|| format!("Basic user {:?}", user.username))?;
+            let hash_fingerprint = boring::sha::sha256(user.password_hash.as_bytes());
+            let account = Arc::new(BasicAccount {
+                listener_index,
+                username: user.username,
+                account_id: user.account_id,
+                hash_fingerprint,
+                policy,
+                revocation_epoch: 0,
+            });
 
             let cache_key = HmacSha256Key::generate()
                 .map_err(|_| anyhow::anyhow!("failed to generate authentication cache key"))?;
+            let key_bytes = account.username.as_bytes().to_vec();
+            let username_for_error = account.username.clone();
             let credential = Arc::new(BasicCredential {
+                account,
                 version: parsed.version,
                 params: parsed.params,
                 salt: parsed
@@ -222,17 +314,46 @@ impl BasicAuthenticator {
                 cached: CachedSuccess::new(),
                 verification: Mutex::new(VerificationState::default()),
             });
-            if users
-                .insert(username.as_bytes().to_vec(), credential)
-                .is_some()
-            {
-                bail!("duplicate Basic username {username:?}");
+            if users.insert(key_bytes, credential).is_some() {
+                bail!("duplicate Basic username {username_for_error:?}");
             }
         }
         if users.is_empty() {
             bail!("a Basic listener must configure at least one user");
         }
         Ok(Self { users })
+    }
+
+    pub(crate) fn still_authorizes(&self, account: &BasicAccount) -> bool {
+        self.users
+            .get(account.username.as_bytes())
+            .is_some_and(|current| {
+                let current = &current.account;
+                account_still_authorized(
+                    current.policy.enabled,
+                    current.matches_binding(account),
+                    current.policy == account.policy,
+                    account.revocation_epoch,
+                    current.revocation_epoch,
+                )
+            })
+    }
+
+    fn rebind_epochs(&mut self, previous: &Self, reload_epoch: u64) {
+        for (username, cred_arc) in &mut self.users {
+            let credential =
+                Arc::get_mut(cred_arc).expect("fresh BasicCredential snapshot is uniquely owned");
+            let incoming = Arc::make_mut(&mut credential.account);
+            let prev = previous.users.get(username).map(|c| c.account.as_ref());
+            let unchanged = prev.is_some_and(|prev| prev.matches_binding_and_policy(incoming));
+            incoming.revocation_epoch = next_revocation_epoch(
+                prev.map(BasicAccount::revocation_epoch),
+                prev.is_some_and(|prev| prev.policy.enabled),
+                incoming.policy.enabled,
+                unchanged,
+                reload_epoch,
+            );
+        }
     }
 
     /// Validate a complete Basic credential field value, end to end.
@@ -243,7 +364,7 @@ impl BasicAuthenticator {
     #[cfg(test)]
     pub(crate) fn authenticate(&self, value: Option<&[u8]>) -> bool {
         match self.precheck(value) {
-            AuthPrecheck::Authenticated => true,
+            AuthPrecheck::Authenticated(_) => true,
             AuthPrecheck::Rejected => false,
             AuthPrecheck::NeedsVerify {
                 credential,
@@ -306,9 +427,12 @@ impl BasicAuthenticator {
         let Some(credential) = self.users.get(username) else {
             return AuthPrecheck::Rejected;
         };
+        if !credential.account.policy.enabled {
+            return AuthPrecheck::Rejected;
+        }
 
         if credential.cached(password) {
-            return AuthPrecheck::Authenticated;
+            return AuthPrecheck::Authenticated(Arc::clone(&credential.account));
         }
 
         AuthPrecheck::NeedsVerify {
@@ -323,6 +447,10 @@ impl BasicAuthenticator {
 }
 
 impl BasicCredential {
+    pub(crate) fn account(&self) -> Arc<BasicAccount> {
+        Arc::clone(&self.account)
+    }
+
     fn cached(&self, password: &[u8]) -> bool {
         let (exp_ms, words) = match self.cached.snapshot.read() {
             snapshot::Read::Empty => return false,
@@ -439,19 +567,45 @@ impl SharedBasicAuthenticator {
     pub(crate) fn new(auth: BasicAuthenticator) -> Self {
         Self {
             current: RwLock::new(Arc::new(auth)),
+            generation: atomics::AtomicU64::new(0),
+            changes: tokio::sync::watch::channel(()).0,
         }
     }
 
-    pub(crate) fn precheck(&self, value: Option<&[u8]>) -> AuthPrecheck {
-        self.current
-            .read()
-            .expect("Basic credential set poisoned")
-            .precheck(value)
+    pub(crate) fn load(&self) -> Arc<BasicAuthenticator> {
+        Arc::clone(&self.current.read().expect("Basic credential set poisoned"))
     }
 
-    pub(crate) fn replace(&self, auth: BasicAuthenticator) -> usize {
+    pub(crate) fn precheck(&self, value: Option<&[u8]>) -> AuthPrecheck {
+        self.load().precheck(value)
+    }
+
+    pub(crate) fn still_authorizes(&self, account: &BasicAccount) -> bool {
+        self.load().still_authorizes(account)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(atomics::Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn replace(&self, mut auth: BasicAuthenticator) -> usize {
         let count = auth.len();
-        *self.current.write().expect("Basic credential set poisoned") = Arc::new(auth);
+        let mut current = self.current.write().expect("Basic credential set poisoned");
+        let next_generation = self
+            .generation
+            .load(atomics::Ordering::Relaxed)
+            .checked_add(1)
+            .expect("Basic reload generation overflow");
+        auth.rebind_epochs(&current, next_generation);
+        *current = Arc::new(auth);
+        self.generation
+            .store(next_generation, atomics::Ordering::Release);
+        drop(current);
+        self.changes.send_replace(());
         count
     }
 }
@@ -459,7 +613,7 @@ impl SharedBasicAuthenticator {
 /// Result of the cheap half of authentication.
 pub(crate) enum AuthPrecheck {
     /// The current credential snapshot has recently verified this password.
-    Authenticated,
+    Authenticated(Arc<BasicAccount>),
     /// Rejected without hashing.
     Rejected,
     /// Well formed and the username matches; the password still needs the
@@ -526,7 +680,7 @@ mod tests {
 
     fn authenticate_shared(auth: &SharedBasicAuthenticator, value: &[u8]) -> bool {
         match auth.precheck(Some(value)) {
-            AuthPrecheck::Authenticated => true,
+            AuthPrecheck::Authenticated(_) => true,
             AuthPrecheck::Rejected => false,
             AuthPrecheck::NeedsVerify {
                 credential,
@@ -548,7 +702,7 @@ mod tests {
         assert!(auth.authenticate(Some(&good)));
         assert!(matches!(
             auth.precheck(Some(&good)),
-            AuthPrecheck::Authenticated
+            AuthPrecheck::Authenticated(_)
         ));
         assert!(matches!(auth.precheck(None), AuthPrecheck::Rejected));
         assert!(matches!(
@@ -578,7 +732,7 @@ mod tests {
         assert!(authenticate_shared(&shared, &good));
         assert!(matches!(
             shared.precheck(Some(&good)),
-            AuthPrecheck::Authenticated
+            AuthPrecheck::Authenticated(_)
         ));
         shared.replace(BasicAuthenticator::new(USERNAME, password_hash()).unwrap());
         assert!(matches!(
@@ -667,10 +821,12 @@ mod tests {
                 BasicUser {
                     username: "alice".into(),
                     password_hash: hash_password(b"alice-secret").unwrap(),
+                    ..BasicUser::default()
                 },
                 BasicUser {
                     username: "bob".into(),
                     password_hash: hash_password(b"bob-secret").unwrap(),
+                    ..BasicUser::default()
                 },
             ],
         })
@@ -695,10 +851,12 @@ mod tests {
                 BasicUser {
                     username: "alice".into(),
                     password_hash: hash.clone(),
+                    ..BasicUser::default()
                 },
                 BasicUser {
                     username: "alice".into(),
                     password_hash: hash.clone(),
+                    ..BasicUser::default()
                 },
             ],
         };
@@ -710,6 +868,7 @@ mod tests {
             users: vec![BasicUser {
                 username: "alice".into(),
                 password_hash: hash,
+                ..BasicUser::default()
             }],
             ..duplicate
         };
@@ -831,7 +990,7 @@ mod tests {
                     for _ in 0..2_000 {
                         assert!(matches!(
                             auth.precheck(Some(&good)),
-                            AuthPrecheck::Authenticated
+                            AuthPrecheck::Authenticated(_)
                         ));
                         assert!(matches!(
                             auth.precheck(Some(&wrong)),
@@ -846,5 +1005,235 @@ mod tests {
         for reader in readers {
             reader.join().unwrap();
         }
+    }
+
+    #[test]
+    fn disabled_basic_user_is_rejected_before_hashing() {
+        let auth = BasicAuthenticator::from_section_for_listener(
+            &AuthSection {
+                enabled: true,
+                mode: AuthMode::Basic,
+                stealth: true,
+                username: String::new(),
+                password_hash: String::new(),
+                users: vec![
+                    BasicUser {
+                        username: "disabled-user".into(),
+                        password_hash: password_hash().into(),
+                        enabled: false,
+                        ..BasicUser::default()
+                    },
+                    BasicUser {
+                        username: USERNAME.into(),
+                        password_hash: password_hash().into(),
+                        ..BasicUser::default()
+                    },
+                ],
+            },
+            0,
+        )
+        .unwrap();
+
+        let disabled_hdr = authorization("disabled-user", PASSWORD);
+        assert!(matches!(
+            auth.precheck(Some(&disabled_hdr)),
+            AuthPrecheck::Rejected
+        ));
+        let enabled_hdr = authorization(USERNAME, PASSWORD);
+        assert!(matches!(
+            auth.precheck(Some(&enabled_hdr)),
+            AuthPrecheck::NeedsVerify { .. }
+        ));
+    }
+
+    #[test]
+    fn still_authorizes_detects_disabled_rotated_removed_and_policy_edits() {
+        let make_auth = |listener_index: usize, user: BasicUser| {
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users: vec![user],
+                },
+                listener_index,
+            )
+            .unwrap()
+        };
+
+        let base_user = BasicUser {
+            username: "alice".into(),
+            password_hash: hash_password(b"secret-1").unwrap(),
+            account_id: Some("shared-alice".into()),
+            max_tunnels: Some(2),
+            ..BasicUser::default()
+        };
+        let initial = make_auth(0, base_user.clone());
+        let AuthPrecheck::NeedsVerify { credential, .. } =
+            initial.precheck(Some(&authorization("alice", "secret-1")))
+        else {
+            panic!("expected NeedsVerify");
+        };
+        let snapshot = credential.account();
+
+        assert!(initial.still_authorizes(&snapshot));
+
+        let same_other_salt = BasicUser {
+            password_hash: base_user.password_hash.clone(),
+            ..base_user.clone()
+        };
+        assert!(make_auth(0, same_other_salt).still_authorizes(&snapshot));
+        assert!(!make_auth(1, base_user.clone()).still_authorizes(&snapshot));
+
+        let disabled = BasicUser {
+            enabled: false,
+            ..base_user.clone()
+        };
+        assert!(!make_auth(0, disabled).still_authorizes(&snapshot));
+
+        let rotated = BasicUser {
+            password_hash: hash_password(b"secret-2").unwrap(),
+            ..base_user.clone()
+        };
+        assert!(!make_auth(0, rotated).still_authorizes(&snapshot));
+
+        let policy_changed = BasicUser {
+            max_tunnels: Some(1),
+            ..base_user.clone()
+        };
+        assert!(!make_auth(0, policy_changed).still_authorizes(&snapshot));
+
+        let account_id_changed = BasicUser {
+            account_id: Some("other-id".into()),
+            ..base_user.clone()
+        };
+        assert!(!make_auth(0, account_id_changed).still_authorizes(&snapshot));
+
+        let bad_disabled_id = BasicUser {
+            enabled: false,
+            account_id: Some("has space".into()),
+            ..base_user.clone()
+        };
+        assert!(
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users: vec![bad_disabled_id],
+                },
+                0,
+            )
+            .is_err()
+        );
+
+        let renamed = BasicUser {
+            username: "bob".into(),
+            ..base_user
+        };
+        assert!(!make_auth(0, renamed).still_authorizes(&snapshot));
+    }
+
+    #[test]
+    fn continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_session() {
+        let make_auth = |users: Vec<BasicUser>| {
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users,
+                },
+                0,
+            )
+            .unwrap()
+        };
+        let alice = BasicUser {
+            username: "alice".into(),
+            password_hash: hash_password(b"alice-secret").unwrap(),
+            account_id: Some("shared-alice".into()),
+            max_tunnels: Some(2),
+            ..BasicUser::default()
+        };
+        let bob = BasicUser {
+            username: "bob".into(),
+            password_hash: hash_password(b"bob-secret").unwrap(),
+            ..BasicUser::default()
+        };
+
+        let shared = SharedBasicAuthenticator::new(make_auth(vec![alice.clone(), bob.clone()]));
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected alice credential");
+        };
+        let alice_initial = c_a.account();
+        let AuthPrecheck::NeedsVerify {
+            credential: c_b, ..
+        } = shared.precheck(Some(&authorization("bob", "bob-secret")))
+        else {
+            panic!("expected bob credential");
+        };
+        let bob_initial = c_b.account();
+
+        // Reload 1: disable alice -> Reload 2: restore identical alice.
+        shared.replace(make_auth(vec![
+            BasicUser {
+                enabled: false,
+                ..alice.clone()
+            },
+            bob.clone(),
+        ]));
+        shared.replace(make_auth(vec![alice.clone(), bob.clone()]));
+        assert!(!shared.still_authorizes(&alice_initial));
+        assert!(shared.still_authorizes(&bob_initial));
+
+        // Fresh login after restore gets the new epoch and survives an unrelated reload.
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a2, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected restored alice credential");
+        };
+        let alice_restored = c_a2.account();
+        assert_ne!(
+            alice_restored.revocation_epoch(),
+            alice_initial.revocation_epoch()
+        );
+        assert!(shared.still_authorizes(&alice_restored));
+
+        // Reload 3: remove alice -> Reload 4: re-add identical alice.
+        shared.replace(make_auth(vec![bob.clone()]));
+        shared.replace(make_auth(vec![alice.clone(), bob.clone()]));
+        assert!(!shared.still_authorizes(&alice_initial));
+        assert!(!shared.still_authorizes(&alice_restored));
+        assert!(shared.still_authorizes(&bob_initial));
+
+        // Reload 5: tweak alice policy -> Reload 6: revert alice policy.
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a3, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected re-added alice credential");
+        };
+        let alice_readded = c_a3.account();
+        assert!(shared.still_authorizes(&alice_readded));
+        shared.replace(make_auth(vec![
+            BasicUser {
+                max_tunnels: Some(1),
+                ..alice.clone()
+            },
+            bob.clone(),
+        ]));
+        shared.replace(make_auth(vec![alice, bob]));
+        assert!(!shared.still_authorizes(&alice_readded));
+        assert!(shared.still_authorizes(&bob_initial));
     }
 }

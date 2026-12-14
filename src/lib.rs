@@ -1,5 +1,6 @@
 pub use masque_wire::{capsule, datagram, dns, ip_packet, uri, varint};
 
+pub mod account;
 pub mod address_pool;
 mod admission;
 pub(crate) use std::collections::hash_map::RandomState as AdmissionHash;

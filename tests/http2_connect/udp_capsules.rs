@@ -363,6 +363,7 @@ async fn proxy_status_is_opt_in_and_requires_authentication() {
         config.listeners[0].auth.users = vec![BasicUser {
             username: "test-user".into(),
             password_hash: password_hash.clone(),
+            ..BasicUser::default()
         }];
         let (server_addr, server_task) = spawn_http2_config(config).await;
         let (client, driver) = connect_h2(server_addr).await;

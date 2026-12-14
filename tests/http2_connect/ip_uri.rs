@@ -339,6 +339,7 @@ async fn ip_uri_validation_does_not_create_an_unauthenticated_stealth_oracle() {
     config.listeners[0].auth.users = vec![BasicUser {
         username: "alice".into(),
         password_hash: masque::auth::hash_password(b"alice-secret").unwrap(),
+        ..BasicUser::default()
     }];
     let (addr, server_task) = spawn_http2_config(config).await;
     let (mut client, driver) = connect_h2(addr).await;

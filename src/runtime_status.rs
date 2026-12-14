@@ -101,14 +101,7 @@ fn sections(
         .iter()
         .map(|listener| {
             if listener.auth.basic_enabled() {
-                let users: Vec<_> = listener
-                    .auth
-                    .effective_basic_users()
-                    .into_iter()
-                    .map(|(username, password_hash)| {
-                        serde_json::json!({"username": username, "password_hash": password_hash})
-                    })
-                    .collect();
+                let users = listener.auth.effective_basic_user_entries();
                 serde_json::json!(users)
             } else {
                 serde_json::json!([])
@@ -319,3 +312,81 @@ mod socket {
 pub use socket::StatusServer;
 #[cfg(unix)]
 pub(crate) use socket::{read, start};
+
+#[cfg(test)]
+mod multi_account_status_tests {
+    use super::*;
+    use crate::config::{AuthMode, BasicUser, ClientEntry};
+
+    #[test]
+    fn per_account_policy_changes_mark_sections_reload_required() {
+        let dir = std::env::temp_dir().join(format!("masque-status-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("masque.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+
+        let mut config = ServerConfig::default();
+        config.listeners[0].auth.enabled = true;
+        config.listeners[0].auth.mode = AuthMode::Basic;
+        config.listeners[0].auth.users = vec![BasicUser {
+            username: "alice".into(),
+            password_hash: "hash".into(),
+            max_tunnels: Some(5),
+            ..BasicUser::default()
+        }];
+        config.listeners.push(crate::config::ListenerSection {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            transport: crate::config::ListenerTransport::Http2,
+            shards: 1,
+            max_datagram_size: None,
+            tcp_targets: None,
+            udp_targets: None,
+            auth: crate::config::AuthSection {
+                enabled: true,
+                mode: AuthMode::ClientCert,
+                ..Default::default()
+            },
+        });
+        config.clients = vec![ClientEntry {
+            name: "laptop".into(),
+            public_key: "key".into(),
+            enabled: true,
+            ..ClientEntry::default()
+        }];
+
+        let loaded = LoadedConfig::new(
+            &config,
+            Some(&cfg_path),
+            TlsFingerprints {
+                identity: [1u8; 32],
+                ech: None,
+            },
+        )
+        .unwrap();
+        let snapshot = loaded.0.lock().unwrap().clone();
+
+        let mut edited = config.clone();
+        edited.listeners[0].auth.users[0].account_id = Some("shared-alice".into());
+        edited.listeners[0].auth.users[0].max_tunnels = Some(2);
+        edited.clients[0].enabled = false;
+        let diff = snapshot
+            .compare(
+                &cfg_path,
+                &edited,
+                TlsFingerprints {
+                    identity: [1u8; 32],
+                    ech: None,
+                },
+            )
+            .unwrap();
+        let basic_status = diff
+            .iter()
+            .find(|(name, _)| name == "basic_credentials")
+            .unwrap()
+            .1;
+        let clients_status = diff.iter().find(|(name, _)| name == "clients").unwrap().1;
+        assert_eq!(basic_status, "reload required");
+        assert_eq!(clients_status, "reload required");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

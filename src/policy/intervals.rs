@@ -250,17 +250,21 @@ pub(super) fn effective_v6_with_mapped_v4(
     out.into_boxed_slice()
 }
 
-pub(super) fn intersect_intervals<T: Ord + Copy>(a: &[(T, T)], b: &[(T, T)]) -> Box<[(T, T)]> {
-    if a.is_empty() || b.is_empty() {
-        return Box::default();
-    }
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0, 0);
+/// Intersect two sorted, canonical interval lists into `out`.
+/// `out` must have length at least `a.len() + b.len()`.
+#[allow(dead_code)]
+pub(super) fn intersect_intervals_into<T: Ord + Copy>(
+    a: &[(T, T)],
+    b: &[(T, T)],
+    out: &mut [(T, T)],
+) -> usize {
+    let (mut i, mut j, mut out_len) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);
         let end = a[i].1.min(b[j].1);
         if start <= end {
-            out.push((start, end));
+            out[out_len] = (start, end);
+            out_len += 1;
         }
         if a[i].1 < b[j].1 {
             i += 1;
@@ -268,6 +272,16 @@ pub(super) fn intersect_intervals<T: Ord + Copy>(a: &[(T, T)], b: &[(T, T)]) -> 
             j += 1;
         }
     }
+    out_len
+}
+
+pub(super) fn intersect_intervals<T: Ord + Copy>(a: &[(T, T)], b: &[(T, T)]) -> Box<[(T, T)]> {
+    if a.is_empty() || b.is_empty() {
+        return Box::default();
+    }
+    let mut out = vec![a[0]; a.len() + b.len()];
+    let len = intersect_intervals_into(a, b, &mut out);
+    out.truncate(len);
     out.into_boxed_slice()
 }
 

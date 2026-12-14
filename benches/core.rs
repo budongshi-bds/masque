@@ -10,7 +10,7 @@ use masque::capsule::{CapsuleFrame, encoder as capsule_encoder};
 use masque::datagram::{self, HttpDatagram};
 use masque::policy::TargetPolicy;
 use masque::routing::{RoutingTable, TunnelOwner};
-use masque::{config, crypto, fxhash};
+use masque::{account, config, crypto, fxhash};
 
 // Measure the server's implementations without exposing internal APIs.
 #[expect(dead_code, reason = "the benchmark uses only the warm path")]
@@ -381,7 +381,7 @@ fn bench_auth_and_retry() {
     bench("auth/warm-cache-hit", None, || {
         matches!(
             auth.precheck(Some(black_box(authorization))),
-            auth::AuthPrecheck::Authenticated
+            auth::AuthPrecheck::Authenticated(_)
         )
     });
 

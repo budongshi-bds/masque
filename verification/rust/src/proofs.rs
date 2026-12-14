@@ -1,5 +1,9 @@
 //! Kani compiles the same private modules used by the server.
 
+#[allow(dead_code)]
+#[path = "../../../src/account/rules.rs"]
+mod account_rules;
+
 #[path = "../../../src/policy/intervals.rs"]
 mod intervals;
 
@@ -1244,6 +1248,390 @@ fn connect_ip_scope_narrowing() {
         }
         Err(RouteAdvertisementError::TooManyRoutes) => {
             assert!(active > MAX_ADVERTISED_ROUTES);
+        }
+    }
+}
+
+#[kani::proof]
+fn account_protocol_and_revocation_monotonicity() {
+    use account_rules::{ProxyProtocol, account_still_authorized, protocol_allowed};
+
+    let global_enabled: bool = kani::any();
+    let account_enabled: bool = kani::any();
+    let allow_tcp: Option<bool> = kani::any();
+    let allow_udp: Option<bool> = kani::any();
+    let allow_ip: Option<bool> = kani::any();
+    let protocol = match kani::any::<u8>() % 3 {
+        0 => ProxyProtocol::Tcp,
+        1 => ProxyProtocol::Udp,
+        _ => ProxyProtocol::Ip,
+    };
+
+    let allowed = protocol_allowed(
+        global_enabled,
+        account_enabled,
+        allow_tcp,
+        allow_udp,
+        allow_ip,
+        protocol,
+    );
+    let override_allows = match protocol {
+        ProxyProtocol::Tcp => allow_tcp.unwrap_or(true),
+        ProxyProtocol::Udp => allow_udp.unwrap_or(true),
+        ProxyProtocol::Ip => allow_ip.unwrap_or(true),
+    };
+    assert_eq!(
+        allowed,
+        global_enabled && account_enabled && override_allows
+    );
+
+    let current_enabled: bool = kani::any();
+    let credential_matches: bool = kani::any();
+    let policy_matches: bool = kani::any();
+    let session_epoch: u64 = kani::any();
+    let current_epoch: u64 = kani::any();
+    assert_eq!(
+        account_still_authorized(
+            current_enabled,
+            credential_matches,
+            policy_matches,
+            session_epoch,
+            current_epoch,
+        ),
+        current_enabled && credential_matches && policy_matches && session_epoch == current_epoch
+    );
+}
+
+#[kani::proof]
+fn account_revocation_epoch_monotonicity() {
+    use account_rules::{account_still_authorized, next_revocation_epoch};
+
+    let e0: u64 = kani::any();
+    let e1: u64 = kani::any();
+    let e2: u64 = kani::any();
+    kani::assume(e0 < e1 && e1 < e2);
+
+    let present1: bool = kani::any();
+    let enabled1: bool = kani::any();
+    let unchanged1: bool = kani::any();
+    let present2: bool = kani::any();
+    let enabled2: bool = kani::any();
+    let unchanged2: bool = kani::any();
+
+    let epoch1 = if present1 {
+        Some(next_revocation_epoch(
+            Some(e0),
+            true,
+            enabled1,
+            unchanged1,
+            e1,
+        ))
+    } else {
+        None
+    };
+    let still_auth_t1 = present1
+        && epoch1.is_some_and(|cur| account_still_authorized(enabled1, unchanged1, true, e0, cur));
+    assert_eq!(still_auth_t1, present1 && enabled1 && unchanged1);
+
+    let epoch2 = if present2 {
+        Some(next_revocation_epoch(
+            epoch1,
+            present1 && enabled1,
+            enabled2,
+            unchanged2,
+            e2,
+        ))
+    } else {
+        None
+    };
+
+    // Even when reload 2 restores identical bindings/policy to t0, an intermediate
+    // disable, removal, or edit at t1 permanently revokes any t0 session.
+    let still_auth_old_t2 = present2
+        && epoch2.is_some_and(|cur| account_still_authorized(enabled2, true, true, e0, cur));
+    let continuously_unchanged =
+        present1 && enabled1 && unchanged1 && present2 && enabled2 && unchanged2;
+    assert_eq!(still_auth_old_t2, continuously_unchanged);
+
+    if !present1 || !enabled1 || !unchanged1 {
+        assert!(!still_auth_old_t2);
+    }
+
+    // A fresh session minted under t2's epoch is authorized iff t2 is present & enabled.
+    if let Some(fresh_e2) = epoch2 {
+        assert_eq!(
+            account_still_authorized(enabled2, true, true, fresh_e2, fresh_e2),
+            enabled2
+        );
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn account_connect_ip_bidirectional_policy_monotonicity() {
+    use account_rules::{connect_ip_egress_allowed, connect_ip_ingress_allowed};
+    use ip_scope_rules::{RawTargetBounds, allows_protocol, allows_target_addr};
+
+    // Outer CONNECT-IP policy -> account-narrowed CONNECT-IP policy (IPv4 canonical ranges, zero heap).
+    let (oa1, oa2, od1, od2): (u32, u32, u32, u32) = kani::any();
+    let (aa1, aa2, ad1, ad2): (u32, u32, u32, u32) = kani::any();
+    kani::assume(oa1 <= oa2 && od1 <= od2 && aa1 <= aa2 && ad1 <= ad2);
+    let account_has_allow: bool = kani::any();
+
+    let outer_allow = [(oa1, oa2)];
+    let outer_deny = [(od1, od2)];
+    let mut acct_allow_buf = [(0u32, 0u32); 2];
+    let acct_allow_len = if account_has_allow {
+        intervals::intersect_intervals_into(&outer_allow, &[(aa1, aa2)], &mut acct_allow_buf)
+    } else {
+        acct_allow_buf[0] = outer_allow[0];
+        1
+    };
+    let acct_allow = &acct_allow_buf[..acct_allow_len];
+
+    let mut acct_deny_buf = [(0u32, 0u32); 2];
+    let acct_deny_len =
+        intervals::union_canonical_into(&outer_deny, &[(ad1, ad2)], &mut acct_deny_buf);
+    let acct_deny = &acct_deny_buf[..acct_deny_len];
+
+    let outer_allows = |ip: u32| {
+        intervals::contains_interval(ip, &outer_allow)
+            && !intervals::contains_interval(ip, &outer_deny)
+    };
+    let acct_allows = |ip: u32| {
+        intervals::contains_interval(ip, acct_allow) && !intervals::contains_interval(ip, acct_deny)
+    };
+
+    let has_target_scope: bool = kani::any();
+    let (s_start, s_end): (u32, u32) = kani::any();
+    kani::assume(s_start <= s_end);
+    let bounds = if has_target_scope {
+        RawTargetBounds::V4(s_start, s_end)
+    } else {
+        RawTargetBounds::Any
+    };
+    let scoped_proto: Option<u8> = kani::any();
+    kani::assume(scoped_proto != Some(0));
+
+    let src_assigned: bool = kani::any();
+    let egress_dst: u32 = kani::any();
+    let egress_proto: Option<u8> = kani::any();
+    let ingress_src: u32 = kani::any();
+    let ingress_proto: Option<u8> = kani::any();
+
+    let scope_egress_ok = allows_target_addr(bounds, Some(egress_dst), None)
+        && allows_protocol(scoped_proto, 4, egress_proto);
+    let scope_ingress_ok = allows_target_addr(bounds, Some(ingress_src), None)
+        && allows_protocol(scoped_proto, 4, ingress_proto);
+
+    let outer_egress =
+        connect_ip_egress_allowed(src_assigned, outer_allows(egress_dst), scope_egress_ok);
+    let acct_egress =
+        connect_ip_egress_allowed(src_assigned, acct_allows(egress_dst), scope_egress_ok);
+    assert!(!acct_egress || outer_egress);
+
+    // Ordinary ingress packets (no ICMP error exception) must obey account IP policy on both
+    // scoped and unscoped tunnels and never widen the outer policy.
+    let outer_ordinary_ingress =
+        connect_ip_ingress_allowed(outer_allows(ingress_src), scope_ingress_ok, false);
+    let acct_ordinary_ingress =
+        connect_ip_ingress_allowed(acct_allows(ingress_src), scope_ingress_ok, false);
+    assert!(!acct_ordinary_ingress || outer_ordinary_ingress);
+    if !acct_allows(ingress_src) {
+        assert!(!acct_ordinary_ingress);
+    }
+
+    // RFC 9484 §6 quoted ICMP error exception permits ingress iff the embedded outbound target
+    // passes both the narrowed account IP policy and tunnel scope.
+    let is_icmp = ingress_proto == Some(1);
+    let dst_assigned: bool = kani::any();
+    let quoted_src_matches_dst: bool = kani::any();
+    let quoted_dst: u32 = kani::any();
+    let quoted_proto: Option<u8> = kani::any();
+    let quoted_scope_ok = allows_target_addr(bounds, Some(quoted_dst), None)
+        && allows_protocol(scoped_proto, 4, quoted_proto);
+
+    let outer_quoted_ok = is_icmp
+        && dst_assigned
+        && quoted_src_matches_dst
+        && outer_allows(quoted_dst)
+        && quoted_scope_ok;
+    let acct_quoted_ok = is_icmp
+        && dst_assigned
+        && quoted_src_matches_dst
+        && acct_allows(quoted_dst)
+        && quoted_scope_ok;
+
+    let outer_ingress =
+        connect_ip_ingress_allowed(outer_allows(ingress_src), scope_ingress_ok, outer_quoted_ok);
+    let acct_ingress =
+        connect_ip_ingress_allowed(acct_allows(ingress_src), scope_ingress_ok, acct_quoted_ok);
+    assert!(!acct_ingress || outer_ingress);
+    if !acct_allows(ingress_src) && (!acct_allows(quoted_dst) || !is_icmp || !dst_assigned) {
+        assert!(!acct_ingress);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn account_port_and_cidr_narrowing() {
+    use account_rules::narrow_ports_into;
+
+    // Three-layer port narrowing (`global/unrestricted -> listener -> account`), zero-heap.
+    let listener_some: bool = kani::any();
+    let account_some: bool = kani::any();
+    let listener_len: usize = kani::any();
+    let account_len: usize = kani::any();
+    kani::assume(listener_len <= 2 && account_len <= 2);
+    let l_buf: [u16; 2] = kani::any();
+    let a_buf: [u16; 2] = kani::any();
+    if listener_len == 2 {
+        kani::assume(l_buf[0] < l_buf[1]);
+    }
+    if account_len == 2 {
+        kani::assume(a_buf[0] < a_buf[1]);
+    }
+    let listener = listener_some.then_some(&l_buf[..listener_len]);
+    let account = account_some.then_some(&a_buf[..account_len]);
+    let mut port_out = [0u16; 2];
+    let narrowed_len = narrow_ports_into(listener, account, &mut port_out);
+    assert_eq!(
+        narrowed_len.is_none(),
+        listener.is_none() && account.is_none()
+    );
+
+    let probe_port: u16 = kani::any();
+    let in_slice = |slice: &[u16], port: u16| slice.iter().any(|&p| p == port);
+    if let Some(len) = narrowed_len {
+        let ports = &port_out[..len];
+        if len == 2 {
+            assert!(ports[0] < ports[1]);
+        }
+        assert_eq!(
+            in_slice(ports, probe_port),
+            listener.is_none_or(|s| in_slice(s, probe_port))
+                && account.is_none_or(|s| in_slice(s, probe_port))
+        );
+    }
+
+    // Three-layer IPv4 CIDR narrowing (`global -> listener -> account`), zero-heap.
+    let (ag1, ag2, dg1, dg2): (u32, u32, u32, u32) = kani::any();
+    let (al1, al2, dl1, dl2): (u32, u32, u32, u32) = kani::any();
+    let (aa1, aa2, da1, da2): (u32, u32, u32, u32) = kani::any();
+    kani::assume(ag1 <= ag2 && dg1 <= dg2);
+    kani::assume(al1 <= al2 && dl1 <= dl2);
+    kani::assume(aa1 <= aa2 && da1 <= da2);
+    let listener_has_allow: bool = kani::any();
+    let account_has_allow: bool = kani::any();
+
+    let g_allow = [(ag1, ag2)];
+    let g_deny = [(dg1, dg2)];
+
+    let mut l_allow_buf = [(0u32, 0u32); 2];
+    let l_allow_len = if listener_has_allow {
+        intervals::intersect_intervals_into(&g_allow, &[(al1, al2)], &mut l_allow_buf)
+    } else {
+        l_allow_buf[0] = g_allow[0];
+        1
+    };
+    let l_allow = &l_allow_buf[..l_allow_len];
+
+    let mut l_deny_buf = [(0u32, 0u32); 2];
+    let l_deny_len = intervals::union_canonical_into(&g_deny, &[(dl1, dl2)], &mut l_deny_buf);
+    let l_deny = &l_deny_buf[..l_deny_len];
+
+    let mut a_allow_buf = [(0u32, 0u32); 3];
+    let a_allow_len = if account_has_allow {
+        intervals::intersect_intervals_into(l_allow, &[(aa1, aa2)], &mut a_allow_buf)
+    } else {
+        for idx in 0..l_allow_len {
+            a_allow_buf[idx] = l_allow[idx];
+        }
+        l_allow_len
+    };
+    let a_allow = &a_allow_buf[..a_allow_len];
+
+    let mut a_deny_buf = [(0u32, 0u32); 3];
+    let a_deny_len = intervals::union_canonical_into(l_deny, &[(da1, da2)], &mut a_deny_buf);
+    let a_deny = &a_deny_buf[..a_deny_len];
+
+    let x: u32 = kani::any();
+    let allowed_global =
+        intervals::contains_interval(x, &g_allow) && !intervals::contains_interval(x, &g_deny);
+    let allowed_listener =
+        intervals::contains_interval(x, l_allow) && !intervals::contains_interval(x, l_deny);
+    let allowed_account =
+        intervals::contains_interval(x, a_allow) && !intervals::contains_interval(x, a_deny);
+
+    assert!(!allowed_listener || allowed_global);
+    assert!(!allowed_account || allowed_listener);
+    assert_eq!(
+        allowed_account,
+        allowed_global
+            && (!listener_has_allow || (al1 <= x && x <= al2))
+            && !(dl1 <= x && x <= dl2)
+            && (!account_has_allow || (aa1 <= x && x <= aa2))
+            && !(da1 <= x && x <= da2)
+    );
+}
+
+#[kani::proof]
+fn account_tunnel_quota_accounting() {
+    use account_rules::{quota_admit_step, quota_release_step};
+
+    let active: usize = kani::any();
+    let has_limit: bool = kani::any();
+    let cap: usize = kani::any();
+    let limit = has_limit.then_some(cap);
+    let (admitted, next) = quota_admit_step(active, limit);
+
+    if admitted {
+        assert!(active < usize::MAX);
+        assert_eq!(next, active + 1);
+        assert!(limit.is_none_or(|c| next <= c));
+        assert_eq!(quota_release_step(next), active);
+    } else {
+        assert_eq!(next, active);
+        assert!(active == usize::MAX || limit.is_some_and(|c| active >= c));
+    }
+    assert_eq!(quota_release_step(0), 0);
+}
+
+#[kani::proof]
+fn account_shared_cap_consistency() {
+    use account_rules::{quota_admit_step, quota_release_step, shared_account_cap_consistent};
+
+    let cap_a: Option<usize> = kani::any();
+    let cap_b: Option<usize> = kani::any();
+    let cap_c: Option<usize> = kani::any();
+    let active: usize = kani::any();
+
+    let consistent = shared_account_cap_consistent(cap_a, cap_b);
+    assert_eq!(consistent, cap_a == cap_b);
+    assert_eq!(consistent, shared_account_cap_consistent(cap_b, cap_a));
+    if consistent && shared_account_cap_consistent(cap_b, cap_c) {
+        assert!(shared_account_cap_consistent(cap_a, cap_c));
+    }
+    if let (Some(a), Some(b)) = (cap_a, cap_b)
+        && a != b
+    {
+        assert!(!consistent);
+    }
+    if cap_a.is_some() != cap_b.is_some() {
+        assert!(!consistent);
+    }
+
+    if consistent {
+        let (admit_a, next_a) = quota_admit_step(active, cap_a);
+        let (admit_b, next_b) = quota_admit_step(active, cap_b);
+        assert_eq!(admit_a, admit_b);
+        assert_eq!(next_a, next_b);
+
+        if admit_a {
+            let (_admit_second, after_second) = quota_admit_step(next_a, cap_b);
+            assert!(cap_a.is_none_or(|c| after_second <= c));
+            assert!(cap_b.is_none_or(|c| after_second <= c));
+            assert_eq!(quota_release_step(next_a), active);
         }
     }
 }

@@ -4,9 +4,13 @@
 // packets between the QUIC client and a shared TUN device.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::account::AccountTunnelGuard;
+use crate::auth::BasicAccount;
 use crate::datagram::DatagramHeader;
+use crate::policy::TargetPolicy;
 use crate::tunnel::ip_scope::ConnectIpScope;
 
 /// State for a single CONNECT-IP tunnel.
@@ -17,10 +21,14 @@ pub struct IpTunnel {
     pub assigned_addrs: Vec<IpAddr>,
     /// Negotiated target/protocol scope from the CONNECT-IP request URI.
     pub scope: ConnectIpScope,
+    /// Effective destination IP policy narrowed for this tunnel's account.
+    pub ip_policy: TargetPolicy,
     /// Timestamp of last packet relayed (either direction).
     pub last_activity: Instant,
     /// Precomputed datagram framing prefix for this stream.
     pub header: DatagramHeader,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
 }
 
 impl IpTunnel {
@@ -32,16 +40,28 @@ impl IpTunnel {
 
     /// Create a scoped CONNECT-IP tunnel for `stream_id`.
     pub fn new_scoped(stream_id: u64, scope: ConnectIpScope) -> Self {
+        Self::new_with_policy(
+            stream_id,
+            scope,
+            TargetPolicy::new(&[], &[]).expect("empty policy is valid"),
+        )
+    }
+
+    /// Create a scoped CONNECT-IP tunnel with its effective destination policy.
+    pub fn new_with_policy(stream_id: u64, scope: ConnectIpScope, ip_policy: TargetPolicy) -> Self {
         Self {
             stream_id,
             assigned_addrs: Vec::new(),
             scope,
+            ip_policy,
             last_activity: Instant::now(),
             // Stream IDs come from quiche's request streams, which are always
             // client-initiated bidi; fall back to stream 0's framing rather
             // than panicking if that ever changes.
             header: DatagramHeader::new(stream_id)
                 .unwrap_or_else(|_| DatagramHeader::new(0).unwrap()),
+            basic_account: None,
+            account_guard: None,
         }
     }
 

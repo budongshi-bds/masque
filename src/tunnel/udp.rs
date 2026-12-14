@@ -15,6 +15,8 @@ use tracing::debug;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 
+use crate::account::AccountTunnelGuard;
+use crate::auth::BasicAccount;
 use crate::metrics::ShardMetrics;
 use crate::net::target_udp::{self, TARGET_BATCH_SIZE};
 use crate::policy::TargetPolicy;
@@ -225,6 +227,8 @@ pub(crate) struct PendingUdpTunnel {
     setup_task: Option<JoinHandle<()>>,
     early_datagrams: EarlyUdpDatagrams,
     pub(crate) prepared: Option<PreparedHttp3Udp>,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
 }
 
 impl PendingUdpTunnel {
@@ -238,6 +242,8 @@ impl PendingUdpTunnel {
             setup_task: None,
             early_datagrams: EarlyUdpDatagrams::new(early_udp_budget),
             prepared: None,
+            basic_account: None,
+            account_guard: None,
         }
     }
 
@@ -251,6 +257,8 @@ impl PendingUdpTunnel {
             setup_task: None,
             early_datagrams,
             prepared: None,
+            basic_account: None,
+            account_guard: None,
         }
     }
 
@@ -420,6 +428,8 @@ pub struct UdpTunnel {
     /// Whether target-side UDP segmentation offload is active on Linux.
     #[cfg(target_os = "linux")]
     udp_gso: bool,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
 }
 
 impl UdpTunnel {
@@ -454,6 +464,8 @@ impl UdpTunnel {
             in_flush_list: false,
             #[cfg(target_os = "linux")]
             udp_gso: false,
+            basic_account: None,
+            account_guard: None,
         })
     }
 
@@ -481,6 +493,8 @@ impl UdpTunnel {
             in_flush_list: false,
             #[cfg(target_os = "linux")]
             udp_gso,
+            basic_account: None,
+            account_guard: None,
         }
     }
 
@@ -503,6 +517,8 @@ impl UdpTunnel {
             send_stage: Vec::new(),
             in_flush_list: false,
             udp_gso,
+            basic_account: None,
+            account_guard: None,
         }
     }
 

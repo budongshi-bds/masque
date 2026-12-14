@@ -83,6 +83,7 @@ pub(super) async fn serve(
     mut respond: SendResponse<Bytes>,
     context: ConnectionContext,
     authenticated_identity: Option<Arc<ClientIdentity>>,
+    ip_policy: crate::policy::TargetPolicy,
     capsule_mode: IpCapsuleMode,
     scope: ConnectIpScope,
     _tunnel_slot: OwnedSemaphorePermit,
@@ -92,7 +93,7 @@ pub(super) async fn serve(
         &context.shared,
         authenticated_identity.as_deref(),
         scope,
-        &context.shared.ip_policy,
+        &ip_policy,
     ) {
         Ok(leased) => leased,
         Err(IpLeaseError::PinnedConflict(error)) => {
@@ -115,25 +116,24 @@ pub(super) async fn serve(
         }
     };
 
-    let setup_capsules =
-        match prepare_ip_setup_capsules(&addresses, &scope, &context.shared.ip_policy) {
-            Ok(capsules) => capsules,
-            Err(error) => {
-                context
-                    .shared
-                    .address_pool
-                    .lock()
-                    .expect("address pool poisoned")
-                    .release_all(&addresses);
-                warn!(
-                    stream_id,
-                    ?error,
-                    "HTTP/2 CONNECT-IP setup failed route capacity check"
-                );
-                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
-                return Ok(());
-            }
-        };
+    let setup_capsules = match prepare_ip_setup_capsules(&addresses, &scope, &ip_policy) {
+        Ok(capsules) => capsules,
+        Err(error) => {
+            context
+                .shared
+                .address_pool
+                .lock()
+                .expect("address pool poisoned")
+                .release_all(&addresses);
+            warn!(
+                stream_id,
+                ?error,
+                "HTTP/2 CONNECT-IP setup failed route capacity check"
+            );
+            send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(());
+        }
+    };
 
     let owner = TunnelOwner {
         conn_id: connection_index,
@@ -275,12 +275,7 @@ pub(super) async fn serve(
                         return Ok(());
                     }
                     if !validate_client_ip_packet(
-                        packet,
-                        &addresses,
-                        &context.shared.ip_policy,
-                        &scope,
-                        stream_id,
-                        "http2",
+                        packet, &addresses, &ip_policy, &scope, stream_id, "http2",
                     ) {
                         return Ok(());
                     }
@@ -361,12 +356,7 @@ pub(super) async fn serve(
             };
             if packet.len() <= max_ip_packet
                 && validate_tun_ip_packet(
-                    &packet,
-                    &addresses,
-                    &context.shared.ip_policy,
-                    &scope,
-                    stream_id,
-                    "http2",
+                    &packet, &addresses, &ip_policy, &scope, stream_id, "http2",
                 )
             {
                 capsule_pool.prepare(&mut response_capsules, packet.len().saturating_add(16));
@@ -382,12 +372,7 @@ pub(super) async fn serve(
                 };
                 if packet.len() <= max_ip_packet
                     && validate_tun_ip_packet(
-                        &packet,
-                        &addresses,
-                        &context.shared.ip_policy,
-                        &scope,
-                        stream_id,
-                        "http2",
+                        &packet, &addresses, &ip_policy, &scope, stream_id, "http2",
                     )
                 {
                     if response_capsules.is_empty() {

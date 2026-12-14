@@ -41,7 +41,7 @@ def require(output, pattern):
 def z3():
     require(run("z3", "-version"), r"^Z3 version 5\.4\.1\b")
     properties = []
-    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 7), ("timeouts.smt2", 3)]:
+    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 8), ("timeouts.smt2", 3)]:
         if run("z3", str(MODELS / file)).splitlines() != ["sat", "unsat"] * pairs:
             raise RuntimeError(f"{file}: expected satisfiable domains and unsatisfiable negations")
         properties.append({"file": file, "sat_unsat_pairs": pairs})
@@ -98,7 +98,12 @@ KANI_GROUPS = {
                           "ipv6_pool_cursor", "production_percent_triplet",
                           "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
                           "dns_dual_stack_snapshot_completeness", "dns_udp_tcp_fallback_preserves_truncation",
-                          "dns_permit_lifecycle"}),
+                          "dns_permit_lifecycle", "account_protocol_and_revocation_monotonicity",
+                          "account_revocation_epoch_monotonicity",
+                          "account_port_and_cidr_narrowing",
+                          "account_connect_ip_bidirectional_policy_monotonicity",
+                          "account_tunnel_quota_accounting",
+                          "account_shared_cap_consistency"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {

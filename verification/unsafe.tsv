@@ -93,7 +93,7 @@ masque-server	masque-server	src/net/timer.rs	105:22	linux::Timer::new	target_os 
 masque-server	masque-server	src/net/timer.rs	138:20	linux::Timer::wait_until	target_os = "linux"	block	136
 masque-server	masque-server	src/net/timer.rs	153:33	linux::Timer::wait_until	target_os = "linux"	block	150
 masque-server	development	src/net/timer.rs	263:18	tests::timer_io_failure_preserves_deadline_and_disables_precise_timer	test && target_os = "linux"	block	261
-masque-server	masque-server	src/runtime_status.rs	226:19	socket::start	unix	block	225
+masque-server	masque-server	src/runtime_status.rs	219:19	socket::start	unix	block	218
 masque-server	masque-server	src/server/tls.rs	31:5	disable_early_data	all	block	32
 masque-server	masque-server	src/server/tls.rs	144:25	TlsIdentity::install	all	block	145
 masque-server	masque-server	src/server/tls/ech.rs	102:27	EchKeys::validate_certificate	all	block	99
@@ -115,7 +115,7 @@ masque-server	development	tests/bytes_allocations.rs	27:5	CountingAlloc as Globa
 masque-server	development	tests/bytes_allocations.rs	30:9	CountingAlloc as GlobalAlloc::alloc_zeroed	all	block	29
 masque-server	development	tests/bytes_allocations.rs	33:5	CountingAlloc as GlobalAlloc::realloc	all	fn	35
 masque-server	development	tests/bytes_allocations.rs	36:9	CountingAlloc as GlobalAlloc::realloc	all	block	35
-masque-server	development	tests/http2_connect.rs	245:9	connect_h2_with_connector_and_peer	all	block	246
+masque-server	development	tests/http2_connect.rs	255:9	connect_h2_with_connector_and_peer	all	block	256
 masque-server	development	tests/support/ech.rs	94:5	configure_client	all	block	92
 masque-server	development	tests/support/ech.rs	98:1	ech_info	all	extern	99
 masque-server	development	tests/support/ech.rs	101:15	ech_info	all	block	99

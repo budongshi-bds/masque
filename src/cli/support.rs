@@ -557,6 +557,7 @@ mod tests {
             public_key: "PRIVATE-PUBLIC-KEY".into(),
             ipv4: Some("10.89.0.99".into()),
             ipv6: None,
+            ..Default::default()
         });
         config.listeners[0].auth.enabled = true;
         config.listeners[0].auth.mode = AuthMode::Basic;
@@ -565,6 +566,7 @@ mod tests {
         config.listeners[0].auth.users = vec![BasicUser {
             username: "PRIVATE-USERNAME".into(),
             password_hash: "PRIVATE-PASSWORD-HASH".into(),
+            ..BasicUser::default()
         }];
         let listeners = vec![ResolvedListener {
             listen_addr: config.listeners[0].listen_addr,

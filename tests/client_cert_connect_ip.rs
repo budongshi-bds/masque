@@ -3,8 +3,6 @@
 //! The fixtures use self-signed certificates with enrolled public keys. They
 //! exercise standard and legacy CONNECT-IP request framing and address leases.
 
-use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +15,7 @@ use quiche::h3::NameValue as _;
 
 #[path = "support/mod.rs"]
 mod support;
+use support::{metric_total, scrape_metrics};
 
 use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
 use masque::capsule::{CapsuleFrame, IpAddress};
@@ -275,28 +274,6 @@ fn spawn_server_configured(
         stop: Some(stop_tx),
         thread: Some(thread),
     }
-}
-
-fn scrape_metrics(addr: SocketAddr) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    response
-}
-
-fn metric_total(rendered: &str, name: &str) -> u64 {
-    rendered
-        .lines()
-        .filter(|line| line.starts_with(name))
-        .filter_map(|line| line.rsplit_once(' '))
-        .filter_map(|(_, value)| value.parse::<u64>().ok())
-        .sum()
 }
 
 // ── Client ───────────────────────────────────────────────────────────
@@ -861,6 +838,7 @@ fn fixture_with_retry_and_shards(tag: &str, retry_mode: QuicRetryMode, shards: u
             public_key: public_key_b64(&client_key),
             ipv4: Some(CLIENT_IPV4.into()),
             ipv6: Some(CLIENT_IPV6.into()),
+            ..ClientEntry::default()
         }],
     );
     config.quic.retry_mode = retry_mode;
@@ -977,6 +955,7 @@ fn dual_fixture_with_stealth(tag: &str, stealth: bool) -> DualFixture {
         public_key: public_key_b64(&client_key),
         ipv4: Some(CLIENT_IPV4.into()),
         ipv6: Some(CLIENT_IPV6.into()),
+        ..ClientEntry::default()
     }];
 
     // One shard each, in configuration order.
@@ -2920,6 +2899,7 @@ fn migrated_connections_stay_on_reuseport_owner() {
             public_key: public_key_b64(&client_key),
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }],
     );
     config.listeners[0].shards = 4;
@@ -2996,6 +2976,7 @@ fn migration_to_a_full_source_is_closed() {
             public_key: public_key_b64(&client_key),
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }],
     );
     config.server.max_connections_per_ip = 1;
@@ -3118,12 +3099,14 @@ fn exhausted_address_pool_returns_503_instead_of_an_early_200() {
                 public_key: public_key_b64(&first_key),
                 ipv4: None,
                 ipv6: None,
+                ..ClientEntry::default()
             },
             ClientEntry {
                 name: "second".into(),
                 public_key: public_key_b64(&second_key),
                 ipv4: None,
                 ipv6: None,
+                ..ClientEntry::default()
             },
         ],
     );
@@ -3540,6 +3523,7 @@ fn ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate() 
         public_key: public_key_b64(&peer_key),
         ipv4: Some(CLIENT_IPV4.into()),
         ipv6: None,
+        ..ClientEntry::default()
     };
     let active = dir.path().join("active.pem");
     let previous = dir.path().join("previous.pem");
@@ -3637,6 +3621,7 @@ fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
             public_key: public_key_b64(&client_key),
             ipv4: Some(CLIENT_IPV4.into()),
             ipv6: Some(CLIENT_IPV6.into()),
+            ..ClientEntry::default()
         }],
     );
     server_cfg.quic.retry_mode = QuicRetryMode::Always;
