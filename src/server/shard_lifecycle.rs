@@ -162,6 +162,8 @@ impl Shard {
 
     pub(super) fn cleanup_idle_tunnels(&mut self) {
         let now = Instant::now();
+        let mtu_policy = self.ipv6_mtu_policy();
+        let shared = &self.shared;
         let server = &self.config.server;
         let timeout = Duration::from_secs(server.idle_timeout_secs);
         let tcp_timeout = server.tcp_tunnel_idle_timeout();
@@ -172,6 +174,9 @@ impl Shard {
         let dirty = &mut self.dirty;
 
         for (conn_id, client) in &mut self.connections {
+            if Self::enforce_ipv6_min_datagram_mtu(shared, client, mtu_policy, now) {
+                dirty.mark(client.index);
+            }
             if client
                 .pending_error_responses
                 .expire(&mut client.quic, now, timeout)

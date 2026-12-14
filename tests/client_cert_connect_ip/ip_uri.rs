@@ -1330,3 +1330,92 @@ fn connect_ip_ipv6_native_datagram_aborts_below_min_mtu_while_ipv4_and_capsules_
     let capsule_addrs = assigned_addresses(&mut capsule_client, capsule_stream);
     assert!(capsule_addrs.contains(&IpAddress::V6("fd00:99::2".parse().unwrap())));
 }
+
+#[test]
+fn dplpmtud_immediate_connect_ip_defers_during_probing_and_succeeds_consistently() {
+    let dir = TempDir::new("h3-dplpmtud-immediate");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.discover_pmtu = true;
+    config.quic.pmtud_max_probes = 2;
+    config.quic.max_datagram_size = 1450;
+    config.server.max_connections_per_ip = 32;
+    config.ip_proxy.ipv4_pool = "192.0.2.0/24".into();
+    config.ip_proxy.ipv6_pool = "fd00:98::/120".into();
+    let server = spawn_server(config);
+    let server_addr = server.addr();
+
+    // Run 24 immediate CONNECT-IP handshakes in concurrent cohorts so none fail
+    // with H3_CONNECT_ERROR while quiche finishes its initial 1200->1450 probe.
+    for _batch in 0..4 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut client =
+                            Client::connect_anonymous_with_mtu(server_addr, 1450).unwrap();
+                        client.handshake(Duration::from_secs(5)).unwrap();
+                        client.init_h3().unwrap();
+                        let stream = client.send_connect_ip("connect-ip").unwrap();
+                        assert_eq!(
+                            client
+                                .response_status(stream, Duration::from_secs(5))
+                                .unwrap(),
+                            200
+                        );
+                        let addrs = assigned_addresses(&mut client, stream);
+                        assert!(addrs.iter().any(|ip| matches!(ip, IpAddress::V4(_))));
+                        assert!(addrs.iter().any(|ip| matches!(ip, IpAddress::V6(_))));
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
+
+    // Even with discover_pmtu=true, a 1200-byte ceiling can never reach 1280 and
+    // must abort IPv6 immediately without waiting out the 5s probe deadline.
+    let mut narrow_cfg = server_config(
+        dir.path().join("server.crt"),
+        dir.path().join("server.key"),
+        ephemeral_addr(),
+        vec![],
+    );
+    narrow_cfg.listeners[0].auth.enabled = false;
+    narrow_cfg.quic.discover_pmtu = true;
+    narrow_cfg.quic.pmtud_max_probes = 2;
+    narrow_cfg.quic.max_datagram_size = 1200;
+    narrow_cfg.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+    narrow_cfg.ip_proxy.ipv6_pool = "fd00:99::/126".into();
+    let narrow_server = spawn_server(narrow_cfg);
+
+    let mut narrow_client = Client::connect_anonymous_with_mtu(narrow_server.addr(), 1450).unwrap();
+    narrow_client.handshake(Duration::from_secs(5)).unwrap();
+    narrow_client.init_h3().unwrap();
+    let start = Instant::now();
+    let v6_stream = narrow_client
+        .send_connect_ip_path(
+            "connect-ip",
+            "/.well-known/masque/ip/2001%3Adb8%3A%3A1/*/",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        narrow_client.stream_reset(v6_stream),
+        quiche::h3::WireErrorCode::ConnectError as u64
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "narrow ceiling should abort immediately instead of waiting for PMTUD deadline ({:?})",
+        start.elapsed()
+    );
+}

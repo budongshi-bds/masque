@@ -107,7 +107,8 @@ KANI_GROUPS = {
                           "account_connect_ip_bidirectional_policy_monotonicity",
                           "account_tunnel_quota_accounting",
                           "account_shared_cap_consistency",
-                          "connect_ip_mtu_and_ptb_limiter"}),
+                          "connect_ip_mtu_and_ptb_limiter",
+                          "connect_ip_ipv6_pmtud_state_machine"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {

@@ -65,22 +65,35 @@ fn stage_validated_ip_to_tun(
     stream_id: u64,
     now: Instant,
     tun_mtu: usize,
-    native_datagrams: bool,
-    dgram_max_writable_len: Option<usize>,
+    mtu_snapshot: super::shard_tunnels::QuicIpv6MtuSnapshot,
+    mtu_policy: super::shard_tunnels::Ipv6MtuPolicy,
     tun_send: &mut TunSendBatch,
 ) -> EgressIpOutcome {
-    let effective_mtu = if native_datagrams {
-        crate::tunnel::ip_mtu::effective_h3_ip_mtu(dgram_max_writable_len, tunnel.header.len())
+    let probe_deadline_expired = tunnel
+        .ipv6_mtu_probe_started
+        .is_some_and(|started| now.saturating_duration_since(started) >= mtu_policy.probe_timeout);
+    let (native_effective_mtu, mtu_status) = mtu_snapshot.classify(
+        tunnel.assigned_addrs.iter().any(std::net::IpAddr::is_ipv6),
+        tunnel.header.len(),
+        mtu_policy,
+        probe_deadline_expired,
+    );
+    match mtu_status {
+        crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient => {
+            tunnel.ipv6_mtu_probe_started = None;
+        }
+        crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing => {
+            tunnel.ipv6_mtu_probe_started.get_or_insert(now);
+        }
+        crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient => {
+            return EgressIpOutcome::AbortIpv6Mtu;
+        }
+    }
+    let effective_mtu = if mtu_snapshot.native_datagrams {
+        native_effective_mtu
     } else {
         Some(tun_mtu)
     };
-    if crate::tunnel::ip_mtu::should_abort_h3_ipv6_tunnel(
-        native_datagrams,
-        tunnel.assigned_addrs.iter().any(std::net::IpAddr::is_ipv6),
-        effective_mtu,
-    ) {
-        return EgressIpOutcome::AbortIpv6Mtu;
-    }
     if !super::tun_dispatch::validate_client_ip_packet(
         payload,
         &tunnel.assigned_addrs,
@@ -195,6 +208,7 @@ impl Shard {
         // Which tunnels have datagrams waiting to be written, so the flush at
         // the end of each connection does not have to scan all of them.
         let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
+        let mtu_policy = self.ipv6_mtu_policy();
 
         for index in dirty {
             let Some(client) = self.connections.get_mut(index) else {
@@ -210,10 +224,7 @@ impl Shard {
 
             let now = Instant::now();
             let tun_mtu = self.config.ip_proxy.tun_mtu;
-            let native_datagrams = client.native_datagrams();
-            let dgram_max_writable = native_datagrams
-                .then(|| client.quic.dgram_max_writable_len())
-                .flatten();
+            let mtu_snapshot = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(client);
             staged_udp_tunnels.clear();
 
             loop {
@@ -309,8 +320,8 @@ impl Shard {
                                     stream_id,
                                     now,
                                     tun_mtu,
-                                    native_datagrams,
-                                    dgram_max_writable,
+                                    mtu_snapshot,
+                                    mtu_policy,
                                     tun_send,
                                 )
                             };
@@ -377,8 +388,8 @@ impl Shard {
                                     stream_id,
                                     now,
                                     tun_mtu,
-                                    native_datagrams,
-                                    dgram_max_writable,
+                                    mtu_snapshot,
+                                    mtu_policy,
                                     tun_send,
                                 )
                             })
@@ -459,6 +470,7 @@ impl Shard {
         tun_send: &mut TunSendBatch,
     ) {
         let mut staged_udp_tunnels = std::mem::take(&mut self.stream_work);
+        let mtu_policy = self.ipv6_mtu_policy();
 
         for index in dirty {
             let Some(client) = self.connections.get_mut(index) else {
@@ -474,10 +486,7 @@ impl Shard {
 
             let now = Instant::now();
             let tun_mtu = self.config.ip_proxy.tun_mtu;
-            let native_datagrams = client.native_datagrams();
-            let dgram_max_writable = native_datagrams
-                .then(|| client.quic.dgram_max_writable_len())
-                .flatten();
+            let mtu_snapshot = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(client);
             staged_udp_tunnels.clear();
 
             loop {
@@ -577,8 +586,8 @@ impl Shard {
                                     stream_id,
                                     now,
                                     tun_mtu,
-                                    native_datagrams,
-                                    dgram_max_writable,
+                                    mtu_snapshot,
+                                    mtu_policy,
                                     tun_send,
                                 )
                             };
@@ -645,8 +654,8 @@ impl Shard {
                                     stream_id,
                                     now,
                                     tun_mtu,
-                                    native_datagrams,
-                                    dgram_max_writable,
+                                    mtu_snapshot,
+                                    mtu_policy,
                                     tun_send,
                                 )
                             })
@@ -927,11 +936,14 @@ impl Shard {
         pkt: TunPacket<'_>,
         now: Instant,
     ) -> TunRelayOutcome {
+        let mtu_policy =
+            super::shard_tunnels::Ipv6MtuPolicy::from_config(&self.config, self.max_datagram_size);
         relay_tun_packet_to_connection(
             &mut self.connections,
             &mut self.dirty,
             &self.metrics,
             self.config.ip_proxy.tun_mtu,
+            mtu_policy,
             owner,
             pkt,
             now,
@@ -945,6 +957,7 @@ fn relay_tun_packet_to_connection(
     dirty: &mut DirtySet,
     metrics: &ShardMetrics,
     tun_mtu: usize,
+    mtu_policy: super::shard_tunnels::Ipv6MtuPolicy,
     owner: TunnelOwner,
     pkt: TunPacket<'_>,
     now: Instant,
@@ -996,28 +1009,32 @@ fn relay_tun_packet_to_connection(
         return TunRelayOutcome::None;
     }
 
-    let Some(header_len) = client
-        .streams
-        .get::<IpTunnel>(&owner.stream_id)
-        .map(|tunnel| tunnel.header.len())
-    else {
-        return TunRelayOutcome::None;
-    };
-    let writable_mtu = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
-        client.quic.dgram_max_writable_len(),
-        header_len,
-    );
+    let mtu_snapshot = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(client);
     let queue_full = client.quic.is_dgram_send_queue_full();
     let wire = {
         let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) else {
             return TunRelayOutcome::None;
         };
-        if crate::tunnel::ip_mtu::should_abort_h3_ipv6_tunnel(
-            true,
-            tunnel.assigned_addrs.iter().any(std::net::IpAddr::is_ipv6),
-            writable_mtu,
-        ) {
-            return TunRelayOutcome::AbortIpv6Mtu;
+        let has_ipv6 = tunnel.assigned_addrs.iter().any(std::net::IpAddr::is_ipv6);
+        let probe_deadline_expired = tunnel.ipv6_mtu_probe_started.is_some_and(|started| {
+            now.saturating_duration_since(started) >= mtu_policy.probe_timeout
+        });
+        let (writable_mtu, mtu_status) = mtu_snapshot.classify(
+            has_ipv6,
+            tunnel.header.len(),
+            mtu_policy,
+            probe_deadline_expired,
+        );
+        match mtu_status {
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient => {
+                tunnel.ipv6_mtu_probe_started = None;
+            }
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing => {
+                tunnel.ipv6_mtu_probe_started.get_or_insert(now);
+            }
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient => {
+                return TunRelayOutcome::AbortIpv6Mtu;
+            }
         }
         let Some(payload) = pkt.payload(&tunnel.header) else {
             return TunRelayOutcome::None;
@@ -1037,12 +1054,14 @@ fn relay_tun_packet_to_connection(
         };
         if payload.len() > max_inner_mtu {
             metrics.record_ip_tunnel_oversize(1);
-            if let Ok(ptb) = crate::icmp::build_packet_too_big(
-                payload,
-                max_inner_mtu,
-                tun_mtu,
-                crate::icmp::reverse_ptb_source(payload),
-            ) && tunnel.ingress_ptb_limiter.try_take(now)
+            if mtu_status == crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient
+                && let Ok(ptb) = crate::icmp::build_packet_too_big(
+                    payload,
+                    max_inner_mtu,
+                    tun_mtu,
+                    crate::icmp::reverse_ptb_source(payload),
+                )
+                && tunnel.ingress_ptb_limiter.try_take(now)
             {
                 tunnel.last_activity = now;
                 return TunRelayOutcome::SendPtb(ptb);
@@ -1373,6 +1392,16 @@ mod tests {
         };
         let mut dirty = DirtySet::default();
         let now = Instant::now();
+        let default_policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: false,
+            local_max_datagram_size: 1350,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let narrow_policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: false,
+            local_max_datagram_size: 1200,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
 
         // 1. max_udp_payload = 1350 -> effective_h3_ip_mtu >= 1280 -> both IPv4 & IPv6 emit PTB.
         let (mut connections, metrics, shard_metrics) = make_native_client(1350);
@@ -1399,6 +1428,7 @@ mod tests {
                 &mut dirty,
                 &shard_metrics,
                 1500,
+                default_policy,
                 owner,
                 TunPacket::Local(&denied),
                 now,
@@ -1421,6 +1451,7 @@ mod tests {
             &mut dirty,
             &shard_metrics,
             1500,
+            default_policy,
             owner,
             TunPacket::Local(&v4_big),
             now,
@@ -1441,6 +1472,7 @@ mod tests {
             &mut dirty,
             &shard_metrics,
             1500,
+            default_policy,
             owner,
             TunPacket::Local(&v6_big),
             now,
@@ -1465,6 +1497,7 @@ mod tests {
                     &mut dirty,
                     &shard_metrics,
                     1500,
+                    default_policy,
                     owner,
                     TunPacket::Local(&v4_big),
                     now,
@@ -1478,6 +1511,7 @@ mod tests {
                 &mut dirty,
                 &shard_metrics,
                 1500,
+                default_policy,
                 owner,
                 TunPacket::Local(&v4_big),
                 now,
@@ -1510,6 +1544,7 @@ mod tests {
                 &mut dirty,
                 &narrow_metrics,
                 1280,
+                narrow_policy,
                 owner,
                 TunPacket::Local(&narrow_v6),
                 now,
@@ -1534,6 +1569,7 @@ mod tests {
             &mut dirty,
             &narrow_metrics,
             1280,
+            narrow_policy,
             owner,
             TunPacket::Local(&narrow_v4),
             now,
@@ -1544,6 +1580,182 @@ mod tests {
         assert_eq!(
             u16::from_be_bytes([narrow_ptb4[26], narrow_ptb4[27]]),
             narrow_inner as u16
+        );
+
+        // 3. During active DPLPMTUD probing on a capable host (`local_max_datagram_size = 1450`),
+        //    temporary effective_mtu < 1280 stays alive and avoids bogus PTBs, then aborts once
+        //    the bounded probe deadline expires.
+        let probing_policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let mut probing_conns = FxHashMap::default();
+        let probing_reg = Metrics::new(true);
+        let probing_metrics = probing_reg
+            .register_listener(
+                "127.0.0.1:8443".parse().unwrap(),
+                "http3",
+                "none",
+                1,
+                false,
+                false,
+            )
+            .remove(0);
+        let dir2 = crate::test_support::TempDir::new("h3-relay-probing");
+        let (c2, k2, _) =
+            crate::test_support::write_ec_identity(dir2.path(), "server", Some("localhost"), true);
+        let sa: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let pa: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let mut sc = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        sc.load_cert_chain_from_pem_file(c2.to_str().unwrap())
+            .unwrap();
+        sc.load_priv_key_from_pem_file(k2.to_str().unwrap())
+            .unwrap();
+        sc.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        sc.enable_dgram(true, 16, 16);
+        sc.discover_pmtu(true);
+        sc.set_max_recv_udp_payload_size(1450);
+        sc.set_max_send_udp_payload_size(1450);
+        sc.set_initial_max_data(1_000_000);
+        sc.set_initial_max_stream_data_bidi_local(1_000_000);
+        sc.set_initial_max_stream_data_bidi_remote(1_000_000);
+        sc.set_initial_max_stream_data_uni(1_000_000);
+        sc.set_initial_max_streams_bidi(16);
+        sc.set_initial_max_streams_uni(16);
+        let mut cc = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        cc.verify_peer(false);
+        cc.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        cc.enable_dgram(true, 16, 16);
+        cc.set_max_recv_udp_payload_size(1450);
+        cc.set_max_send_udp_payload_size(1450);
+        cc.set_initial_max_data(1_000_000);
+        cc.set_initial_max_stream_data_bidi_local(1_000_000);
+        cc.set_initial_max_stream_data_bidi_remote(1_000_000);
+        cc.set_initial_max_stream_data_uni(1_000_000);
+        cc.set_initial_max_streams_bidi(16);
+        cc.set_initial_max_streams_uni(16);
+        let scid = [0x88; CONN_ID_LEN];
+        let mut p_srv = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            sa,
+            pa,
+            &mut sc,
+        )
+        .unwrap();
+        let mut p_cli = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&[0x89; CONN_ID_LEN]),
+            pa,
+            sa,
+            &mut cc,
+        )
+        .unwrap();
+        let mut hbuf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, si)) = p_cli.send(&mut hbuf) {
+                let _ = p_srv.recv(
+                    &mut hbuf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            if p_cli.is_established() && p_srv.is_established() {
+                break;
+            }
+            while let Ok((len, si)) = p_srv.send(&mut hbuf) {
+                let _ = p_cli.recv(
+                    &mut hbuf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            if p_cli.is_established() && p_srv.is_established() {
+                break;
+            }
+        }
+        assert!(p_srv.is_established() && p_srv.pmtu().is_none());
+        let mut h3c = quiche::h3::Config::new().unwrap();
+        h3c.enable_extended_connect(true);
+        let mut h3_cli = quiche::h3::Connection::with_transport(&mut p_cli, &h3c).unwrap();
+        let mut h3s = quiche::h3::Connection::with_transport(&mut p_srv, &h3c).unwrap();
+        let _ = h3_cli.poll(&mut p_cli);
+        while let Ok((len, si)) = p_cli.send(&mut hbuf) {
+            let _ = p_srv.recv(
+                &mut hbuf[..len],
+                quiche::RecvInfo {
+                    from: si.from,
+                    to: si.to,
+                },
+            );
+        }
+        let _ = h3s.poll(&mut p_srv);
+        let lim = SourceAdmissionLimiter::new(4);
+        let mut p_conn = ClientConnection::new(
+            p_srv,
+            1,
+            Arc::clone(&probing_metrics),
+            lim.try_acquire(pa.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        p_conn.h3 = Some(h3s);
+        let mut p_tun = IpTunnel::new_with_policy(
+            0,
+            crate::tunnel::ip_scope::ConnectIpScope::unscoped(),
+            crate::server::TargetPolicy::new(&["0.0.0.0/0".into(), "::/0".into()], &[]).unwrap(),
+        );
+        p_tun.assigned_addrs = vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V6("fd00::2".parse().unwrap()),
+        ];
+        p_conn.streams.insert(0, p_tun);
+        probing_conns.insert(1, p_conn);
+        let probing_v6 = build_v6_udp(
+            "2001:db8::9".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            1280,
+        );
+        assert_eq!(
+            relay_tun_packet_to_connection(
+                &mut probing_conns,
+                &mut dirty,
+                &probing_metrics,
+                1500,
+                probing_policy,
+                owner,
+                TunPacket::Local(&probing_v6),
+                now,
+            ),
+            TunRelayOutcome::None
+        );
+        assert_eq!(
+            probing_conns[&1]
+                .streams
+                .get::<IpTunnel>(&0)
+                .unwrap()
+                .ipv6_mtu_probe_started,
+            Some(now)
+        );
+        assert_eq!(
+            relay_tun_packet_to_connection(
+                &mut probing_conns,
+                &mut dirty,
+                &probing_metrics,
+                1500,
+                probing_policy,
+                owner,
+                TunPacket::Local(&probing_v6),
+                now + probing_policy.probe_timeout,
+            ),
+            TunRelayOutcome::AbortIpv6Mtu
         );
     }
 }

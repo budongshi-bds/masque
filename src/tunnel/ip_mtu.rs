@@ -18,6 +18,111 @@ pub const PTB_BURST_TOKENS: u32 = 8;
 pub const PTB_REFILL_INTERVAL_MS: u64 = 100;
 /// Minimum IPv6 path MTU required by RFC 9484 §7.2 for QUIC DATAGRAM carriage.
 pub const IPV6_MIN_TUNNEL_MTU: usize = 1280;
+/// Lower bound on QUIC short-header packet overhead (1-byte header + max 4-byte
+/// packet number + 16-byte AEAD tag, excluding variable DCID length), matching
+/// `quiche::Connection::dgram_max_writable_len`.
+pub const MIN_QUIC_PACKET_OVERHEAD: usize = 21;
+/// Minimum RFC 9221 DATAGRAM frame overhead (1-byte frame type without length).
+pub const MIN_QUIC_DGRAM_FRAME_OVERHEAD: usize = 1;
+/// Maximum seconds to wait for DPLPMTUD probing or migration revalidation
+/// before aborting an IPv6 CONNECT-IP tunnel whose effective MTU stays below 1280.
+pub const IPV6_PMTUD_PROBE_WAIT_SECS: u64 = 5;
+
+/// Classification of whether an HTTP/3 native-DATAGRAM CONNECT-IP tunnel can
+/// satisfy RFC 9484 §7.2's 1280-byte minimum IPv6 MTU requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6MtuStatus {
+    /// Either native DATAGRAMs are not used for IPv6 or the active writable MTU
+    /// is at least 1280 bytes.
+    ConfirmedSufficient,
+    /// DPLPMTUD probing or migration revalidation is still in progress and the
+    /// transport/peer ceiling allows reaching at least 1280 bytes once a probe
+    /// completes within the bounded deadline.
+    Probing,
+    /// The path cannot or did not reach an effective MTU of at least 1280 bytes.
+    ConfirmedInsufficient,
+}
+
+#[inline]
+const fn clamp_u64_to_usize(value: u64) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        value as usize
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    if value > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        value as usize
+    }
+}
+
+/// Compute the upper bound on inner IP packet size achievable over native HTTP/3
+/// DATAGRAMs once DPLPMTUD finishes, given local and peer transport parameters.
+///
+/// Returns `None` if the peer did not advertise `max_datagram_frame_size`.
+#[inline]
+pub const fn max_probable_h3_ip_mtu(
+    local_max_datagram_size: usize,
+    peer_max_udp_payload_size: Option<u64>,
+    peer_max_datagram_frame_size: Option<u64>,
+    datagram_header_len: usize,
+) -> Option<usize> {
+    let Some(peer_frame_raw) = peer_max_datagram_frame_size else {
+        return None;
+    };
+    let peer_frame = clamp_u64_to_usize(peer_frame_raw);
+    let peer_udp = match peer_max_udp_payload_size {
+        Some(limit) => clamp_u64_to_usize(limit),
+        None => local_max_datagram_size,
+    };
+    let udp_ceiling = if local_max_datagram_size < peer_udp {
+        local_max_datagram_size
+    } else {
+        peer_udp
+    };
+    let quic_payload_ceiling = udp_ceiling.saturating_sub(MIN_QUIC_PACKET_OVERHEAD);
+    let dgram_frame_ceiling = if peer_frame < quic_payload_ceiling {
+        peer_frame
+    } else {
+        quic_payload_ceiling
+    };
+    Some(
+        dgram_frame_ceiling
+            .saturating_sub(MIN_QUIC_DGRAM_FRAME_OVERHEAD)
+            .saturating_sub(datagram_header_len),
+    )
+}
+
+/// Classify whether a native HTTP/3 DATAGRAM IPv6 tunnel is sufficient, still
+/// waiting on DPLPMTUD probing/revalidation, or confirmed below RFC 9484 §7.2's
+/// 1280-byte minimum MTU.
+#[inline]
+pub const fn classify_h3_ipv6_mtu(
+    native_datagrams: bool,
+    has_ipv6: bool,
+    effective_mtu: Option<usize>,
+    discover_pmtu: bool,
+    pmtu_confirmed: bool,
+    max_probable_mtu: Option<usize>,
+    probe_deadline_expired: bool,
+) -> Ipv6MtuStatus {
+    if !native_datagrams || !has_ipv6 {
+        return Ipv6MtuStatus::ConfirmedSufficient;
+    }
+    match effective_mtu {
+        Some(mtu) if mtu >= IPV6_MIN_TUNNEL_MTU => Ipv6MtuStatus::ConfirmedSufficient,
+        _ => {
+            if !discover_pmtu || pmtu_confirmed || probe_deadline_expired {
+                return Ipv6MtuStatus::ConfirmedInsufficient;
+            }
+            match max_probable_mtu {
+                Some(ceiling) if ceiling >= IPV6_MIN_TUNNEL_MTU => Ipv6MtuStatus::Probing,
+                _ => Ipv6MtuStatus::ConfirmedInsufficient,
+            }
+        }
+    }
+}
 
 /// Return whether `value` is within the allowed `quic.pmtud_max_probes` range.
 #[inline]
@@ -56,13 +161,18 @@ pub const fn should_abort_h3_ipv6_tunnel(
     has_ipv6: bool,
     effective_mtu: Option<usize>,
 ) -> bool {
-    if !native_datagrams || !has_ipv6 {
-        return false;
-    }
-    match effective_mtu {
-        Some(mtu) => mtu < IPV6_MIN_TUNNEL_MTU,
-        None => true,
-    }
+    matches!(
+        classify_h3_ipv6_mtu(
+            native_datagrams,
+            has_ipv6,
+            effective_mtu,
+            false,
+            true,
+            None,
+            false,
+        ),
+        Ipv6MtuStatus::ConfirmedInsufficient
+    )
 }
 
 /// Open-channel tracking for HTTP/2 CONNECT-IP response draining after request FIN.
@@ -257,6 +367,84 @@ mod tests {
         assert_eq!(
             ptb_limiter_step(0, 99, u64::MAX, PTB_BURST_TOKENS, PTB_REFILL_INTERVAL_MS),
             (true, PTB_BURST_TOKENS - 1, 0)
+        );
+    }
+
+    #[test]
+    fn ipv6_pmtud_ceiling_and_three_state_classification_cover_all_transitions() {
+        assert_eq!(max_probable_h3_ip_mtu(1450, Some(1450), None, 2), None);
+        assert_eq!(
+            max_probable_h3_ip_mtu(1200, Some(1450), Some(65_535), 2),
+            Some(1200 - MIN_QUIC_PACKET_OVERHEAD - MIN_QUIC_DGRAM_FRAME_OVERHEAD - 2)
+        );
+        assert_eq!(
+            max_probable_h3_ip_mtu(1350, Some(1350), Some(1350), 2),
+            Some(1350 - MIN_QUIC_PACKET_OVERHEAD - MIN_QUIC_DGRAM_FRAME_OVERHEAD - 2)
+        );
+        assert_eq!(
+            max_probable_h3_ip_mtu(1450, Some(u64::MAX), Some(u64::MAX), 2),
+            Some(1450 - MIN_QUIC_PACKET_OVERHEAD - MIN_QUIC_DGRAM_FRAME_OVERHEAD - 2)
+        );
+        assert_eq!(
+            max_probable_h3_ip_mtu(1450, Some(1250), Some(1400), 2),
+            Some(1250 - MIN_QUIC_PACKET_OVERHEAD - MIN_QUIC_DGRAM_FRAME_OVERHEAD - 2)
+        );
+        assert_eq!(
+            max_probable_h3_ip_mtu(1450, None, Some(1281), 2),
+            Some(1281 - MIN_QUIC_DGRAM_FRAME_OVERHEAD - 2)
+        );
+
+        let high_ceiling = max_probable_h3_ip_mtu(1450, Some(1450), Some(65_535), 2);
+        let low_ceiling = max_probable_h3_ip_mtu(1200, Some(1450), Some(65_535), 2);
+        assert!(high_ceiling.unwrap() >= IPV6_MIN_TUNNEL_MTU);
+        assert!(low_ceiling.unwrap() < IPV6_MIN_TUNNEL_MTU);
+
+        // Non-native-datagram or IPv4-only tunnels are always sufficient.
+        assert_eq!(
+            classify_h3_ipv6_mtu(false, true, Some(1154), true, false, low_ceiling, true),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, false, Some(1154), true, false, low_ceiling, true),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+
+        // Server-created migrated paths can have pmtu() == None while effective_mtu >= 1280.
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1280), true, false, None, true),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+
+        // Transient 1200-byte probing window with sufficient ceiling waits in Probing.
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, high_ceiling, false),
+            Ipv6MtuStatus::Probing
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, None, true, false, high_ceiling, false),
+            Ipv6MtuStatus::Probing
+        );
+
+        // Confirmed < 1280, disabled discovery, expired probe deadline, or narrow ceiling aborts.
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), true, true, high_ceiling, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), false, false, high_ceiling, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, high_ceiling, true),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, low_ceiling, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, None, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
         );
     }
 }

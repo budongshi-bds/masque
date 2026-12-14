@@ -32,6 +32,7 @@ pub struct IpTunnel {
     pub(crate) account_guard: Option<AccountTunnelGuard>,
     pub(crate) egress_ptb_limiter: PacketTooBigLimiter,
     pub(crate) ingress_ptb_limiter: PacketTooBigLimiter,
+    pub(crate) ipv6_mtu_probe_started: Option<Instant>,
 }
 
 impl IpTunnel {
@@ -68,6 +69,7 @@ impl IpTunnel {
             account_guard: None,
             egress_ptb_limiter: PacketTooBigLimiter::new(now),
             ingress_ptb_limiter: PacketTooBigLimiter::new(now),
+            ipv6_mtu_probe_started: None,
         }
     }
 

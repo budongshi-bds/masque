@@ -142,7 +142,12 @@ originate from the validated leased client address (`orig_dst`) so Linux deliver
 them under default `accept_local = 0` and strict `rp_filter` without host sysctl
 changes or `CAP_NET_RAW`. For native HTTP/3 `DATAGRAM` tunnels carrying IPv6, if
 effective inner IP MTU is below `1280` bytes on setup, migration, PMTU updates,
-or forwarding (RFC 9484 §7.2), the server aborts the affected request stream with
+or forwarding (RFC 9484 §7.2): while `quic.discover_pmtu = true`, DPLPMTUD probing
+or migration revalidation is still in progress (`pmtu()` unset), and the
+negotiated ceiling permits >= `1280` bytes, setup is boundedly deferred (without
+retaining address leases) and live tunnels remain open for up to 5 seconds; if
+the ceiling is below `1280`, confirmed PMTU converges below `1280`, or the
+5-second deadline expires, the server aborts the affected request stream with
 `H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels intact.
 
 The configured `cf-connect-ip` compatibility dialect retains its deployed URI

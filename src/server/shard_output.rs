@@ -85,6 +85,7 @@ impl Shard {
         pacing_timer: crate::connection::PacingTimer,
         mut clock: F,
     ) {
+        let mtu_policy = self.ipv6_mtu_policy();
         let socket = self.socket.as_mut().expect("Tokio shard socket present");
         let connections = &mut self.connections;
         let timers = &mut self.timers;
@@ -124,12 +125,7 @@ impl Shard {
                 client.deferred_send.discard();
                 client.pending_error_responses.clear();
             } else {
-                let _ = Self::handle_path_events(
-                    Some(&self.shared),
-                    metrics,
-                    client,
-                    self.config.quic.discover_pmtu,
-                );
+                let _ = Self::handle_path_events(Some(&self.shared), metrics, client, mtu_policy);
                 if let Some(h3) = client.h3.as_mut() {
                     client.pending_error_responses.retry(h3, &mut client.quic);
                 }
@@ -332,6 +328,7 @@ impl Shard {
         uring: &mut crate::net::quic_uring::ShardUring,
         std_socket: &std::net::UdpSocket,
     ) -> bool {
+        let mtu_policy = self.ipv6_mtu_policy();
         let connections = &mut self.connections;
         let timers = &mut self.timers;
         let metrics = &self.metrics;
@@ -381,12 +378,7 @@ impl Shard {
                 client.deferred_send.discard();
                 client.pending_error_responses.clear();
             } else {
-                let _ = Self::handle_path_events(
-                    Some(&self.shared),
-                    metrics,
-                    client,
-                    self.config.quic.discover_pmtu,
-                );
+                let _ = Self::handle_path_events(Some(&self.shared), metrics, client, mtu_policy);
                 if let Some(h3) = client.h3.as_mut() {
                     client.pending_error_responses.retry(h3, &mut client.quic);
                 }

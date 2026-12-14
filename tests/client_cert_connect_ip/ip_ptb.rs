@@ -152,7 +152,20 @@ fn run_http3_datagram_reverse_ptb(enable_io_uring: bool, tun_name: &str) {
     config.observability.listen_addr = Some(ephemeral_addr());
 
     let server = spawn_server_with_observability(config);
+    let runtime = server.runtime().clone();
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.started_shards() < 1 {
+        assert!(
+            Instant::now() < start_deadline,
+            "shard did not finish startup (started={})",
+            runtime.started_shards()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     ptb_support::assert_default_accept_local_zero(tun_name);
+
+    let mut client = Client::connect_anonymous(server.addr()).unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
     if enable_io_uring {
         let metrics = scrape_metrics(server.observability().unwrap());
         assert!(
@@ -160,9 +173,6 @@ fn run_http3_datagram_reverse_ptb(enable_io_uring: bool, tun_name: &str) {
             "expected io_uring shard active:\n{metrics}"
         );
     }
-
-    let mut client = Client::connect_anonymous(server.addr()).unwrap();
-    client.handshake(Duration::from_secs(5)).unwrap();
     client.init_h3().unwrap();
     let stream = client.send_connect_ip("connect-ip").unwrap();
     assert_eq!(

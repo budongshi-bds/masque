@@ -124,6 +124,7 @@ jobs:
               apt-get update -qq && apt-get install -y -qq iproute2 openssl python3 util-linux
               tests/connect-ip-fragments.sh
               tests/connect-ip-fin.sh
+              tests/connect-ip-ptb.sh
             '
 
       - name: Exercise HTTP/2, HTTP/3, and QUIC Retry

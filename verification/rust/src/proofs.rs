@@ -1734,3 +1734,110 @@ fn connect_ip_mtu_and_ptb_limiter() {
         assert!(recovered);
     }
 }
+
+#[kani::proof]
+fn connect_ip_ipv6_pmtud_state_machine() {
+    use ip_mtu::{
+        IPV6_MIN_TUNNEL_MTU, Ipv6MtuStatus, MIN_QUIC_DGRAM_FRAME_OVERHEAD,
+        MIN_QUIC_PACKET_OVERHEAD, classify_h3_ipv6_mtu, max_probable_h3_ip_mtu,
+    };
+
+    let local_max: usize = kani::any();
+    let has_peer_udp: bool = kani::any();
+    let peer_udp_raw: u64 = kani::any();
+    let peer_udp = has_peer_udp.then_some(peer_udp_raw);
+    let has_peer_frame: bool = kani::any();
+    let peer_frame_raw: u64 = kani::any();
+    let peer_frame = has_peer_frame.then_some(peer_frame_raw);
+    let hdr_len: usize = kani::any();
+
+    let ceiling = max_probable_h3_ip_mtu(local_max, peer_udp, peer_frame, hdr_len);
+    match (peer_frame, ceiling) {
+        (None, None) => {}
+        (Some(frame), Some(c)) => {
+            let udp_cap = match peer_udp {
+                Some(pu) => local_max.min(pu as usize),
+                None => local_max,
+            };
+            let max_expected = udp_cap
+                .saturating_sub(MIN_QUIC_PACKET_OVERHEAD)
+                .min(frame as usize)
+                .saturating_sub(MIN_QUIC_DGRAM_FRAME_OVERHEAD)
+                .saturating_sub(hdr_len);
+            assert_eq!(c, max_expected);
+            assert!(c <= local_max);
+            assert!(c <= frame as usize);
+        }
+        _ => panic!("max_probable_h3_ip_mtu Some/None mismatch with peer_max_datagram_frame_size"),
+    }
+
+    let native_datagrams: bool = kani::any();
+    let has_ipv6: bool = kani::any();
+    let has_effective: bool = kani::any();
+    let effective_raw: usize = kani::any();
+    let effective_mtu = has_effective.then_some(effective_raw);
+    let discover_pmtu: bool = kani::any();
+    let pmtu_confirmed: bool = kani::any();
+    let probe_deadline_expired: bool = kani::any();
+
+    let status = classify_h3_ipv6_mtu(
+        native_datagrams,
+        has_ipv6,
+        effective_mtu,
+        discover_pmtu,
+        pmtu_confirmed,
+        ceiling,
+        probe_deadline_expired,
+    );
+
+    if !native_datagrams || !has_ipv6 {
+        assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+    } else if effective_mtu.is_some_and(|m| m >= IPV6_MIN_TUNNEL_MTU) {
+        // Server-created migrated paths can have pmtu_confirmed == false while
+        // effective_mtu >= 1280; those must always remain ConfirmedSufficient.
+        assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+    } else if discover_pmtu
+        && !pmtu_confirmed
+        && !probe_deadline_expired
+        && ceiling.is_some_and(|c| c >= IPV6_MIN_TUNNEL_MTU)
+    {
+        // Active probing on a capable path must NEVER prematurely abort.
+        assert_eq!(status, Ipv6MtuStatus::Probing);
+
+        // Model every valid next transition out of Probing:
+        // 1) A probe succeeds and raises effective_mtu >= 1280.
+        let raised: usize = kani::any();
+        kani::assume(raised >= IPV6_MIN_TUNNEL_MTU);
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, Some(raised), true, true, ceiling, false),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+        // 2) PMTUD finishes below 1280.
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, effective_mtu, true, true, ceiling, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        // 3) Probe timer expires while still below 1280.
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, effective_mtu, true, false, ceiling, true),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+    } else {
+        assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+    }
+
+    // Revalidating PMTU after migration (pmtu_confirmed resets to false with a fresh
+    // timer and temporarily lowered effective_mtu) enters Probing iff discover_pmtu
+    // is enabled and ceiling >= 1280.
+    if native_datagrams
+        && has_ipv6
+        && discover_pmtu
+        && effective_mtu.is_none_or(|m| m < IPV6_MIN_TUNNEL_MTU)
+        && ceiling.is_some_and(|c| c >= IPV6_MIN_TUNNEL_MTU)
+    {
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, effective_mtu, true, false, ceiling, false),
+            Ipv6MtuStatus::Probing
+        );
+    }
+}

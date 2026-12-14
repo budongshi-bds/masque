@@ -14,6 +14,7 @@ pub(crate) struct PendingIpResponse {
     pub(crate) scope: ConnectIpScope,
     pub(crate) basic_account: Option<Arc<BasicAccount>>,
     pub(crate) account_guard: Option<AccountTunnelGuard>,
+    pub(crate) waiting_for_pmtu: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +176,7 @@ mod tests {
                 scope: ConnectIpScope::unscoped(),
                 basic_account: None,
                 account_guard: None,
+                waiting_for_pmtu: false,
             },
         );
         streams.insert(
@@ -184,6 +186,7 @@ mod tests {
                 scope: ConnectIpScope::unscoped(),
                 basic_account: None,
                 account_guard: None,
+                waiting_for_pmtu: false,
             },
         );
         streams.insert(0, AwaitingAuth::new(false, EarlyUdpBudget::default()));
@@ -218,6 +221,7 @@ mod tests {
                             scope: ConnectIpScope::unscoped(),
                             basic_account: None,
                             account_guard: None,
+                            waiting_for_pmtu: false,
                         },
                     );
                     oracle.insert(id, Phase::AwaitingIpResponse);
