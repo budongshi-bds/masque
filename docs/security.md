@@ -63,7 +63,9 @@ reload). Each snapshot carries a monotonic per-account revocation epoch, so a
 subsequent reload that restores an earlier entry cannot re-authorize sessions
 opened before revocation. Basic `max_tunnels` quotas are isolated per listener by
 default and shared across listeners/transports only when entries declare the
-same explicit `account_id`, while `[[clients]]` shares across all `client_cert`
+same explicit `account_id` with consistent `max_tunnels` limits (mismatched caps
+on a shared `account_id` fail startup and transactional `SIGHUP` validation),
+while `[[clients]]` shares across all `client_cert`
 listeners by public key.
 
 Basic authentication failures always return the same empty 404 as an unsupported

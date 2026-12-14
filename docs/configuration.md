@@ -270,10 +270,10 @@ connect, and vice versa. To serve both kinds of client, define two listeners.
 | `[[listeners.auth.users]]` | `basic` only; one or more accounts on this socket |
 | `users[].username` | Unique Basic username on this listener |
 | `users[].password_hash` | Argon2id PHC string |
-| `users[].account_id` | Optional ASCII identifier (`1..=128` printable non-whitespace bytes) sharing `max_tunnels` concurrency accounting across listeners; without it, Basic quotas stay isolated per listener |
+| `users[].account_id` | Optional ASCII identifier (`1..=128` printable non-whitespace bytes) sharing `max_tunnels` concurrency accounting across listeners; all entries sharing an `account_id` must declare identical `max_tunnels` (without `account_id`, Basic quotas stay isolated per listener) |
 | `users[].enabled` | Allow this Basic account to authenticate (`true` by default; `false` rejects before Argon2) |
 | `users[].allow_tcp`, `allow_udp`, `allow_ip` | Optional per-account protocol overrides (`false` denies with `403`; `true` never re-enables a globally disabled proxy) |
-| `users[].max_tunnels` | Optional concurrent tunnel cap (`1..=1000000`, returns `503` when full): shared across HTTP/2 and HTTP/3 listeners that specify the same `account_id`, or per-listener when omitted |
+| `users[].max_tunnels` | Optional concurrent tunnel cap (`1..=1000000`, returns `503` when full): shared across HTTP/2 and HTTP/3 listeners that specify the same `account_id` (every entry sharing that ID, including disabled ones, must agree on `max_tunnels`), or per-listener when `account_id` is omitted |
 | `users[].tcp_targets`, `users[].udp_targets`, `users[].ip_targets` | Optional per-account CIDRs (`allow_targets`, `deny_targets`) and `allow_ports` (`tcp_targets`/`udp_targets` only) monotonically narrowing global and listener policies; `ip_targets` enforces bidirectional CONNECT-IP egress and ingress filtering (preserving quoted RFC 9484 §6 router ICMP errors) and narrows advertised routes on both scoped and unscoped tunnels |
 | `[[clients]]` | `client_cert` only; the roster of allowed clients |
 
@@ -349,8 +349,11 @@ TLS identity, while each `[[listeners.auth.users]]` entry may set `enabled`,
 `tcp_targets` / `udp_targets` / `ip_targets` to monotonically narrow global and
 listener rules. When two listeners share the same user and should enforce one
 combined `max_tunnels` ceiling across transports, set identical `account_id`
-values on those entries; otherwise same-named accounts on different listeners
-keep independent quotas. Even when `enabled = false`, all account fields remain
+values on those entries and keep their `max_tunnels` setting consistent (either
+all omitted or the same limit; mismatched limits across entries sharing an
+`account_id` are rejected on startup, `check-config`, and `SIGHUP`); otherwise
+same-named accounts on different listeners keep independent quotas. Even when
+`enabled = false`, all account fields remain
 validated on startup, `check-config`, and `SIGHUP` reload. The management commands preserve comments,
 validate the complete result, hold the same advisory edit lock as
 `add-listener`, and replace the file atomically:

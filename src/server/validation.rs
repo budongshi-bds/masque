@@ -406,6 +406,7 @@ pub(super) fn validate_server_config(
             warn!(%addr, "proxy authentication is disabled on this listener");
         }
     }
+    crate::account::validate_listeners_shared_account_caps(&config.listeners)?;
 
     // Flow-control autotuning only ever grows a window toward its ceiling, so
     // a ceiling below the advertised initial credit is a config mistake.

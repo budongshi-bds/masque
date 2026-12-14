@@ -2337,3 +2337,301 @@ fn sighup_back_to_back_disable_or_remove_then_restore_permanently_revokes_sessio
         assert_eq!(h3_cb.tcp_echo(h3_cb_s, b"h3-cb-ok").unwrap(), b"h3-cb-ok");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_account_id_rejects_mismatched_max_tunnels_on_startup_and_sighup() {
+    let _guard = SIGHUP_TEST_LOCK.blocking_lock();
+    let files = IdentityFiles::new(0);
+    let make_toml = |h2_cap: Option<usize>, h3_cap: Option<usize>, h3_enabled: bool| {
+        let h2_max = h2_cap.map_or(String::new(), |n| format!("max_tunnels = {n}\n"));
+        let h3_max = h3_cap.map_or(String::new(), |n| format!("max_tunnels = {n}\n"));
+        format!(
+            "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
+             [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http2\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             [[listeners.auth.users]]\nusername = \"alice\"\naccount_id = \"shared-ops\"\npassword_hash = {alice_hash:?}\n{h2_max}\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             [[listeners.auth.users]]\nusername = \"alice-h3\"\naccount_id = \"shared-ops\"\npassword_hash = {bob_hash:?}\nenabled = {h3_enabled}\n{h3_max}",
+            cert = files.server_cert,
+            key = files.server_key,
+            alice_hash = ALICE_HASH.as_str(),
+            bob_hash = BOB_HASH.as_str(),
+        )
+    };
+
+    // Startup validation accepts matching caps (or both omitted) and rejects mismatches.
+    for (h2_cap, h3_cap, h3_enabled, valid) in [
+        (Some(2), Some(2), true, true),
+        (None, None, true, true),
+        (Some(2), Some(3), true, false),
+        (Some(2), None, true, false),
+        (None, Some(2), true, false),
+        (Some(2), Some(3), false, false),
+    ] {
+        let cfg: ServerConfig = toml::from_str(&make_toml(h2_cap, h3_cap, h3_enabled)).unwrap();
+        assert_eq!(
+            masque::server::validate_config(&cfg).is_ok(),
+            valid,
+            "h2={h2_cap:?} h3={h3_cap:?} h3_enabled={h3_enabled}"
+        );
+    }
+
+    // Live server starts with matching cap = 2 across H2 and H3.
+    let init = make_toml(Some(2), Some(2), true);
+    std::fs::write(&files.config_path, &init).unwrap();
+    let srv = spawn_server(
+        toml::from_str(&init).unwrap(),
+        Some(files.config_path.clone()),
+    );
+    let tcp_addr = spawn_tcp_echo(&srv.runtime);
+    let h2_auth = basic_header("alice", "alice-secret");
+    let h3_auth = basic_header("alice-h3", "bob-secret");
+
+    // Fill 2 shared slots (1 on H2, 1 on H3).
+    let (h2_c, h2_drv, mut h2_s1, mut h2_r1) = srv.runtime.block_on(async {
+        let (mut c, d) = h2_connect(srv.addrs[0], None).await;
+        let (r, s) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&h2_auth)), false)
+            .unwrap();
+        let resp = r.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        (c, d, s, resp.into_body())
+    });
+    let mut h3 = H3Client::connect(srv.addrs[1], None).unwrap();
+    h3.handshake().unwrap();
+    let h3_s1 = h3.send_connect_tcp(tcp_addr, Some(&h3_auth));
+    assert_eq!(h3.wait_status(h3_s1).unwrap(), 200);
+
+    // Attempt conflicting SIGHUP reloads: (2 vs 3) and (2 vs None). Both must fail
+    // transactionally, preserving active tunnels and enforcing the original cap = 2.
+    for bad_h3_cap in [Some(3), None] {
+        std::fs::write(&files.config_path, make_toml(Some(2), bad_h3_cap, true)).unwrap();
+        raise_sighup();
+        std::thread::sleep(Duration::from_millis(150));
+
+        let h3_third = h3.send_connect_tcp(tcp_addr, Some(&h3_auth));
+        assert_eq!(h3.wait_status(h3_third).unwrap(), 503);
+        srv.runtime.block_on(async {
+            let mut c = h2_c.clone().ready().await.unwrap();
+            let (r, _) = c
+                .send_request(h2_tcp_req(tcp_addr, Some(&h2_auth)), true)
+                .unwrap();
+            assert_eq!(r.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        });
+    }
+
+    // Existing tunnels remained undisturbed throughout failed reloads.
+    srv.runtime.block_on(async {
+        h2_s1
+            .send_data(Bytes::from_static(b"still-up"), false)
+            .unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), h2_r1.data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed[..], b"still-up");
+    });
+    assert_eq!(h3.tcp_echo(h3_s1, b"h3-still-up").unwrap(), b"h3-still-up");
+
+    drop((h2_s1, h2_r1, h2_c));
+    h2_drv.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_revokes_http3_tunnels_promptly_without_waiting_for_idle_sweep() {
+    let _guard = SIGHUP_TEST_LOCK.blocking_lock();
+    let backends: Vec<bool> = {
+        #[cfg(target_os = "linux")]
+        {
+            if Server::io_uring_supported_for_test() {
+                vec![false, true]
+            } else {
+                vec![false]
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            vec![false]
+        }
+    };
+
+    for enable_io_uring in backends {
+        let files = IdentityFiles::new(2);
+
+        #[derive(Clone, Copy)]
+        enum Mutation {
+            Active,
+            Disabled,
+            Removed,
+        }
+
+        let make_toml = |alice_state: Mutation, bob_state: Mutation| {
+            let basic_alice = match alice_state {
+                Mutation::Active => format!(
+                    "[[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {:?}\n",
+                    ALICE_HASH.as_str()
+                ),
+                Mutation::Disabled => format!(
+                    "[[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {:?}\nenabled = false\n",
+                    ALICE_HASH.as_str()
+                ),
+                Mutation::Removed => String::new(),
+            };
+            let basic_bob = match bob_state {
+                Mutation::Active => format!(
+                    "[[listeners.auth.users]]\nusername = \"bob\"\npassword_hash = {:?}\n",
+                    BOB_HASH.as_str()
+                ),
+                Mutation::Disabled => format!(
+                    "[[listeners.auth.users]]\nusername = \"bob\"\npassword_hash = {:?}\nenabled = false\n",
+                    BOB_HASH.as_str()
+                ),
+                Mutation::Removed => String::new(),
+            };
+            let cert_alice = match alice_state {
+                Mutation::Active => format!(
+                    "[[clients]]\nname = \"client-a\"\npublic_key = {:?}\n",
+                    files.certs[0].2
+                ),
+                Mutation::Disabled => format!(
+                    "[[clients]]\nname = \"client-a\"\npublic_key = {:?}\nenabled = false\n",
+                    files.certs[0].2
+                ),
+                Mutation::Removed => String::new(),
+            };
+            let cert_bob = match bob_state {
+                Mutation::Active => format!(
+                    "[[clients]]\nname = \"client-b\"\npublic_key = {:?}\n",
+                    files.certs[1].2
+                ),
+                Mutation::Disabled => format!(
+                    "[[clients]]\nname = \"client-b\"\npublic_key = {:?}\nenabled = false\n",
+                    files.certs[1].2
+                ),
+                Mutation::Removed => String::new(),
+            };
+            format!(
+                "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
+                 [quic]\nenable_io_uring = {enable_io_uring}\n\n\
+                 [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
+                 [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+                 [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+                 {basic_alice}{basic_bob}\
+                 [[listeners.auth.users]]\nusername = \"anchor\"\npassword_hash = {alt_hash:?}\n\n\
+                 [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+                 [listeners.auth]\nenabled = true\nmode = \"client_cert\"\n\n\
+                 {cert_alice}{cert_bob}\
+                 [[clients]]\nname = \"cert-anchor\"\npublic_key = {pk0:?}\n",
+                cert = files.server_cert,
+                key = files.server_key,
+                alt_hash = ALT_HASH.as_str(),
+                pk0 = files.certs[0].2,
+            )
+        };
+
+        // Wait — use certs[0] for client-a, certs[1] for client-b, and keep anchor separate?
+        // Reuse an unused EC key so cert-anchor never shares SPKI with client-a.
+        let (_, _, anchor_key) =
+            support::write_ec_identity(files._dir.path(), "cert-anchor", None, false);
+        let anchor_b64 = support::public_key_b64(&anchor_key);
+        let make_toml = |alice_state: Mutation, bob_state: Mutation| {
+            make_toml(alice_state, bob_state).replace(
+                &format!(
+                    "name = \"cert-anchor\"\npublic_key = {:?}",
+                    files.certs[0].2
+                ),
+                &format!("name = \"cert-anchor\"\npublic_key = {anchor_b64:?}"),
+            )
+        };
+
+        let init = make_toml(Mutation::Active, Mutation::Active);
+        std::fs::write(&files.config_path, &init).unwrap();
+        let srv = spawn_server(
+            toml::from_str(&init).unwrap(),
+            Some(files.config_path.clone()),
+        );
+        let tcp_addr = spawn_tcp_echo(&srv.runtime);
+        let alice_auth = basic_header("alice", "alice-secret");
+        let bob_auth = basic_header("bob", "bob-secret");
+        let anchor_auth = basic_header("anchor", "new-secret");
+
+        let mut h3_basic = H3Client::connect(srv.addrs[0], None).unwrap();
+        h3_basic.handshake().unwrap();
+        let h3_a = h3_basic.send_connect_tcp(tcp_addr, Some(&alice_auth));
+        assert_eq!(h3_basic.wait_status(h3_a).unwrap(), 200);
+        let h3_b = h3_basic.send_connect_tcp(tcp_addr, Some(&bob_auth));
+        assert_eq!(h3_basic.wait_status(h3_b).unwrap(), 200);
+        let h3_anchor = h3_basic.send_connect_tcp(tcp_addr, Some(&anchor_auth));
+        assert_eq!(h3_basic.wait_status(h3_anchor).unwrap(), 200);
+
+        let mut h3_ca =
+            H3Client::connect(srv.addrs[1], Some((&files.certs[0].0, &files.certs[0].1))).unwrap();
+        h3_ca.handshake().unwrap();
+        let h3_ca_s = h3_ca.send_connect_tcp(tcp_addr, None);
+        assert_eq!(h3_ca.wait_status(h3_ca_s).unwrap(), 200);
+
+        let mut h3_cb =
+            H3Client::connect(srv.addrs[1], Some((&files.certs[1].0, &files.certs[1].1))).unwrap();
+        h3_cb.handshake().unwrap();
+        let h3_cb_s = h3_cb.send_connect_tcp(tcp_addr, None);
+        assert_eq!(h3_cb.wait_status(h3_cb_s).unwrap(), 200);
+
+        // Two revocations separated by ~450ms cannot both coincide with a 1s periodic sweep tick.
+        // Phase 1: disable alice & client-a -> both H3 tunnels close within 450ms!
+        let t1 = Instant::now();
+        std::fs::write(
+            &files.config_path,
+            make_toml(Mutation::Disabled, Mutation::Active),
+        )
+        .unwrap();
+        raise_sighup();
+        assert!(
+            h3_basic.wait_streams_terminated(&[h3_a], Duration::from_millis(450)),
+            "io_uring={enable_io_uring}: H3 Basic disabled alice waited for idle sweep"
+        );
+        assert!(
+            h3_ca.wait_for_close(Duration::from_millis(450)),
+            "io_uring={enable_io_uring}: H3 ClientCert disabled client-a waited for idle sweep"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_millis(450),
+            "io_uring={enable_io_uring}: phase 1 took {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(h3_basic.tcp_echo(h3_b, b"bob-p1").unwrap(), b"bob-p1");
+        assert_eq!(h3_cb.tcp_echo(h3_cb_s, b"cb-p1").unwrap(), b"cb-p1");
+
+        std::thread::sleep(Duration::from_millis(450));
+
+        // Phase 2: remove bob & client-b -> both H3 tunnels also close within 450ms!
+        let t2 = Instant::now();
+        std::fs::write(
+            &files.config_path,
+            make_toml(Mutation::Disabled, Mutation::Removed),
+        )
+        .unwrap();
+        raise_sighup();
+        assert!(
+            h3_basic.wait_streams_terminated(&[h3_b], Duration::from_millis(450)),
+            "io_uring={enable_io_uring}: H3 Basic removed bob waited for idle sweep"
+        );
+        assert!(
+            h3_cb.wait_for_close(Duration::from_millis(450)),
+            "io_uring={enable_io_uring}: H3 ClientCert removed client-b waited for idle sweep"
+        );
+        assert!(
+            t2.elapsed() < Duration::from_millis(450),
+            "io_uring={enable_io_uring}: phase 2 took {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(
+            h3_basic.tcp_echo(h3_anchor, b"anchor-ok").unwrap(),
+            b"anchor-ok"
+        );
+    }
+}

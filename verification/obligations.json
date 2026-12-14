@@ -976,6 +976,7 @@
       "implementation": "src/account.rs",
       "tests": [
         "validate_account_id_rejects_empty_oversized_and_whitespace",
+        "shared_account_id_requires_identical_max_tunnels_across_listeners_and_disabled_entries",
         "disabled_account_validates_all_policy_fields",
         "protocol_gate_never_widens_global_disabled",
         "account_tunnel_limiter_tracks_and_reclaims_slots",
@@ -997,9 +998,11 @@
         "per_account_ip_targets_narrow_routes_and_scoped_connect_ip",
         "account_tunnel_quotas_enforce_cross_transport_caps_reclaim_and_survive_sighup",
         "basic_account_id_controls_cross_listener_quota_sharing_and_isolation",
+        "shared_account_id_rejects_mismatched_max_tunnels_on_startup_and_sighup",
         "sighup_tears_down_revoked_and_policy_edited_basic_tunnels_while_sparing_siblings",
         "sighup_tears_down_disabled_and_policy_edited_client_cert_tunnels",
         "sighup_back_to_back_disable_or_remove_then_restore_permanently_revokes_sessions",
+        "sighup_revokes_http3_tunnels_promptly_without_waiting_for_idle_sweep",
         "mid_argon2_sighup_toctou_and_transactional_invalid_disabled_reload",
         "account_tunnel_quota_concurrency_cap_1",
         "account_tunnel_quota_concurrency_cap_2",
@@ -1011,10 +1014,11 @@
         "account_port_and_cidr_narrowing",
         "account_connect_ip_bidirectional_policy_monotonicity",
         "account_tunnel_quota_accounting",
+        "account_shared_cap_consistency",
         "verification/rust/tests/concurrency.rs",
         "verification/models/limits.smt2"
       ],
-      "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), and quota_admit_step/quota_release_step bounds; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners); Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
+      "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), quota_admit_step/quota_release_step bounds, and shared_account_cap_consistent symmetry/transitivity; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners) and immediate auth-reload Dekker wakeup synchronization; Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
     }
   ],
   "concurrency": [
@@ -1169,11 +1173,12 @@
     {
       "source": "src/net/quic_uring/wake_state.rs",
       "component": "ShardWake / WakeState",
-      "contract": "Dekker SeqCst sleep/notify handshake with producer channels and eventfd wakeup.",
+      "contract": "Dekker SeqCst sleep/notify handshake with producer channels, immediate auth-reload generation notifications, and eventfd wakeup.",
       "tests": [
         "dekker_single_producer_never_loses_wakeup",
         "dekker_two_producers_never_lose_wakeup",
-        "wake_always_never_loses_shutdown_notification"
+        "wake_always_never_loses_shutdown_notification",
+        "dekker_auth_reload_generation_never_loses_wakeup"
       ],
       "scope": "bounded Loom"
     },

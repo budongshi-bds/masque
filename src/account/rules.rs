@@ -69,6 +69,20 @@ pub const fn account_still_authorized(
     current_enabled && credential_matches && policy_matches && session_epoch == current_epoch
 }
 
+/// Verify that entries sharing an explicit `account_id` declare identical
+/// concurrent tunnel limits (`None == None` or `Some(a) == Some(b)`).
+#[inline]
+pub const fn shared_account_cap_consistent(
+    existing_cap: Option<usize>,
+    incoming_cap: Option<usize>,
+) -> bool {
+    match (existing_cap, incoming_cap) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Evaluate whether a client-originated CONNECT-IP packet satisfies source lease,
 /// effective account IP policy, and tunnel scope rules.
 #[inline]

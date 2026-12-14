@@ -496,6 +496,8 @@ impl Server {
         let any_io_uring_shard = shard_wakes.iter().any(Option::is_some);
         #[cfg(not(target_os = "linux"))]
         let any_io_uring_shard = false;
+        #[cfg(target_os = "linux")]
+        let shared_shard_wakes = shard_wakes.clone();
         let dedicated_tun_dispatcher =
             uses_dedicated_tun_dispatcher(tun.is_some(), total_shards, any_io_uring_shard);
 
@@ -574,6 +576,8 @@ impl Server {
             forward_slots,
             tun_tx,
             tun_slots,
+            #[cfg(target_os = "linux")]
+            shard_wakes: shared_shard_wakes,
             auth_permits: Arc::new(Semaphore::new(auth_concurrency(basic_shards))),
             auth_queue_slots: Arc::new(Semaphore::new(MAX_PENDING_AUTH_GLOBAL)),
             basic_auth,
@@ -1259,6 +1263,9 @@ struct Shared {
     /// Bounded TUN inboxes charged by packet count even when batched.
     tun_tx: Vec<WakeSender<ForwardedTunBatch>>,
     tun_slots: Vec<Arc<Semaphore>>,
+    /// Wake handles for Linux `io_uring` shard loops when configuration reloads publish.
+    #[cfg(target_os = "linux")]
+    shard_wakes: Vec<Option<Arc<crate::net::quic_uring::ShardWake>>>,
     /// Bounds how many password verifications run at once.
     ///
     /// Argon2id is memory-hard on purpose, so unbounded concurrency would let
@@ -1334,6 +1341,13 @@ impl Shared {
         debug_assert_eq!(active, 1, "more than one TUN reader active concurrently");
         TunReaderGuard {
             shared: Arc::clone(self),
+        }
+    }
+
+    pub(super) fn wake_shards(&self) {
+        #[cfg(target_os = "linux")]
+        for wake in self.shard_wakes.iter().flatten() {
+            wake.notify();
         }
     }
 

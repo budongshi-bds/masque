@@ -1596,3 +1596,42 @@ fn account_tunnel_quota_accounting() {
     }
     assert_eq!(quota_release_step(0), 0);
 }
+
+#[kani::proof]
+fn account_shared_cap_consistency() {
+    use account_rules::{quota_admit_step, quota_release_step, shared_account_cap_consistent};
+
+    let cap_a: Option<usize> = kani::any();
+    let cap_b: Option<usize> = kani::any();
+    let cap_c: Option<usize> = kani::any();
+    let active: usize = kani::any();
+
+    let consistent = shared_account_cap_consistent(cap_a, cap_b);
+    assert_eq!(consistent, cap_a == cap_b);
+    assert_eq!(consistent, shared_account_cap_consistent(cap_b, cap_a));
+    if consistent && shared_account_cap_consistent(cap_b, cap_c) {
+        assert!(shared_account_cap_consistent(cap_a, cap_c));
+    }
+    if let (Some(a), Some(b)) = (cap_a, cap_b)
+        && a != b
+    {
+        assert!(!consistent);
+    }
+    if cap_a.is_some() != cap_b.is_some() {
+        assert!(!consistent);
+    }
+
+    if consistent {
+        let (admit_a, next_a) = quota_admit_step(active, cap_a);
+        let (admit_b, next_b) = quota_admit_step(active, cap_b);
+        assert_eq!(admit_a, admit_b);
+        assert_eq!(next_a, next_b);
+
+        if admit_a {
+            let (_admit_second, after_second) = quota_admit_step(next_a, cap_b);
+            assert!(cap_a.is_none_or(|c| after_second <= c));
+            assert!(cap_b.is_none_or(|c| after_second <= c));
+            assert_eq!(quota_release_step(next_a), active);
+        }
+    }
+}

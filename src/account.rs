@@ -35,6 +35,71 @@ pub fn validate_account_id(account_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validate that every Basic user entry sharing an explicit `account_id`
+/// (across listeners or within a listener, including disabled entries)
+/// configures the exact same `max_tunnels` limit.
+pub fn validate_listeners_shared_account_caps(
+    listeners: &[crate::config::ListenerSection],
+) -> anyhow::Result<()> {
+    use std::collections::HashMap;
+
+    struct Seen {
+        listener_index: usize,
+        username: String,
+        max_tunnels: Option<usize>,
+    }
+
+    let mut by_id: HashMap<String, Seen> = HashMap::new();
+    for (listener_index, listener) in listeners.iter().enumerate() {
+        if !listener.auth.basic_enabled() {
+            continue;
+        }
+        for user in listener.auth.effective_basic_user_entries() {
+            let Some(account_id) = user.account_id else {
+                continue;
+            };
+            validate_account_id(&account_id).with_context(|| {
+                format!(
+                    "listener {} Basic user {:?}",
+                    listener_index + 1,
+                    user.username
+                )
+            })?;
+            match by_id.get(&account_id) {
+                None => {
+                    by_id.insert(
+                        account_id,
+                        Seen {
+                            listener_index,
+                            username: user.username,
+                            max_tunnels: user.max_tunnels,
+                        },
+                    );
+                }
+                Some(first)
+                    if !rules::shared_account_cap_consistent(
+                        first.max_tunnels,
+                        user.max_tunnels,
+                    ) =>
+                {
+                    anyhow::bail!(
+                        "shared account_id {account_id:?} declares conflicting max_tunnels limits \
+                         (listener {} user {:?} sets {:?}, while listener {} user {:?} sets {:?})",
+                        first.listener_index + 1,
+                        first.username,
+                        first.max_tunnels,
+                        listener_index + 1,
+                        user.username,
+                        user.max_tunnels,
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validated governance policy bound to a single configured Basic user or
 /// enrolled client certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +226,101 @@ mod tests {
         assert!(validate_account_id("shared ops").is_err());
         assert!(validate_account_id("shared\nops").is_err());
         assert!(validate_account_id("shared-ü").is_err());
+    }
+
+    #[test]
+    fn shared_account_id_requires_identical_max_tunnels_across_listeners_and_disabled_entries() {
+        use crate::config::{AuthMode, AuthSection, BasicUser, ListenerSection, ListenerTransport};
+
+        let make_listener = |mode: AuthMode, users: Vec<BasicUser>| ListenerSection {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            transport: ListenerTransport::Http2,
+            shards: 1,
+            max_datagram_size: None,
+            tcp_targets: None,
+            udp_targets: None,
+            auth: AuthSection {
+                enabled: true,
+                mode,
+                stealth: true,
+                username: String::new(),
+                password_hash: String::new(),
+                users,
+            },
+        };
+        let user =
+            |name: &str, account_id: Option<&str>, max_tunnels: Option<usize>, enabled: bool| {
+                BasicUser {
+                    username: name.into(),
+                    password_hash: "hash".into(),
+                    account_id: account_id.map(str::to_owned),
+                    enabled,
+                    max_tunnels,
+                    ..BasicUser::default()
+                }
+            };
+
+        // Matching explicit caps or both omitted succeed.
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+            ])
+            .is_ok()
+        );
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), None, true)]),
+                make_listener(AuthMode::Basic, vec![user("b", Some("s1"), None, true)]),
+            ])
+            .is_ok()
+        );
+
+        // Distinct caps or Some vs None fail across listeners, within one listener, and on disabled entries.
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(3), true)]),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), None, true)]),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(4), false)]),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_listeners_shared_account_caps(&[make_listener(
+                AuthMode::Basic,
+                vec![
+                    user("a", Some("s1"), Some(2), true),
+                    user("b", Some("s1"), Some(3), true),
+                ],
+            )])
+            .is_err()
+        );
+
+        // Distinct account_ids or non-Basic listeners with inactive Basic users do not conflict.
+        assert!(
+            validate_listeners_shared_account_caps(&[
+                make_listener(AuthMode::Basic, vec![user("a", Some("s1"), Some(2), true)]),
+                make_listener(
+                    AuthMode::ClientCert,
+                    vec![user("a", Some("s1"), Some(9), true)],
+                ),
+                make_listener(AuthMode::Basic, vec![user("c", Some("s2"), Some(5), true)]),
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
