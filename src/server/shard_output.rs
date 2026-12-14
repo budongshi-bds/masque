@@ -1477,9 +1477,35 @@ mod tests {
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
         let mut batch = SendPacketBatch::new();
         let mut now = t0;
-        shard
-            .drive_connections_with_clock(&[7], &mut out, &mut batch, PacingTimer::Precise, || now)
-            .await;
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            now = shard
+                .connections
+                .get(&7)
+                .and_then(|c| c.deferred_send.deadline())
+                .map_or_else(
+                    || now.max(Instant::now()),
+                    |deadline| deadline.max(now).max(Instant::now()),
+                );
+            shard
+                .drive_connections_with_clock(
+                    &[7],
+                    &mut out,
+                    &mut batch,
+                    PacingTimer::Precise,
+                    || now,
+                )
+                .await;
+            let conn = shard.connections.get(&7).unwrap();
+            if conn.quic.dgram_send_queue_len() == 0 && conn.deferred_send.deadline().is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < drain_deadline,
+                "timed out draining deferred_send before migrated probe"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(
             shard
                 .connections
@@ -1538,7 +1564,7 @@ mod tests {
                 .poll_migrated_path_probe(
                     3,
                     Duration::from_secs(5),
-                    now + Duration::from_millis(50)
+                    now.max(Instant::now()) + Duration::from_millis(50),
                 )
         );
         let crate::connection::migrated_probe::MigratedValidationState::Verified {
@@ -1601,7 +1627,12 @@ mod tests {
         let mut received_1280 = false;
         let mut dgram_buf = [0u8; 2048];
         for _ in 0..32 {
-            now += Duration::from_millis(5);
+            let step = (now + Duration::from_millis(5)).max(Instant::now());
+            now = shard
+                .connections
+                .get(&7)
+                .and_then(|c| c.deferred_send.deadline())
+                .map_or(step, |deadline| deadline.max(step));
             deliver_c2s(shard.connections.get_mut(&7).unwrap(), &mut quic_cli);
             shard
                 .drive_connections_with_clock(
