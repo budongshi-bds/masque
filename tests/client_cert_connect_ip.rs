@@ -861,6 +861,7 @@ fn fixture_with_retry_and_shards(tag: &str, retry_mode: QuicRetryMode, shards: u
             public_key: public_key_b64(&client_key),
             ipv4: Some(CLIENT_IPV4.into()),
             ipv6: Some(CLIENT_IPV6.into()),
+            ..ClientEntry::default()
         }],
     );
     config.quic.retry_mode = retry_mode;
@@ -977,6 +978,7 @@ fn dual_fixture_with_stealth(tag: &str, stealth: bool) -> DualFixture {
         public_key: public_key_b64(&client_key),
         ipv4: Some(CLIENT_IPV4.into()),
         ipv6: Some(CLIENT_IPV6.into()),
+        ..ClientEntry::default()
     }];
 
     // One shard each, in configuration order.
@@ -2920,6 +2922,7 @@ fn migrated_connections_stay_on_reuseport_owner() {
             public_key: public_key_b64(&client_key),
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }],
     );
     config.listeners[0].shards = 4;
@@ -2996,6 +2999,7 @@ fn migration_to_a_full_source_is_closed() {
             public_key: public_key_b64(&client_key),
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }],
     );
     config.server.max_connections_per_ip = 1;
@@ -3118,12 +3122,14 @@ fn exhausted_address_pool_returns_503_instead_of_an_early_200() {
                 public_key: public_key_b64(&first_key),
                 ipv4: None,
                 ipv6: None,
+                ..ClientEntry::default()
             },
             ClientEntry {
                 name: "second".into(),
                 public_key: public_key_b64(&second_key),
                 ipv4: None,
                 ipv6: None,
+                ..ClientEntry::default()
             },
         ],
     );
@@ -3540,6 +3546,7 @@ fn ech_http3_connect_ip_with_current_and_previous_keys_and_client_certificate() 
         public_key: public_key_b64(&peer_key),
         ipv4: Some(CLIENT_IPV4.into()),
         ipv6: None,
+        ..ClientEntry::default()
     };
     let active = dir.path().join("active.pem");
     let previous = dir.path().join("previous.pem");
@@ -3637,6 +3644,7 @@ fn http3_negotiates_x25519mlkem768_with_retry_and_falls_back_to_x25519() {
             public_key: public_key_b64(&client_key),
             ipv4: Some(CLIENT_IPV4.into()),
             ipv6: Some(CLIENT_IPV6.into()),
+            ..ClientEntry::default()
         }],
     );
     server_cfg.quic.retry_mode = QuicRetryMode::Always;

@@ -6,9 +6,10 @@ use std::sync::Arc;
 use anyhow::Context;
 use ipnet::IpNet;
 
-use crate::config::TargetRestrictionSection;
+use crate::account::rules::narrow_ports;
+use crate::config::{IpTargetRestrictionSection, TargetRestrictionSection};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetRestrictions {
     allow: Option<Arc<[IpNet]>>,
     deny: Arc<[IpNet]>,
@@ -17,17 +18,6 @@ pub struct TargetRestrictions {
 
 impl TargetRestrictions {
     pub(crate) fn from_section(section: &TargetRestrictionSection) -> anyhow::Result<Self> {
-        fn parse_rules(rules: &[String]) -> anyhow::Result<Arc<[IpNet]>> {
-            rules
-                .iter()
-                .map(|rule| {
-                    rule.parse::<IpNet>()
-                        .map(canonical_net)
-                        .with_context(|| format!("invalid target CIDR {rule:?}"))
-                })
-                .collect()
-        }
-
         let ports = section
             .allow_ports
             .as_ref()
@@ -39,13 +29,40 @@ impl TargetRestrictions {
                 Ok::<_, anyhow::Error>(Arc::from(ports))
             })
             .transpose()?;
+        Self::from_cidr_and_ports(
+            section.allow_targets.as_deref(),
+            &section.deny_targets,
+            ports,
+        )
+    }
+
+    pub(crate) fn from_ip_section(section: &IpTargetRestrictionSection) -> anyhow::Result<Self> {
+        Self::from_cidr_and_ports(
+            section.allow_targets.as_deref(),
+            &section.deny_targets,
+            None,
+        )
+    }
+
+    fn from_cidr_and_ports(
+        allow_targets: Option<&[String]>,
+        deny_targets: &[String],
+        ports: Option<Arc<[u16]>>,
+    ) -> anyhow::Result<Self> {
+        fn parse_rules(rules: &[String]) -> anyhow::Result<Arc<[IpNet]>> {
+            rules
+                .iter()
+                .map(|rule| {
+                    rule.parse::<IpNet>()
+                        .map(canonical_net)
+                        .with_context(|| format!("invalid target CIDR {rule:?}"))
+                })
+                .collect()
+        }
+
         Ok(Self {
-            allow: section
-                .allow_targets
-                .as_deref()
-                .map(parse_rules)
-                .transpose()?,
-            deny: parse_rules(&section.deny_targets)?,
+            allow: allow_targets.map(parse_rules).transpose()?,
+            deny: parse_rules(deny_targets)?,
             ports,
         })
     }
@@ -105,7 +122,7 @@ struct CompiledPolicy {
 pub struct TargetPolicy {
     base: Arc<CompiledPolicy>,
     effective: Arc<CompiledPolicy>,
-    restrictions: Option<TargetRestrictions>,
+    effective_ports: Option<Arc<[u16]>>,
 }
 
 impl TargetPolicy {
@@ -121,34 +138,51 @@ impl TargetPolicy {
         Ok(Self {
             effective: Arc::clone(&base),
             base,
-            restrictions: None,
+            effective_ports: None,
         })
     }
 
     pub(crate) fn with_restrictions(mut self, restrictions: Option<TargetRestrictions>) -> Self {
-        self.effective = match &restrictions {
-            None => Arc::clone(&self.base),
-            Some(rules) => {
-                let deny_extra = IpIntervals::from_nets(rules.deny.iter());
-                let deny = self.base.deny.union(&deny_extra);
-                let allow = match &rules.allow {
-                    None => self.base.allow.clone(),
-                    Some(extra) => self
-                        .base
-                        .allow
-                        .intersect(&IpIntervals::from_nets(extra.iter())),
-                };
-                Arc::new(CompiledPolicy { allow, deny })
+        match restrictions {
+            None => {
+                self.effective = Arc::clone(&self.base);
+                self.effective_ports = None;
+                self
             }
+            Some(rules) => Self {
+                effective: Arc::clone(&self.base),
+                base: self.base,
+                effective_ports: None,
+            }
+            .narrow(&rules),
+        }
+    }
+
+    /// Monotonically narrow the current effective policy by adding denies,
+    /// intersecting allow-CIDRs, and intersecting allowed ports. Never widens
+    /// either `base` or prior listener restrictions.
+    pub fn narrow(&self, extra: &TargetRestrictions) -> Self {
+        let deny_extra = IpIntervals::from_nets(extra.deny.iter());
+        let deny = self.effective.deny.union(&deny_extra);
+        let allow = match &extra.allow {
+            None => self.effective.allow.clone(),
+            Some(allow_extra) => self
+                .effective
+                .allow
+                .intersect(&IpIntervals::from_nets(allow_extra.iter())),
         };
-        self.restrictions = restrictions;
-        self
+        let effective_ports =
+            narrow_ports(self.effective_ports.as_deref(), extra.ports.as_deref()).map(Arc::from);
+        Self {
+            base: Arc::clone(&self.base),
+            effective: Arc::new(CompiledPolicy { allow, deny }),
+            effective_ports,
+        }
     }
 
     pub(crate) fn allows_port(&self, port: u16) -> bool {
-        self.restrictions
+        self.effective_ports
             .as_ref()
-            .and_then(|rules| rules.ports.as_ref())
             .is_none_or(|ports| ports.binary_search(&port).is_ok())
     }
 
@@ -263,6 +297,46 @@ mod tests {
         assert!(target.is_allowed("::ffff:192.0.2.10".parse().unwrap()));
         for addr in ["192.0.2.20", "192.0.2.30", "198.51.100.1"] {
             assert!(!target.is_allowed(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[test]
+    fn three_layer_narrowing_intersects_cidrs_mapped_ipv6_and_ports_monotonically() {
+        let listener = TargetRestrictions::from_section(&TargetRestrictionSection {
+            allow_targets: Some(vec!["192.0.2.0/24".into()]),
+            deny_targets: vec!["192.0.2.20/32".into()],
+            allow_ports: Some(vec![80, 443]),
+        })
+        .unwrap();
+        let account = TargetRestrictions::from_section(&TargetRestrictionSection {
+            // Attempts to widen to 198.51.100.0/24 or 192.0.2.20 or port 22 must fail.
+            allow_targets: Some(vec!["192.0.2.0/25".into(), "198.51.100.0/24".into()]),
+            deny_targets: vec!["192.0.2.15/32".into()],
+            allow_ports: Some(vec![22, 443, 8443]),
+        })
+        .unwrap();
+
+        let effective = policy(&["0.0.0.0/0"], &["192.0.2.10/32"])
+            .with_restrictions(Some(listener))
+            .narrow(&account);
+
+        assert!(effective.allows_port(443));
+        assert!(!effective.allows_port(80));
+        assert!(!effective.allows_port(22));
+        assert!(!effective.allows_port(8443));
+
+        for allowed in ["192.0.2.11", "::ffff:192.0.2.11"] {
+            assert!(effective.is_allowed(allowed.parse().unwrap()), "{allowed}");
+        }
+        for denied in [
+            "192.0.2.10",        // global deny
+            "::ffff:192.0.2.10", // mapped global deny
+            "192.0.2.20",        // listener deny
+            "192.0.2.15",        // account deny
+            "192.0.2.200",       // outside account 192.0.2.0/25 allow
+            "198.51.100.1",      // outside listener 192.0.2.0/24 allow
+        ] {
+            assert!(!effective.is_allowed(denied.parse().unwrap()), "{denied}");
         }
     }
 

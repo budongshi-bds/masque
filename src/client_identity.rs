@@ -20,6 +20,8 @@ use boring::ssl::{Ssl, SslAlert, SslContextBuilder, SslRef, SslVerifyError, SslV
 use boring::x509::{X509, X509Ref};
 use tracing::{debug, warn};
 
+use crate::account::rules::account_still_authorized;
+use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput};
 use crate::config::ClientEntry;
 
 /// One pre-registered client.
@@ -36,9 +38,19 @@ pub struct ClientIdentity {
     pub ipv4: Option<Ipv4Addr>,
     /// Fixed IPv6 for this client's CONNECT-IP tunnels, if configured.
     pub ipv6: Option<Ipv6Addr>,
+    /// Whether this client identity may authenticate and hold tunnels.
+    pub enabled: bool,
+    /// Per-account governance policy snapshot active at handshake time.
+    pub policy: AccountPolicy,
 }
 
 impl ClientIdentity {
+    pub(crate) fn account_key(&self) -> AccountKey {
+        AccountKey::ClientCert {
+            spki: self.key.clone(),
+        }
+    }
+
     /// The fixed addresses this client is pinned to, in no particular order.
     pub fn static_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.ipv4
@@ -103,12 +115,25 @@ impl ClientRegistry {
                         .with_context(|| format!("client {label}: invalid ipv6 {text:?}"))
                 })
                 .transpose()?;
+            let policy = AccountPolicy::from_input(AccountPolicyInput {
+                enabled: entry.enabled,
+                allow_tcp: entry.allow_tcp,
+                allow_udp: entry.allow_udp,
+                allow_ip: entry.allow_ip,
+                max_tunnels: entry.max_tunnels,
+                tcp_targets: entry.tcp_targets.as_ref(),
+                udp_targets: entry.udp_targets.as_ref(),
+                ip_targets: entry.ip_targets.as_ref(),
+            })
+            .with_context(|| format!("client {label}"))?;
 
             let identity = Arc::new(ClientIdentity {
                 name: label.clone(),
                 key: spki.clone(),
                 ipv4,
                 ipv6,
+                enabled: entry.enabled,
+                policy,
             });
 
             // Two entries sharing a key means one of them can never be
@@ -155,10 +180,18 @@ impl ClientRegistry {
         self.by_spki.get(key)
     }
 
-    /// Whether `identity` is still current, i.e. present and unchanged.
+    /// Whether `identity` is still current, i.e. enabled, present, and unchanged.
     pub fn still_authorizes(&self, identity: &ClientIdentity) -> bool {
-        self.lookup_key(&identity.key)
-            .is_some_and(|current| **current == *identity)
+        self.lookup_key(&identity.key).is_some_and(|current| {
+            account_still_authorized(
+                current.enabled,
+                current.name == identity.name
+                    && current.key == identity.key
+                    && current.ipv4 == identity.ipv4
+                    && current.ipv6 == identity.ipv6,
+                current.policy == identity.policy,
+            )
+        })
     }
 
     /// Every fixed address across the roster.
@@ -190,7 +223,8 @@ impl ClientRegistry {
     fn identify_certificate(&self, cert: &X509Ref) -> Result<Arc<ClientIdentity>, IdentityError> {
         let spki = spki_from_certificate(cert).map_err(|_| IdentityError::MalformedCertificate)?;
         match self.by_spki.get(&spki) {
-            Some(identity) => Ok(Arc::clone(identity)),
+            Some(identity) if identity.enabled => Ok(Arc::clone(identity)),
+            Some(identity) => Err(IdentityError::Disabled(identity.name.clone())),
             // Hand back the key so the operator can paste it straight into a
             // `[[clients]]` entry instead of reverse-engineering it.
             None => Err(IdentityError::UnknownKey(STANDARD.encode(&spki))),
@@ -267,6 +301,9 @@ impl SharedRoster {
             let cert = ssl.peer_certificate()?;
             current.identify_certificate(&cert).ok()?
         };
+        if !identity.enabled {
+            return None;
+        }
         Some((identity, generation))
     }
 }
@@ -313,6 +350,10 @@ pub(crate) fn configure_client_cert_verification(
                 }
                 Ok(())
             }
+            Err(IdentityError::Disabled(name)) => {
+                warn!(client = %name, "rejecting disabled client certificate");
+                denied
+            }
             Err(IdentityError::UnknownKey(key)) => {
                 warn!(
                     public_key = %key,
@@ -337,6 +378,8 @@ pub enum IdentityError {
     /// A well-formed key that is not in the roster. Carries the base64 SPKI so
     /// it can be logged for enrollment.
     UnknownKey(String),
+    /// The client entry is present in the roster with `enabled = false`.
+    Disabled(String),
 }
 
 impl std::fmt::Display for IdentityError {
@@ -350,6 +393,9 @@ impl std::fmt::Display for IdentityError {
             }
             IdentityError::UnknownKey(key) => {
                 write!(f, "client public key is not registered: {key}")
+            }
+            IdentityError::Disabled(name) => {
+                write!(f, "client {name:?} is disabled")
             }
         }
     }
@@ -452,6 +498,7 @@ mod tests {
             public_key,
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         }
     }
 
@@ -550,6 +597,7 @@ mod tests {
             public_key: public_key_b64(&key),
             ipv4: Some("10.89.0.999".into()),
             ipv6: None,
+            ..ClientEntry::default()
         };
         assert!(ClientRegistry::from_config(&[bad_ipv4]).is_err());
     }
@@ -572,6 +620,7 @@ mod tests {
             public_key: public_key_b64(key),
             ipv4: Some("10.89.0.2".into()),
             ipv6: None,
+            ..ClientEntry::default()
         };
         let duplicate = [pinned("a", &p256_key()), pinned("b", &p256_key())];
         let error = ClientRegistry::from_config(&duplicate).unwrap_err();
@@ -592,6 +641,7 @@ mod tests {
                 public_key: public_key_b64(&p256_key()),
                 ipv4: Some("10.89.0.2".into()),
                 ipv6: Some("fd00:abcd::2".into()),
+                ..ClientEntry::default()
             },
             entry("b", public_key_b64(&p256_key())),
         ];
@@ -606,6 +656,77 @@ mod tests {
                 "10.89.0.2".parse::<IpAddr>().unwrap(),
                 "fd00:abcd::2".parse::<IpAddr>().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn disabled_client_cert_is_rejected_while_retaining_static_reservations() {
+        let key = p256_key();
+        let cert = self_signed_der(&key);
+        let disabled = ClientEntry {
+            name: "quarantined".into(),
+            public_key: public_key_b64(&key),
+            ipv4: Some("10.89.0.10".into()),
+            ipv6: Some("fd00:abcd::10".into()),
+            enabled: false,
+            ..ClientEntry::default()
+        };
+        let registry = ClientRegistry::from_config(&[disabled]).unwrap();
+        assert_eq!(
+            registry.identify(&cert),
+            Err(IdentityError::Disabled("quarantined".into()))
+        );
+        let reserved: Vec<IpAddr> = registry.static_addresses().collect();
+        assert!(reserved.contains(&"10.89.0.10".parse::<IpAddr>().unwrap()));
+        assert!(reserved.contains(&"fd00:abcd::10".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn still_authorizes_detects_disabled_renamed_and_policy_edits() {
+        let key = p256_key();
+        let b64 = public_key_b64(&key);
+        let base_entry = ClientEntry {
+            name: "alice".into(),
+            public_key: b64,
+            ipv4: Some("10.89.0.20".into()),
+            ipv6: None,
+            enabled: true,
+            allow_udp: Some(true),
+            max_tunnels: Some(3),
+            ..ClientEntry::default()
+        };
+        let base_reg = ClientRegistry::from_config(std::slice::from_ref(&base_entry)).unwrap();
+        let snapshot = base_reg.identify(&self_signed_der(&key)).unwrap();
+
+        assert!(base_reg.still_authorizes(&snapshot));
+        assert!(
+            ClientRegistry::from_config(std::slice::from_ref(&base_entry))
+                .unwrap()
+                .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                enabled: false,
+                ..base_entry.clone()
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                name: "renamed".into(),
+                ..base_entry.clone()
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
+        );
+        assert!(
+            !ClientRegistry::from_config(&[ClientEntry {
+                max_tunnels: Some(1),
+                ..base_entry
+            }])
+            .unwrap()
+            .still_authorizes(&snapshot)
         );
     }
 }

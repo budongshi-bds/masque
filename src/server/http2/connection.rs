@@ -22,7 +22,9 @@ use super::auth::{self, Authorization};
 use super::request::{self as request_handling, RequestKind};
 use super::support::{ConnectionMetricsGuard, send_error};
 use super::{ConnectionContext, DRAIN_TIMEOUT, HANDSHAKE_TIMEOUT, ip, tcp, udp};
+use crate::account::{AccountKey, AccountPolicy};
 use crate::admission::SourceAdmission;
+use crate::auth::{BasicAccount, SharedBasicAuthenticator};
 use crate::client_identity::ClientIdentity;
 
 pub(super) async fn serve(
@@ -290,6 +292,18 @@ struct RequestAdmission {
     first_auth: Option<Arc<FirstAuth>>,
 }
 
+async fn wait_for_basic_revocation(auth: &SharedBasicAuthenticator, account: &BasicAccount) {
+    let mut changes = auth.subscribe();
+    loop {
+        if !auth.still_authorizes(account) {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn handle_request(
     request: Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
@@ -304,20 +318,19 @@ async fn handle_request(
         return;
     };
 
-    if matches!(
-        auth::authorize_request(
-            request.headers(),
-            recognized.accepts_authorization(),
-            &mut respond,
-            &context,
-            admission.auth_slots,
-            admission.source_ip,
-        )
-        .await,
-        Authorization::ResponseSent
-    ) {
-        return;
-    }
+    let basic_account = match auth::authorize_request(
+        request.headers(),
+        recognized.accepts_authorization(),
+        &mut respond,
+        &context,
+        admission.auth_slots,
+        admission.source_ip,
+    )
+    .await
+    {
+        Authorization::Granted(account) => account,
+        Authorization::ResponseSent => return,
+    };
 
     if let Some(auth) = &admission.first_auth
         && !auth.verified.load(Ordering::Acquire)
@@ -328,10 +341,36 @@ async fn handle_request(
         auth.verified.store(true, Ordering::Release);
     }
 
+    let account: Option<(AccountKey, AccountPolicy)> = if let Some(account) = &basic_account {
+        Some((account.account_key(), account.policy.clone()))
+    } else {
+        authenticated_identity
+            .as_deref()
+            .map(|identity| (identity.account_key(), identity.policy.clone()))
+    };
+    if let Some((_, policy)) = &account
+        && !policy.allows_protocol(true, recognized.protocol())
+    {
+        let _ = send_error(&mut respond, StatusCode::FORBIDDEN);
+        return;
+    }
+
+    let effective_ip_policy = match (&recognized.protocol(), &account) {
+        (crate::account::ProxyProtocol::Ip, Some((_, policy))) => {
+            policy.effective_ip_policy(&context.shared.ip_policy)
+        }
+        _ => context.shared.ip_policy.clone(),
+    };
+
     // Match HTTP/3's ordering: a recognized proxy request authenticates before
     // target parsing or transport-specific validation. This keeps malformed
     // requests from using status differences to bypass the authentication boundary.
-    let kind = match request_handling::prepare(&request, recognized, &context.shared) {
+    let kind = match request_handling::prepare(
+        &request,
+        recognized,
+        &context.shared,
+        &effective_ip_policy,
+    ) {
         Ok(kind) => kind,
         Err(status) => {
             let _ = send_error(&mut respond, status);
@@ -346,29 +385,88 @@ async fn handle_request(
             return;
         }
     };
+    let _account_guard = match &account {
+        Some((key, policy)) => match context
+            .shared
+            .account_tunnels
+            .try_acquire(key.clone(), policy.max_tunnels)
+        {
+            Some(guard) => Some(guard),
+            None => {
+                let _ = send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
+        },
+        None => None,
+    };
     let (_parts, body) = request.into_parts();
 
-    let result = match kind {
-        RequestKind::Tcp(target) => {
-            tcp::serve(stream_id, target, body, respond, context, tunnel_slot).await
+    let effective_tcp_policy = match &account {
+        Some((_, policy)) => policy.effective_tcp_policy(&context.tcp_policy),
+        None => context.tcp_policy.clone(),
+    };
+    let effective_udp_policy = match &account {
+        Some((_, policy)) => policy.effective_udp_policy(&context.udp_policy),
+        None => context.udp_policy.clone(),
+    };
+
+    let serve_future = async {
+        match kind {
+            RequestKind::Tcp(target) => {
+                tcp::serve(
+                    stream_id,
+                    target,
+                    body,
+                    respond,
+                    context.clone(),
+                    effective_tcp_policy,
+                    tunnel_slot,
+                )
+                .await
+            }
+            RequestKind::Udp(target) => {
+                udp::serve(
+                    stream_id,
+                    target,
+                    body,
+                    respond,
+                    context.clone(),
+                    effective_udp_policy,
+                    tunnel_slot,
+                )
+                .await
+            }
+            RequestKind::Ip(capsule_mode, scope) => {
+                ip::serve(
+                    connection_index,
+                    stream_id,
+                    body,
+                    respond,
+                    context.clone(),
+                    authenticated_identity,
+                    effective_ip_policy,
+                    capsule_mode,
+                    scope,
+                    tunnel_slot,
+                )
+                .await
+            }
         }
-        RequestKind::Udp(target) => {
-            udp::serve(stream_id, target, body, respond, context, tunnel_slot).await
+    };
+
+    let result = if let (Some(auth), Some(account)) =
+        (context.auth.as_ref(), basic_account.as_ref())
+    {
+        tokio::select! {
+            biased;
+            _ = wait_for_basic_revocation(auth, account) => {
+                info!(%stream_id, user = %account.username, "closing HTTP/2 tunnel for revoked or updated Basic user");
+                Ok(())
+            }
+            result = serve_future => result,
         }
-        RequestKind::Ip(capsule_mode, scope) => {
-            ip::serve(
-                connection_index,
-                stream_id,
-                body,
-                respond,
-                context,
-                authenticated_identity,
-                capsule_mode,
-                scope,
-                tunnel_slot,
-            )
-            .await
-        }
+    } else {
+        serve_future.await
     };
     if let Err(error) = result {
         debug!(stream_id, %error, "HTTP/2 tunnel closed with an error");

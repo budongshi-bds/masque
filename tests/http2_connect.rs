@@ -404,10 +404,12 @@ async fn basic_auth_challenges_missing_credentials_and_accepts_valid_credentials
         BasicUser {
             username: "alice".into(),
             password_hash: masque::auth::hash_password(b"alice-secret").unwrap(),
+            ..BasicUser::default()
         },
         BasicUser {
             username: "bob".into(),
             password_hash: masque::auth::hash_password(b"bob-secret").unwrap(),
+            ..BasicUser::default()
         },
     ];
     let (server_addr, server_task) = spawn_http2_config(config).await;
@@ -492,6 +494,7 @@ async fn basic_auth_rejections_match_unknown_paths_and_accept_proactive_credenti
     config.listeners[0].auth.users = vec![BasicUser {
         username: "alice".into(),
         password_hash: masque::auth::hash_password(b"alice-secret").unwrap(),
+        ..BasicUser::default()
     }];
     let (server_addr, server_task) = spawn_http2_config(config).await;
     let (mut client, driver) = connect_h2(server_addr).await;
@@ -607,6 +610,7 @@ async fn client_certificate_authenticates_http2_connection() {
         public_key: STANDARD.encode(client_key.public_key_to_der().unwrap()),
         ipv4: None,
         ipv6: None,
+        ..ClientEntry::default()
     }];
     let (server_addr, server_task) = spawn_http2_config(config).await;
     let (mut client, driver) =
@@ -959,6 +963,7 @@ async fn client_certificate_pins_http2_connect_ip_addresses() {
         public_key: STANDARD.encode(client_key.public_key_to_der().unwrap()),
         ipv4: Some(ipv4.to_string()),
         ipv6: Some(ipv6.to_string()),
+        ..ClientEntry::default()
     }];
 
     let (server_addr, server_task) = spawn_http2_config(config).await;
@@ -1538,6 +1543,7 @@ async fn tcp_proxy_status_requires_opt_in_and_authentication() {
         config.listeners[0].auth.users = vec![BasicUser {
             username: "probe-user".into(),
             password_hash: hash.clone(),
+            ..BasicUser::default()
         }];
         let (addr, server) = spawn_http2_config(config).await;
         let (client, driver) = connect_h2(addr).await;

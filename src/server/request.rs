@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use crate::auth::{AuthPrecheck, BasicCredential, SharedBasicAuthenticator};
+use crate::account::{AccountPolicy, ProxyProtocol};
+use crate::auth::{AuthPrecheck, BasicAccount, BasicCredential, SharedBasicAuthenticator};
+use crate::client_identity::ClientIdentity;
 use crate::config::ServerConfig;
 use crate::policy::TargetPolicy;
 use crate::tunnel::ip_scope::ConnectIpScope;
@@ -41,9 +43,14 @@ pub(super) struct PendingAuth {
 /// Setup itself runs after the HTTP/3 connection borrow is released.
 #[derive(Default)]
 pub(super) struct PendingConnectSetups {
-    pub(super) tcp: Vec<(u64, uri::TcpTarget)>,
-    pub(super) udp: Vec<(u64, uri::UdpTarget, crate::datagram::DatagramHeader)>,
-    pub(super) ip: Vec<(u64, ConnectIpScope)>,
+    pub(super) tcp: Vec<(u64, uri::TcpTarget, Option<Arc<BasicAccount>>)>,
+    pub(super) udp: Vec<(
+        u64,
+        uri::UdpTarget,
+        crate::datagram::DatagramHeader,
+        Option<Arc<BasicAccount>>,
+    )>,
+    pub(super) ip: Vec<(u64, ConnectIpScope, Option<Arc<BasicAccount>>)>,
 }
 
 impl PendingConnectSetups {
@@ -133,6 +140,7 @@ pub(super) struct RequestContext<'a> {
     pub(super) metrics: &'a crate::metrics::ShardMetrics,
     pub(super) shared: &'a super::Shared,
     pub(super) auth: Option<&'a SharedBasicAuthenticator>,
+    pub(super) identity: Option<&'a ClientIdentity>,
     pub(super) first_auth_deadline: &'a mut Option<std::time::Instant>,
 }
 
@@ -178,6 +186,7 @@ impl Shard {
                     pending_errors,
                     stream_id,
                     &request,
+                    None,
                     context,
                     pending,
                 );
@@ -194,7 +203,7 @@ impl Shard {
                 return None;
             }
             match auth.precheck(headers.basic_authorization) {
-                AuthPrecheck::Authenticated => {
+                AuthPrecheck::Authenticated(account) => {
                     // A long batch of header events can cross the deadline
                     // after the shard began polling it.
                     if context
@@ -212,6 +221,7 @@ impl Shard {
                         pending_errors,
                         stream_id,
                         &request,
+                        Some(account),
                         context,
                         pending,
                     );
@@ -243,15 +253,32 @@ impl Shard {
     }
 
     /// Act on an authorized CONNECT request.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_connect(
         h3: &mut quiche::h3::Connection,
         quic: &mut crate::connection::ServerQuic,
         pending_errors: &mut crate::connection::PendingErrorResponses,
         stream_id: u64,
         request: &ConnectRequest,
+        basic_account: Option<Arc<BasicAccount>>,
         context: &RequestContext<'_>,
         pending: &mut PendingConnectSetups,
     ) {
+        let account_policy: Option<&AccountPolicy> = basic_account
+            .as_deref()
+            .map(|account| &account.policy)
+            .or_else(|| context.identity.map(|identity| &identity.policy));
+        let protocol = match request {
+            ConnectRequest::Tcp { .. } => ProxyProtocol::Tcp,
+            ConnectRequest::Udp { .. } => ProxyProtocol::Udp,
+            ConnectRequest::Ip { .. } => ProxyProtocol::Ip,
+        };
+        if account_policy.is_some_and(|policy| !policy.allows_protocol(true, protocol)) {
+            warn!(stream_id, ?protocol, "protocol disallowed for account");
+            Self::send_error_response(h3, quic, pending_errors, stream_id, 403);
+            return;
+        }
+
         match request {
             ConnectRequest::Tcp { authority } => match uri::parse_connect_authority(authority) {
                 Ok(target) => {
@@ -261,7 +288,7 @@ impl Shard {
                         port = target.port,
                         "standard CONNECT"
                     );
-                    pending.tcp.push((stream_id, target));
+                    pending.tcp.push((stream_id, target, basic_account));
                 }
                 Err(error) => {
                     warn!(stream_id, %error, "bad CONNECT authority");
@@ -276,6 +303,7 @@ impl Shard {
                     stream_id,
                     path,
                     &context.shared.udp_template,
+                    basic_account,
                     &mut pending.udp,
                 );
             }
@@ -284,12 +312,16 @@ impl Shard {
                 standard,
                 valid_pseudo_headers,
             } => {
+                let effective_ip_policy = account_policy.map_or_else(
+                    || context.shared.ip_policy.clone(),
+                    |policy| policy.effective_ip_policy(&context.shared.ip_policy),
+                );
                 let scope = match prepare_connect_ip(
                     path,
                     *standard,
                     *valid_pseudo_headers,
                     context.shared.ip_template.as_ref(),
-                    &context.shared.ip_policy,
+                    &effective_ip_policy,
                 ) {
                     Ok(scope) => scope,
                     Err(status) => {
@@ -302,7 +334,7 @@ impl Shard {
                 // here would make a later 503 both illegal and invisible to
                 // the client.
                 info!(stream_id, "CONNECT-IP request accepted for setup");
-                pending.ip.push((stream_id, scope));
+                pending.ip.push((stream_id, scope, basic_account));
             }
         }
     }
@@ -311,6 +343,7 @@ impl Shard {
     ///
     /// The eventual setup result sends either the final error or the first
     /// `200`, so a failed target cannot leave an already-accepted stream.
+    #[allow(clippy::too_many_arguments)]
     fn handle_connect_udp(
         h3: &mut quiche::h3::Connection,
         quic: &mut crate::connection::ServerQuic,
@@ -318,7 +351,13 @@ impl Shard {
         stream_id: u64,
         path: &str,
         template: &uri::ConnectUdpTemplate,
-        pending_udp_setups: &mut Vec<(u64, uri::UdpTarget, crate::datagram::DatagramHeader)>,
+        basic_account: Option<Arc<BasicAccount>>,
+        pending_udp_setups: &mut Vec<(
+            u64,
+            uri::UdpTarget,
+            crate::datagram::DatagramHeader,
+            Option<Arc<BasicAccount>>,
+        )>,
     ) {
         let target = match template.capture(path) {
             Ok(target) => target,
@@ -338,7 +377,7 @@ impl Shard {
                 return;
             }
         };
-        pending_udp_setups.push((stream_id, target, header));
+        pending_udp_setups.push((stream_id, target, header, basic_account));
     }
 }
 

@@ -19,3 +19,13 @@ fn routing_publication_after_delta_eviction() {
 fn migration_accounting_same_bucket() {
     concurrency::migration_accounting(true);
 }
+
+#[test]
+fn account_tunnel_quota_concurrency_cap_1() {
+    concurrency::account_tunnel_quota_concurrency(1);
+}
+
+#[test]
+fn account_tunnel_quota_concurrency_cap_2() {
+    concurrency::account_tunnel_quota_concurrency(2);
+}

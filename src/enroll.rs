@@ -317,6 +317,7 @@ mod tests {
             public_key: pair.public_key_b64.clone(),
             ipv4: None,
             ipv6: None,
+            ..ClientEntry::default()
         };
         // The whole point of the pair: what enrollment prints has to be what
         // the server accepts, with no reformatting in between.

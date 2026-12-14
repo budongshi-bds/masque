@@ -130,7 +130,7 @@ pub(super) fn reload_configuration(shared: &Shared) -> anyhow::Result<ReloadOutc
         basic_auth.push(
             (startup.auth == ReloadAuthKind::Basic)
                 .then(|| {
-                    BasicAuthenticator::from_section(&current.auth)
+                    BasicAuthenticator::from_section_for_listener(&current.auth, index)
                         .with_context(|| format!("listener {} Basic credentials", index + 1))
                 })
                 .transpose()?,

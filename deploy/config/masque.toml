@@ -97,10 +97,24 @@ mode = "basic"
 
 # Repeat this table for independent accounts on the same address and port.
 # Account edits can be made with add-user/set-password/remove-user and applied
-# with `systemctl reload masque` without dropping established tunnels.
+# with `systemctl reload masque`, which disconnects active tunnels for removed,
+# disabled, rotated, or policy-modified accounts while keeping other accounts up.
 [[listeners.auth.users]]
 username = "__MASQUE_AUTH_USERNAME__"
 password_hash = "__MASQUE_AUTH_PASSWORD_HASH__"
+# enabled = true
+# allow_tcp = true
+# allow_udp = true
+# allow_ip = true
+# max_tunnels = 32
+# [listeners.auth.users.tcp_targets]
+# allow_targets = ["192.0.2.0/24"]
+# allow_ports = [443]
+# [listeners.auth.users.udp_targets]
+# allow_ports = [443]
+# [listeners.auth.users.ip_targets]
+# allow_targets = ["192.0.2.0/24"]
+# deny_targets = ["192.0.2.10/32"]
 
 # Clients allowed in when mode = "client_cert". Generate an entry, then reload
 # (which also re-reads the TLS identity) or restart the service:
@@ -121,6 +135,16 @@ password_hash = "__MASQUE_AUTH_PASSWORD_HASH__"
 # public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE..."
 # ipv4 = "10.89.0.2"
 # ipv6 = "fd00:abcd::2"
+# enabled = true
+# allow_tcp = true
+# allow_udp = true
+# allow_ip = true
+# max_tunnels = 32
+# [clients.tcp_targets]
+# allow_targets = ["192.0.2.0/24"]
+# allow_ports = [443]
+# [clients.ip_targets]
+# allow_targets = ["192.0.2.0/24"]
 
 [http2]
 # Flow-control and resource bounds for listeners with transport = "http2".

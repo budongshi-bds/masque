@@ -52,10 +52,13 @@ same per-source, connection, and global safeguards.
 
 Give each client or operator a distinct account with a unique, high-entropy
 password. Basic credentials are protected by TLS in transit but are reusable
-bearer secrets at the HTTP layer. A compromised account can then be rotated or
-removed without changing every other client. Account edits become active on
-`SIGHUP`; existing tunnels remain, while later CONNECT requests use the new
-snapshot.
+bearer secrets at the HTTP layer. A compromised account can be disabled,
+rotated, removed, or restricted (`allow_tcp`/`allow_udp`/`allow_ip`,
+`max_tunnels`, and per-account target ACLs) without changing every other
+client. Account edits become active on `SIGHUP`; unedited accounts keep their
+tunnels and live `max_tunnels` counts, while disabled, rotated, removed, or
+policy-modified Basic accounts immediately lose active streams on both HTTP/2
+and HTTP/3 (including in-flight Argon2 checks that finish after reload).
 
 Basic authentication failures always return the same empty 404 as an unsupported
 request. This covers missing, malformed, duplicated, unknown, or incorrect
@@ -270,11 +273,14 @@ Consequences worth planning for:
   and that signature is verified by the TLS stack; the roster check replaces
   only the X.509 trust decision. Knowing a client's public key is therefore not
   enough to impersonate it.
-- Roster entries do not expire on their own. Revoke a client by deleting its
-  `[[clients]]` entry and sending `SIGHUP`: the server disconnects that
-  client's live connections and refuses its next handshake, without restarting
-  and without disturbing other tunnels. A reload that fails validation keeps
-  the previous TLS identity and roster, so a bad edit cannot lock everyone out.
+- Roster entries do not expire on their own. Revoke or quarantine a client by
+  setting `enabled = false` (which preserves its pinned IP reservations) or
+  deleting its `[[clients]]` entry and sending `SIGHUP`: the server disconnects
+  that client's live connections and refuses its next handshake, without
+  restarting and without disturbing other tunnels. A reload that fails
+  validation keeps the previous TLS identity and roster, so a bad edit
+  — including malformed policy fields on a disabled entry — cannot lock
+  everyone out.
 
 ## Linux privilege
 

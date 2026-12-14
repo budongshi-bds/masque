@@ -1,0 +1,222 @@
+//! Per-account authorization, protocol restrictions, target narrowing, and
+//! concurrent tunnel quotas.
+
+pub mod quota;
+pub mod rules;
+
+use anyhow::Context as _;
+
+pub use quota::AccountKey;
+pub(crate) use quota::{AccountTunnelGuard, AccountTunnelLimiter};
+pub use rules::ProxyProtocol;
+
+use crate::config::{IpTargetRestrictionSection, TargetRestrictionSection};
+use crate::policy::{TargetPolicy, TargetRestrictions};
+
+/// Upper bound matching `MAX_CONNECTIONS` / `MAX_TUNNELS_PER_CONNECTION` style
+/// sanity validation on account-level concurrent tunnel caps.
+pub const MAX_ACCOUNT_TUNNELS: usize = 1_000_000;
+
+/// Validated governance policy bound to a single configured Basic user or
+/// enrolled client certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPolicy {
+    pub enabled: bool,
+    pub allow_tcp: Option<bool>,
+    pub allow_udp: Option<bool>,
+    pub allow_ip: Option<bool>,
+    pub max_tunnels: Option<usize>,
+    pub tcp_targets: Option<TargetRestrictions>,
+    pub udp_targets: Option<TargetRestrictions>,
+    pub ip_targets: Option<TargetRestrictions>,
+}
+
+impl Default for AccountPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_tcp: None,
+            allow_udp: None,
+            allow_ip: None,
+            max_tunnels: None,
+            tcp_targets: None,
+            udp_targets: None,
+            ip_targets: None,
+        }
+    }
+}
+
+/// Raw configuration inputs used to construct a validated [`AccountPolicy`].
+pub struct AccountPolicyInput<'a> {
+    pub enabled: bool,
+    pub allow_tcp: Option<bool>,
+    pub allow_udp: Option<bool>,
+    pub allow_ip: Option<bool>,
+    pub max_tunnels: Option<usize>,
+    pub tcp_targets: Option<&'a TargetRestrictionSection>,
+    pub udp_targets: Option<&'a TargetRestrictionSection>,
+    pub ip_targets: Option<&'a IpTargetRestrictionSection>,
+}
+
+impl AccountPolicy {
+    /// Parse and validate all per-account fields unconditionally, even when
+    /// `enabled = false`, so typos cannot hide in disabled entries.
+    pub fn from_input(input: AccountPolicyInput<'_>) -> anyhow::Result<Self> {
+        if let Some(limit) = input.max_tunnels {
+            anyhow::ensure!(
+                (1..=MAX_ACCOUNT_TUNNELS).contains(&limit),
+                "max_tunnels must be in 1..={MAX_ACCOUNT_TUNNELS} (got {limit})"
+            );
+        }
+        let tcp_targets = input
+            .tcp_targets
+            .map(TargetRestrictions::from_section)
+            .transpose()
+            .context("tcp_targets")?;
+        let udp_targets = input
+            .udp_targets
+            .map(TargetRestrictions::from_section)
+            .transpose()
+            .context("udp_targets")?;
+        let ip_targets = input
+            .ip_targets
+            .map(TargetRestrictions::from_ip_section)
+            .transpose()
+            .context("ip_targets")?;
+
+        Ok(Self {
+            enabled: input.enabled,
+            allow_tcp: input.allow_tcp,
+            allow_udp: input.allow_udp,
+            allow_ip: input.allow_ip,
+            max_tunnels: input.max_tunnels,
+            tcp_targets,
+            udp_targets,
+            ip_targets,
+        })
+    }
+
+    #[inline]
+    pub fn allows_protocol(&self, global_enabled: bool, protocol: ProxyProtocol) -> bool {
+        rules::protocol_allowed(
+            global_enabled,
+            self.enabled,
+            self.allow_tcp,
+            self.allow_udp,
+            self.allow_ip,
+            protocol,
+        )
+    }
+
+    pub fn effective_tcp_policy(&self, base: &TargetPolicy) -> TargetPolicy {
+        match &self.tcp_targets {
+            None => base.clone(),
+            Some(extra) => base.narrow(extra),
+        }
+    }
+
+    pub fn effective_udp_policy(&self, base: &TargetPolicy) -> TargetPolicy {
+        match &self.udp_targets {
+            None => base.clone(),
+            Some(extra) => base.narrow(extra),
+        }
+    }
+
+    pub fn effective_ip_policy(&self, base: &TargetPolicy) -> TargetPolicy {
+        match &self.ip_targets {
+            None => base.clone(),
+            Some(extra) => base.narrow(extra),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_account_validates_all_policy_fields() {
+        let bad_cidr = IpTargetRestrictionSection {
+            allow_targets: Some(vec!["not-a-cidr".into()]),
+            deny_targets: Vec::new(),
+        };
+        assert!(
+            AccountPolicy::from_input(AccountPolicyInput {
+                enabled: false,
+                allow_tcp: Some(true),
+                allow_udp: None,
+                allow_ip: None,
+                max_tunnels: None,
+                tcp_targets: None,
+                udp_targets: None,
+                ip_targets: Some(&bad_cidr),
+            })
+            .is_err()
+        );
+
+        assert!(
+            AccountPolicy::from_input(AccountPolicyInput {
+                enabled: false,
+                allow_tcp: None,
+                allow_udp: None,
+                allow_ip: None,
+                max_tunnels: Some(0),
+                tcp_targets: None,
+                udp_targets: None,
+                ip_targets: None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn protocol_gate_never_widens_global_disabled() {
+        let policy = AccountPolicy {
+            enabled: true,
+            allow_tcp: Some(true),
+            allow_udp: Some(false),
+            allow_ip: Some(true),
+            ..Default::default()
+        };
+        assert!(!policy.allows_protocol(false, ProxyProtocol::Tcp));
+        assert!(policy.allows_protocol(true, ProxyProtocol::Tcp));
+        assert!(!policy.allows_protocol(true, ProxyProtocol::Udp));
+        assert!(policy.allows_protocol(true, ProxyProtocol::Ip));
+
+        let disabled = AccountPolicy {
+            enabled: false,
+            allow_tcp: Some(true),
+            ..Default::default()
+        };
+        assert!(!disabled.allows_protocol(true, ProxyProtocol::Tcp));
+    }
+
+    #[test]
+    fn account_tunnel_limiter_tracks_and_reclaims_slots() {
+        let limiter = AccountTunnelLimiter::new();
+        let alice = AccountKey::Basic {
+            listener_index: 0,
+            username: "alice".into(),
+        };
+        let bob = AccountKey::Basic {
+            listener_index: 0,
+            username: "bob".into(),
+        };
+
+        let g1 = limiter.try_acquire(alice.clone(), Some(2)).unwrap();
+        let g2 = limiter.try_acquire(alice.clone(), Some(2)).unwrap();
+        assert!(limiter.try_acquire(alice.clone(), Some(2)).is_none());
+        assert_eq!(limiter.active_count(&alice), 2);
+
+        // Unrelated account stays unaffected.
+        let _bob_guard = limiter.try_acquire(bob.clone(), Some(1)).unwrap();
+
+        // Dropping releases slot cleanly; even adding a tighter cap later observes live count.
+        drop(g1);
+        assert_eq!(limiter.active_count(&alice), 1);
+        assert!(limiter.try_acquire(alice.clone(), Some(1)).is_none());
+        let g3 = limiter.try_acquire(alice.clone(), Some(2)).unwrap();
+        drop((g2, g3));
+        assert_eq!(limiter.active_count(&alice), 0);
+    }
+}

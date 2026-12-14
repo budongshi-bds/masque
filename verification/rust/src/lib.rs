@@ -14,6 +14,8 @@ use loom::sync as shared_sync;
 #[cfg(feature = "concurrency")]
 type AdmissionHash = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
 #[cfg(feature = "concurrency")]
+mod account;
+#[cfg(feature = "concurrency")]
 #[allow(dead_code)]
 #[path = "../../../src/admission.rs"]
 mod admission;

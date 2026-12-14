@@ -67,6 +67,7 @@ fn invalid_roster_entry() -> ClientEntry {
         public_key: "not-a-public-key".into(),
         ipv4: Some("not-an-ip".into()),
         ipv6: None,
+        ..ClientEntry::default()
     }
 }
 

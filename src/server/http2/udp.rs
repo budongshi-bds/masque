@@ -112,12 +112,13 @@ pub(super) async fn serve(
     mut body: h2::RecvStream,
     mut respond: SendResponse<Bytes>,
     context: ConnectionContext,
+    udp_policy: crate::policy::TargetPolicy,
     _tunnel_slot: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let max_payload = context.config.http2.max_datagram_size.min(MAX_UDP_PAYLOAD);
     let setup = connect_udp_target(
         target,
-        &context.udp_policy,
+        &udp_policy,
         Duration::from_secs(context.config.udp_proxy.connect_timeout_secs),
         context.config.udp_proxy.enable_udp_gso,
         max_payload,

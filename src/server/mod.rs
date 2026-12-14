@@ -425,14 +425,18 @@ impl Server {
         let basic_shards = basic_shard_count(&listeners);
         let basic_auth = listeners
             .iter()
-            .map(|plan| {
+            .enumerate()
+            .map(|(listener_index, plan)| {
                 plan.listener
                     .auth
                     .basic_enabled()
                     .then(|| {
-                        BasicAuthenticator::from_section(&plan.listener.auth)
-                            .map(SharedBasicAuthenticator::new)
-                            .map(Arc::new)
+                        BasicAuthenticator::from_section_for_listener(
+                            &plan.listener.auth,
+                            listener_index,
+                        )
+                        .map(SharedBasicAuthenticator::new)
+                        .map(Arc::new)
                     })
                     .transpose()
             })
@@ -541,6 +545,7 @@ impl Server {
             auth_source_admissions: SourceAdmissionLimiter::new(
                 config.server.max_pending_auth_per_ip,
             ),
+            account_tunnels: crate::account::AccountTunnelLimiter::new(),
             tun,
             dedicated_tun_dispatcher,
             tun_readers_active: AtomicUsize::new(0),
@@ -1213,6 +1218,8 @@ struct Shared {
     source_admissions: SourceAdmissionLimiter,
     /// Fair-share bound for queued or running Basic credential checks.
     auth_source_admissions: SourceAdmissionLimiter,
+    /// Process-wide concurrent tunnel limiters keyed by authenticated account.
+    account_tunnels: crate::account::AccountTunnelLimiter,
     /// Shared TUN device for CONNECT-IP tunnels (None if IP proxy disabled).
     tun: Option<TunManager>,
     /// True when a dedicated Tokio task reads `tun` instead of shard 0 inline

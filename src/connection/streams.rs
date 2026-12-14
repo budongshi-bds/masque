@@ -2,14 +2,18 @@
 //! per-phase storage lets output and timeout passes visit just their own phase.
 
 use super::{AwaitingAuth, IpTunnel, PendingTcpTunnel, PendingUdpTunnel, TcpTunnel, UdpTunnel};
+use crate::account::AccountTunnelGuard;
+use crate::auth::BasicAccount;
 use crate::fxhash::FxHashMap;
 use crate::tunnel::ip_scope::ConnectIpScope;
+use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingIpResponse {
     pub(crate) started: Instant,
     pub(crate) scope: ConnectIpScope,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,20 +167,30 @@ mod tests {
     #[test]
     fn conflicting_insert_keeps_original_owner() {
         let mut streams = Streams::default();
-        let pending = PendingIpResponse {
-            started: Instant::now(),
-            scope: ConnectIpScope::unscoped(),
-        };
-        streams.insert(0, pending);
+        let started = Instant::now();
         streams.insert(
             0,
             PendingIpResponse {
-                started: pending.started + std::time::Duration::from_secs(1),
+                started,
                 scope: ConnectIpScope::unscoped(),
+                basic_account: None,
+                account_guard: None,
+            },
+        );
+        streams.insert(
+            0,
+            PendingIpResponse {
+                started: started + std::time::Duration::from_secs(1),
+                scope: ConnectIpScope::unscoped(),
+                basic_account: None,
+                account_guard: None,
             },
         );
         streams.insert(0, AwaitingAuth::new(false, EarlyUdpBudget::default()));
-        assert_eq!(streams.get::<PendingIpResponse>(&0), Some(&pending));
+        assert_eq!(
+            streams.get::<PendingIpResponse>(&0).map(|p| p.started),
+            Some(started)
+        );
         assert!(streams.get::<AwaitingAuth>(&0).is_none());
     }
 
@@ -184,10 +198,7 @@ mod tests {
     fn typed_owners_match_an_independent_map_after_swaps_and_transitions() {
         let mut table = Streams::default();
         let mut oracle = std::collections::BTreeMap::new();
-        let pending = PendingIpResponse {
-            started: Instant::now(),
-            scope: ConnectIpScope::unscoped(),
-        };
+        let started = Instant::now();
         let mut bits = 1_u64;
         for _ in 0..4096 {
             bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -200,7 +211,15 @@ mod tests {
                 }
                 1 => {
                     table.remove::<AwaitingAuth>(&id);
-                    table.insert(id, pending);
+                    table.insert(
+                        id,
+                        PendingIpResponse {
+                            started,
+                            scope: ConnectIpScope::unscoped(),
+                            basic_account: None,
+                            account_guard: None,
+                        },
+                    );
                     oracle.insert(id, Phase::AwaitingIpResponse);
                 }
                 2 => {

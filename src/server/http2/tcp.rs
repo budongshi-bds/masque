@@ -81,11 +81,12 @@ pub(super) async fn serve(
     mut body: h2::RecvStream,
     mut respond: SendResponse<Bytes>,
     context: ConnectionContext,
+    tcp_policy: crate::policy::TargetPolicy,
     _tunnel_slot: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let setup = resolve_and_connect(
         target,
-        &context.tcp_policy,
+        &tcp_policy,
         Duration::from_secs(context.config.tcp_proxy.connect_timeout_secs),
         &context.resolver,
     );

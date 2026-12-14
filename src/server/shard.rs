@@ -322,6 +322,7 @@ impl Shard {
         self.metrics
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
         let mut applied_roster_generation = self.shared.clients.generation();
+        let mut applied_basic_generation = self.auth.as_ref().map_or(0, |auth| auth.generation());
         let mut serviced: Vec<u64> = Vec::new();
         let mut deadline_timer = if self.force_coarse_timer {
             DeadlineTimer::default()
@@ -569,6 +570,13 @@ impl Shard {
                     if generation != applied_roster_generation {
                         applied_roster_generation = generation;
                         self.enforce_roster();
+                    }
+                    if let Some(auth) = &self.auth {
+                        let basic_generation = auth.generation();
+                        if basic_generation != applied_basic_generation {
+                            applied_basic_generation = basic_generation;
+                            self.enforce_basic_accounts();
+                        }
                     }
                     self.cleanup_idle_tunnels();
                     self.dirty.take_into(&mut serviced);
@@ -934,6 +942,7 @@ impl Shard {
         self.metrics
             .record_heartbeat(self.shared.metrics.elapsed_millis(), Duration::ZERO);
         let mut applied_roster_generation = self.shared.clients.generation();
+        let mut applied_basic_generation = self.auth.as_ref().map_or(0, |auth| auth.generation());
         let mut serviced: Vec<u64> = Vec::new();
 
         let mut pending = PendingUringChannels::default();
@@ -1237,6 +1246,13 @@ impl Shard {
                     if generation != applied_roster_generation {
                         applied_roster_generation = generation;
                         self.enforce_roster();
+                    }
+                    if let Some(auth) = &self.auth {
+                        let basic_generation = auth.generation();
+                        if basic_generation != applied_basic_generation {
+                            applied_basic_generation = basic_generation;
+                            self.enforce_basic_accounts();
+                        }
                     }
                     self.cleanup_idle_tunnels();
                     self.dirty.take_into(&mut serviced);

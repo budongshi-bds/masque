@@ -106,6 +106,20 @@ impl TcpUploadPool {
     }
 }
 
+fn account_key_and_policy<'a>(
+    basic: Option<&'a crate::auth::BasicAccount>,
+    identity: Option<&'a crate::client_identity::ClientIdentity>,
+) -> Option<(
+    crate::account::AccountKey,
+    &'a crate::account::AccountPolicy,
+)> {
+    if let Some(account) = basic {
+        Some((account.account_key(), &account.policy))
+    } else {
+        identity.map(|identity| (identity.account_key(), &identity.policy))
+    }
+}
+
 impl Shard {
     /// Apply the tunnel setups a batch of CONNECT requests produced.
     ///
@@ -130,7 +144,7 @@ impl Shard {
         // STOP_SENDING may have arrived in an earlier packet while cold auth was
         // still in progress.
         Self::reap_stopped_tunnels(&self.shared, client, true);
-        for (stream_id, target) in pending_tcp_setups {
+        for (stream_id, target, basic_account) in pending_tcp_setups {
             if !client.streams.get::<PendingTcpTunnel>(&stream_id).is_some() {
                 continue;
             }
@@ -152,17 +166,49 @@ impl Shard {
                 client.streams.remove::<PendingTcpTunnel>(&stream_id);
                 continue;
             }
+            let (account_guard, tcp_policy) = match account_key_and_policy(
+                basic_account.as_deref(),
+                client.identity.as_deref(),
+            ) {
+                Some((key, policy)) => {
+                    let Some(guard) = self
+                        .shared
+                        .account_tunnels
+                        .try_acquire(key, policy.max_tunnels)
+                    else {
+                        warn!(
+                            stream_id,
+                            max_tunnels = policy.max_tunnels,
+                            "per-account tunnel quota reached, rejecting TCP tunnel"
+                        );
+                        if let Some(h3) = &mut client.h3 {
+                            Self::send_error_response(
+                                h3,
+                                &mut client.quic,
+                                &mut client.pending_error_responses,
+                                stream_id,
+                                503,
+                            );
+                        }
+                        client.streams.remove::<PendingTcpTunnel>(&stream_id);
+                        continue;
+                    };
+                    (Some(guard), policy.effective_tcp_policy(&self.tcp_policy))
+                }
+                None => (None, self.tcp_policy.clone()),
+            };
 
             let connect_task = spawn_tcp_connect(
                 conn_idx,
                 stream_id,
                 target,
-                self.tcp_policy.clone(),
+                tcp_policy,
                 Duration::from_secs(self.config.tcp_proxy.connect_timeout_secs),
                 self.tcp_event_tx.clone(),
                 client.resolver.clone(),
             );
             if let Some(pending) = client.streams.get_mut::<PendingTcpTunnel>(&stream_id) {
+                pending.account_guard = account_guard;
                 pending.start_connect(connect_task);
             }
         }
@@ -173,7 +219,7 @@ impl Shard {
         // per tunnel.
         let target_datagram_size = self.max_datagram_size.clamp(1, MAX_DATAGRAM_SIZE);
         let enable_target_udp_gso = self.config.udp_proxy.enable_udp_gso;
-        for (stream_id, target, _header) in pending_udp_setups {
+        for (stream_id, target, _header, basic_account) in pending_udp_setups {
             if !client.streams.get::<PendingUdpTunnel>(&stream_id).is_some() {
                 continue;
             }
@@ -195,11 +241,42 @@ impl Shard {
                 client.streams.remove::<PendingUdpTunnel>(&stream_id);
                 continue;
             }
+            let (account_guard, udp_policy) = match account_key_and_policy(
+                basic_account.as_deref(),
+                client.identity.as_deref(),
+            ) {
+                Some((key, policy)) => {
+                    let Some(guard) = self
+                        .shared
+                        .account_tunnels
+                        .try_acquire(key, policy.max_tunnels)
+                    else {
+                        warn!(
+                            stream_id,
+                            max_tunnels = policy.max_tunnels,
+                            "per-account tunnel quota reached, rejecting UDP tunnel"
+                        );
+                        if let Some(h3) = &mut client.h3 {
+                            Self::send_error_response(
+                                h3,
+                                &mut client.quic,
+                                &mut client.pending_error_responses,
+                                stream_id,
+                                503,
+                            );
+                        }
+                        client.streams.remove::<PendingUdpTunnel>(&stream_id);
+                        continue;
+                    };
+                    (Some(guard), policy.effective_udp_policy(&self.udp_policy))
+                }
+                None => (None, self.udp_policy.clone()),
+            };
             let setup_task = spawn_udp_setup(
                 conn_idx,
                 stream_id,
                 target,
-                self.udp_policy.clone(),
+                udp_policy,
                 Duration::from_secs(self.config.udp_proxy.connect_timeout_secs),
                 enable_target_udp_gso,
                 target_datagram_size,
@@ -207,13 +284,14 @@ impl Shard {
                 client.resolver.clone(),
             );
             if let Some(pending) = client.streams.get_mut::<PendingUdpTunnel>(&stream_id) {
+                pending.account_guard = account_guard;
                 pending.start_setup(setup_task);
             }
         }
 
         // Handle pending CONNECT-IP tunnel setups: allocate addresses,
         // register routes, send capsules.
-        for (stream_id, scope) in pending_ip_setups {
+        for (stream_id, scope, basic_account) in pending_ip_setups {
             if client.tunnel_count() >= max_tunnels {
                 warn!(
                     stream_id,
@@ -231,11 +309,43 @@ impl Shard {
                 }
                 continue;
             }
+            let account_guard = match account_key_and_policy(
+                basic_account.as_deref(),
+                client.identity.as_deref(),
+            ) {
+                Some((key, policy)) => {
+                    let Some(guard) = self
+                        .shared
+                        .account_tunnels
+                        .try_acquire(key, policy.max_tunnels)
+                    else {
+                        warn!(
+                            stream_id,
+                            max_tunnels = policy.max_tunnels,
+                            "per-account tunnel quota reached, rejecting IP tunnel"
+                        );
+                        if let Some(h3) = &mut client.h3 {
+                            Self::send_error_response(
+                                h3,
+                                &mut client.quic,
+                                &mut client.pending_error_responses,
+                                stream_id,
+                                503,
+                            );
+                        }
+                        continue;
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
             Self::setup_ip_tunnel(
                 &self.shared,
                 client,
                 stream_id,
                 scope,
+                basic_account,
+                account_guard,
                 conn_idx,
                 self.config.ip_proxy.tun_mtu,
                 self.index,
@@ -244,11 +354,14 @@ impl Shard {
     }
 
     /// Allocate addresses, register routes, send capsules for a new IP tunnel.
+    #[allow(clippy::too_many_arguments)]
     fn setup_ip_tunnel(
         shared: &Shared,
         client: &mut ClientConnection,
         stream_id: u64,
         scope: ConnectIpScope,
+        basic_account: Option<Arc<crate::auth::BasicAccount>>,
+        account_guard: Option<crate::account::AccountTunnelGuard>,
         conn_idx: u64,
         max_payload: usize,
         shard: usize,
@@ -259,13 +372,18 @@ impl Shard {
         ) {
             return;
         }
-        let mut tunnel = IpTunnel::new_scoped(stream_id, scope);
+        let effective_ip_policy =
+            match account_key_and_policy(basic_account.as_deref(), client.identity.as_deref()) {
+                Some((_, policy)) => policy.effective_ip_policy(&shared.ip_policy),
+                None => shared.ip_policy.clone(),
+            };
+        let mut tunnel = IpTunnel::new_with_policy(stream_id, scope, effective_ip_policy.clone());
 
         let (addresses, pinned) = match lease_ip_addresses_for_scope(
             shared,
             client.identity.as_deref(),
             scope,
-            &shared.ip_policy,
+            &effective_ip_policy,
         ) {
             Ok(leased) => leased,
             Err(IpLeaseError::PinnedConflict(e)) => {
@@ -311,7 +429,7 @@ impl Shard {
 
         // Validate family intersection and bounded route advertisement before
         // acknowledging with 200 or publishing return routes.
-        let capsules = match prepare_ip_setup_capsules(&addresses, &scope, &shared.ip_policy) {
+        let capsules = match prepare_ip_setup_capsules(&addresses, &scope, &effective_ip_policy) {
             Ok(capsules) => capsules,
             Err(error) => {
                 shared
@@ -377,6 +495,8 @@ impl Shard {
                         PendingIpResponse {
                             started: Instant::now(),
                             scope,
+                            basic_account,
+                            account_guard,
                         },
                     );
                 }
@@ -386,6 +506,8 @@ impl Shard {
             return;
         }
         client.streams.remove::<PendingIpResponse>(&stream_id);
+        tunnel.basic_account = basic_account;
+        tunnel.account_guard = account_guard;
 
         // A reconnect using the same registered key may briefly overlap its
         // stale predecessor. Inserting replaces the return route atomically;
@@ -449,6 +571,8 @@ impl Shard {
                     client,
                     stream_id,
                     pending.scope,
+                    pending.basic_account,
+                    pending.account_guard,
                     *index,
                     self.config.ip_proxy.tun_mtu,
                     self.index,
@@ -768,10 +892,12 @@ impl Shard {
     ) {
         let header = pending.header();
         let early_datagrams = pending.take_early_datagrams();
+        let basic_account = pending.basic_account.take();
+        let account_guard = pending.account_guard.take();
         drop(pending);
         let capsule_transport = !client.native_datagrams();
 
-        let (tunnel, target_addr, target_udp_gso) = match ready {
+        let (mut tunnel, target_addr, target_udp_gso) = match ready {
             #[cfg(target_os = "linux")]
             PreparedHttp3Udp::Uring(prepared) => {
                 let (send_socket, target_addr, target_udp_gso) = prepared.into_http3_uring();
@@ -910,6 +1036,8 @@ impl Shard {
                 (tunnel, target_addr, target_udp_gso)
             }
         };
+        tunnel.basic_account = basic_account;
+        tunnel.account_guard = account_guard;
         info!(
             stream_id,
             target = %target_addr,
@@ -1115,6 +1243,8 @@ impl Shard {
 
                         let early_data = std::mem::take(&mut pending.early_data);
                         let client_finished = pending.client_finished;
+                        let basic_account = pending.basic_account.take();
+                        let account_guard = pending.account_guard.take();
                         drop(pending);
 
                         let mut tunnel = TcpTunnel::from_stream_with_wake(
@@ -1125,6 +1255,8 @@ impl Shard {
                             self.tcp_event_tx.clone(),
                             Arc::clone(&self.shared.tcp_read_retention),
                         );
+                        tunnel.basic_account = basic_account;
+                        tunnel.account_guard = account_guard;
                         for data in early_data {
                             if !tunnel.queue_client_data(data) {
                                 warn!(stream_id, "failed to transfer early CONNECT body");

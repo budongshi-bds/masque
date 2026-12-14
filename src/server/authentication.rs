@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::warn;
 
-use crate::auth::{BasicCredential, PasswordVerification};
+use crate::auth::{BasicAccount, BasicCredential, PasswordVerification};
 use crate::connection::AwaitingAuth;
 use crate::metrics::ShardMetrics;
 use crate::tunnel::tcp::PendingTcpTunnel;
@@ -19,6 +19,7 @@ pub(super) struct AuthOutcome {
     connection_index: u64,
     stream_id: u64,
     request: ConnectRequest,
+    account: Arc<BasicAccount>,
     authorized: bool,
 }
 
@@ -174,6 +175,7 @@ impl Shard {
                 request,
             } = request;
 
+            let account = credential.account();
             let task = tokio::spawn(async move {
                 let Some(authorized) = verify_basic_password(
                     credential,
@@ -192,6 +194,7 @@ impl Shard {
                         connection_index: conn_idx,
                         stream_id,
                         request,
+                        account,
                         authorized,
                     })
                     .await;
@@ -216,12 +219,18 @@ impl Shard {
             connection_index,
             stream_id,
             request,
+            account,
             authorized,
         } = outcome;
         if !self.connections.contains_key(&connection_index) {
             return;
         }
         self.dirty.mark(connection_index);
+        let still_authorized = authorized
+            && self
+                .auth
+                .as_deref()
+                .is_some_and(|auth| auth.still_authorizes(&account));
 
         let mut pending_setups = PendingConnectSetups::default();
 
@@ -244,7 +253,7 @@ impl Shard {
             let client_finished = awaiting.client_finished;
             let early_udp_datagrams = awaiting.take_early_udp_datagrams();
 
-            if !authorized {
+            if !still_authorized {
                 warn!(stream_id, "proxy authentication failed");
                 Self::send_auth_rejection(
                     h3,
@@ -265,6 +274,7 @@ impl Shard {
                 shared: &self.shared,
                 metrics: &self.metrics,
                 auth: self.auth.as_deref(),
+                identity: client.identity.as_deref(),
                 first_auth_deadline: &mut client.first_auth_deadline,
             };
             Self::dispatch_connect(
@@ -273,14 +283,18 @@ impl Shard {
                 &mut client.pending_error_responses,
                 stream_id,
                 &request,
+                Some(account),
                 &request_context,
                 &mut pending_setups,
             );
 
             if !pending_setups.tcp.is_empty() {
-                client
-                    .streams
-                    .insert(stream_id, PendingTcpTunnel::staging(stream_id));
+                let mut pending_tcp = PendingTcpTunnel::staging(stream_id);
+                pending_tcp.basic_account = pending_setups
+                    .tcp
+                    .last()
+                    .and_then(|(_, _, account)| account.clone());
+                client.streams.insert(stream_id, pending_tcp);
 
                 // Body bytes stayed unread while the password verified; take
                 // them now that bounded tunnel storage exists.
@@ -303,15 +317,14 @@ impl Shard {
                     pending.client_finished = true;
                 }
             }
-            if let Some((pending_stream, _, header)) = pending_setups.udp.last() {
+            if let Some((pending_stream, _, header, account)) = pending_setups.udp.last() {
                 debug_assert_eq!(*pending_stream, stream_id);
-                client.streams.insert(
-                    stream_id,
-                    crate::tunnel::udp::PendingUdpTunnel::with_early_datagrams(
-                        *header,
-                        early_udp_datagrams.unwrap_or_default(),
-                    ),
+                let mut pending_udp = crate::tunnel::udp::PendingUdpTunnel::with_early_datagrams(
+                    *header,
+                    early_udp_datagrams.unwrap_or_default(),
                 );
+                pending_udp.basic_account = account.clone();
+                client.streams.insert(stream_id, pending_udp);
             }
         }
 

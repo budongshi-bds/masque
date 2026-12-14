@@ -1,5 +1,9 @@
 //! Kani compiles the same private modules used by the server.
 
+#[allow(dead_code)]
+#[path = "../../../src/account/rules.rs"]
+mod account_rules;
+
 #[path = "../../../src/policy/intervals.rs"]
 mod intervals;
 
@@ -1246,4 +1250,171 @@ fn connect_ip_scope_narrowing() {
             assert!(active > MAX_ADVERTISED_ROUTES);
         }
     }
+}
+
+#[kani::proof]
+fn account_protocol_and_revocation_monotonicity() {
+    use account_rules::{ProxyProtocol, account_still_authorized, protocol_allowed};
+
+    let global_enabled: bool = kani::any();
+    let account_enabled: bool = kani::any();
+    let allow_tcp: Option<bool> = kani::any();
+    let allow_udp: Option<bool> = kani::any();
+    let allow_ip: Option<bool> = kani::any();
+    let protocol = match kani::any::<u8>() % 3 {
+        0 => ProxyProtocol::Tcp,
+        1 => ProxyProtocol::Udp,
+        _ => ProxyProtocol::Ip,
+    };
+
+    let allowed = protocol_allowed(
+        global_enabled,
+        account_enabled,
+        allow_tcp,
+        allow_udp,
+        allow_ip,
+        protocol,
+    );
+    let override_allows = match protocol {
+        ProxyProtocol::Tcp => allow_tcp.unwrap_or(true),
+        ProxyProtocol::Udp => allow_udp.unwrap_or(true),
+        ProxyProtocol::Ip => allow_ip.unwrap_or(true),
+    };
+    assert_eq!(
+        allowed,
+        global_enabled && account_enabled && override_allows
+    );
+
+    let current_enabled: bool = kani::any();
+    let credential_matches: bool = kani::any();
+    let policy_matches: bool = kani::any();
+    assert_eq!(
+        account_still_authorized(current_enabled, credential_matches, policy_matches),
+        current_enabled && credential_matches && policy_matches
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn account_port_and_cidr_narrowing() {
+    use account_rules::narrow_ports_into;
+
+    // Three-layer port narrowing (`global/unrestricted -> listener -> account`), zero-heap.
+    let listener_some: bool = kani::any();
+    let account_some: bool = kani::any();
+    let listener_len: usize = kani::any();
+    let account_len: usize = kani::any();
+    kani::assume(listener_len <= 2 && account_len <= 2);
+    let l_buf: [u16; 2] = kani::any();
+    let a_buf: [u16; 2] = kani::any();
+    if listener_len == 2 {
+        kani::assume(l_buf[0] < l_buf[1]);
+    }
+    if account_len == 2 {
+        kani::assume(a_buf[0] < a_buf[1]);
+    }
+    let listener = listener_some.then_some(&l_buf[..listener_len]);
+    let account = account_some.then_some(&a_buf[..account_len]);
+    let mut port_out = [0u16; 2];
+    let narrowed_len = narrow_ports_into(listener, account, &mut port_out);
+    assert_eq!(
+        narrowed_len.is_none(),
+        listener.is_none() && account.is_none()
+    );
+
+    let probe_port: u16 = kani::any();
+    let in_slice = |slice: &[u16], port: u16| slice.iter().any(|&p| p == port);
+    if let Some(len) = narrowed_len {
+        let ports = &port_out[..len];
+        if len == 2 {
+            assert!(ports[0] < ports[1]);
+        }
+        assert_eq!(
+            in_slice(ports, probe_port),
+            listener.is_none_or(|s| in_slice(s, probe_port))
+                && account.is_none_or(|s| in_slice(s, probe_port))
+        );
+    }
+
+    // Three-layer IPv4 CIDR narrowing (`global -> listener -> account`), zero-heap.
+    let (ag1, ag2, dg1, dg2): (u32, u32, u32, u32) = kani::any();
+    let (al1, al2, dl1, dl2): (u32, u32, u32, u32) = kani::any();
+    let (aa1, aa2, da1, da2): (u32, u32, u32, u32) = kani::any();
+    kani::assume(ag1 <= ag2 && dg1 <= dg2);
+    kani::assume(al1 <= al2 && dl1 <= dl2);
+    kani::assume(aa1 <= aa2 && da1 <= da2);
+    let listener_has_allow: bool = kani::any();
+    let account_has_allow: bool = kani::any();
+
+    let g_allow = [(ag1, ag2)];
+    let g_deny = [(dg1, dg2)];
+
+    let mut l_allow_buf = [(0u32, 0u32); 2];
+    let l_allow_len = if listener_has_allow {
+        intervals::intersect_intervals_into(&g_allow, &[(al1, al2)], &mut l_allow_buf)
+    } else {
+        l_allow_buf[0] = g_allow[0];
+        1
+    };
+    let l_allow = &l_allow_buf[..l_allow_len];
+
+    let mut l_deny_buf = [(0u32, 0u32); 2];
+    let l_deny_len = intervals::union_canonical_into(&g_deny, &[(dl1, dl2)], &mut l_deny_buf);
+    let l_deny = &l_deny_buf[..l_deny_len];
+
+    let mut a_allow_buf = [(0u32, 0u32); 3];
+    let a_allow_len = if account_has_allow {
+        intervals::intersect_intervals_into(l_allow, &[(aa1, aa2)], &mut a_allow_buf)
+    } else {
+        for idx in 0..l_allow_len {
+            a_allow_buf[idx] = l_allow[idx];
+        }
+        l_allow_len
+    };
+    let a_allow = &a_allow_buf[..a_allow_len];
+
+    let mut a_deny_buf = [(0u32, 0u32); 3];
+    let a_deny_len = intervals::union_canonical_into(l_deny, &[(da1, da2)], &mut a_deny_buf);
+    let a_deny = &a_deny_buf[..a_deny_len];
+
+    let x: u32 = kani::any();
+    let allowed_global =
+        intervals::contains_interval(x, &g_allow) && !intervals::contains_interval(x, &g_deny);
+    let allowed_listener =
+        intervals::contains_interval(x, l_allow) && !intervals::contains_interval(x, l_deny);
+    let allowed_account =
+        intervals::contains_interval(x, a_allow) && !intervals::contains_interval(x, a_deny);
+
+    assert!(!allowed_listener || allowed_global);
+    assert!(!allowed_account || allowed_listener);
+    assert_eq!(
+        allowed_account,
+        allowed_global
+            && (!listener_has_allow || (al1 <= x && x <= al2))
+            && !(dl1 <= x && x <= dl2)
+            && (!account_has_allow || (aa1 <= x && x <= aa2))
+            && !(da1 <= x && x <= da2)
+    );
+}
+
+#[kani::proof]
+fn account_tunnel_quota_accounting() {
+    use account_rules::{quota_admit_step, quota_release_step};
+
+    let active: usize = kani::any();
+    let has_limit: bool = kani::any();
+    let cap: usize = kani::any();
+    let limit = has_limit.then_some(cap);
+    let (admitted, next) = quota_admit_step(active, limit);
+
+    if admitted {
+        assert!(active < usize::MAX);
+        assert_eq!(next, active + 1);
+        assert!(limit.is_none_or(|c| next <= c));
+        assert_eq!(quota_release_step(next), active);
+    } else {
+        assert_eq!(next, active);
+        assert!(active == usize::MAX || limit.is_some_and(|c| active >= c));
+    }
+    assert_eq!(quota_release_step(0), 0);
 }

@@ -960,6 +960,50 @@
         "verification/models/limits.smt2"
       ],
       "scope": "Kani proves membership, uniqueness, family ordering (including IPv6 scope_id preservation across generic partition_unique_into), first-seen preservation across all four IpFamilyOrder modes for up to 3 symbolic addresses, truncated-response failover classification, truncation preservation across UDP-to-TCP fallback failures, fail-closed dual-stack combination when either family hits an incomplete snapshot (TooManyRecords or unresolved TC=1), and the bounded two-level PermitAccounting state machine coupled to production permit_release_timing across Async and BlockingSystem modes. Actual Tokio OwnedSemaphorePermit RAII drop-on-cancellation and spawn_blocking retention are verified by the production Tokio resolver concurrency tests; Z3 checks two-level DNS permit admission arithmetic."
+    },
+    {
+      "id": "policy.multi-account-governance",
+      "source": "Multi-account enablement, monotonic 3-layer narrowing, SIGHUP revocation, and concurrent tunnel quota",
+      "strength": "project",
+      "role": "authenticator and proxy dispatcher",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "An account is disabled, restricted per-protocol or per-target, capped by max_tunnels, or modified/removed across SIGHUP reload.",
+      "outcome": "Disabled accounts fail before password hashing or at TLS handshake while keeping pinned IPs reserved; per-account protocol gates and CIDR/port target policies only narrow global and listener rules; active sessions terminate across both transports when disabled, rotated, removed, or repriced on SIGHUP; process-wide per-account tunnel counts never exceed max_tunnels and reclaim cleanly.",
+      "owner": "account governance",
+      "implementation": "src/account.rs",
+      "tests": [
+        "disabled_account_validates_all_policy_fields",
+        "protocol_gate_never_widens_global_disabled",
+        "account_tunnel_limiter_tracks_and_reclaims_slots",
+        "three_layer_narrowing_intersects_cidrs_mapped_ipv6_and_ports_monotonically",
+        "account_governance_fields_omit_defaults_when_serialized_and_round_trip",
+        "disabled_basic_user_is_rejected_before_hashing",
+        "still_authorizes_detects_disabled_rotated_removed_and_policy_edits",
+        "disabled_client_cert_is_rejected_while_retaining_static_reservations",
+        "still_authorizes_detects_disabled_renamed_and_policy_edits",
+        "per_account_policy_changes_mark_sections_reload_required",
+        "disabled_basic_and_client_cert_accounts_are_rejected_and_keep_reservations",
+        "per_account_protocol_gates_reject_with_403_and_never_widen_global",
+        "three_layer_tcp_and_udp_narrowing_blocks_widening_on_both_transports",
+        "per_account_ip_targets_narrow_routes_and_scoped_connect_ip",
+        "account_tunnel_quotas_enforce_cross_transport_caps_reclaim_and_survive_sighup",
+        "sighup_tears_down_revoked_and_policy_edited_basic_tunnels_while_sparing_siblings",
+        "sighup_tears_down_disabled_and_policy_edited_client_cert_tunnels",
+        "mid_argon2_sighup_toctou_and_transactional_invalid_disabled_reload",
+        "account_tunnel_quota_concurrency_cap_1",
+        "account_tunnel_quota_concurrency_cap_2"
+      ],
+      "evidence": [
+        "account_protocol_and_revocation_monotonicity",
+        "account_port_and_cidr_narrowing",
+        "account_tunnel_quota_accounting",
+        "verification/rust/tests/concurrency.rs",
+        "verification/models/limits.smt2"
+      ],
+      "scope": "Kani exhausts production protocol_allowed and account_still_authorized booleans, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, and quota_admit_step/quota_release_step bounds; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (caps 1 and 2); Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
     }
   ],
   "concurrency": [
@@ -1130,6 +1174,16 @@
         "shard_uring_target_recv_cancel_guard_ignores_stale_generation"
       ],
       "scope": "production queue and Linux loopback tests"
+    },
+    {
+      "source": "src/account/quota.rs",
+      "component": "AccountTunnelLimiter / AccountTunnelGuard",
+      "contract": "Shard-bucketed mutex accounting and RAII slot reclamation keyed by stable AccountKey.",
+      "tests": [
+        "account_tunnel_quota_concurrency_cap_1",
+        "account_tunnel_quota_concurrency_cap_2"
+      ],
+      "scope": "bounded Loom"
     }
   ],
   "trusted_components": {

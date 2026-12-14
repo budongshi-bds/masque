@@ -1,7 +1,9 @@
 //! Two-worker checks over production critical sections with Loom locks.
+use crate::account::quota::{AccountKey, AccountTunnelLimiter};
 use crate::admission::SourceAdmissionLimiter;
 use crate::routing::{RouteTarget, RoutingSnapshot, SharedRoutingTable, TunnelOwner};
 use loom::sync::Arc;
+use loom::sync::atomic::{AtomicUsize, Ordering};
 use std::net::{IpAddr, Ipv4Addr};
 
 fn explore(f: impl Fn() + Sync + Send + 'static) {
@@ -85,5 +87,57 @@ pub fn migration_accounting(same_bucket: bool) {
             admissions.try_acquire(b).unwrap(),
         );
         assert!(admissions.try_acquire(a).is_none() && admissions.try_acquire(b).is_none());
+    });
+}
+
+pub fn account_tunnel_quota_concurrency(cap: usize) {
+    fn attempt(limiter: &AccountTunnelLimiter, key: AccountKey, cap: usize, active: &AtomicUsize) {
+        if let Some(guard) = limiter.try_acquire(key, Some(cap)) {
+            let prev = active.fetch_add(1, Ordering::SeqCst);
+            assert!(prev < cap);
+            loom::thread::yield_now();
+            let before_drop = active.fetch_sub(1, Ordering::SeqCst);
+            assert!(before_drop <= cap);
+            drop(guard);
+        }
+    }
+
+    explore(move || {
+        let limiter = AccountTunnelLimiter::new();
+        let alice = AccountKey::Basic {
+            listener_index: 0,
+            username: "alice".into(),
+        };
+        let bob = AccountKey::Basic {
+            listener_index: 0,
+            username: "bob".into(),
+        };
+        let bob_guard = limiter.try_acquire(bob.clone(), Some(1)).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+
+        let l1 = limiter.clone();
+        let k1 = alice.clone();
+        let a1 = Arc::clone(&active);
+        let t1 = loom::thread::spawn(move || attempt(&l1, k1, cap, &a1));
+
+        let l2 = limiter.clone();
+        let k2 = alice.clone();
+        let a2 = Arc::clone(&active);
+        let t2 = loom::thread::spawn(move || attempt(&l2, k2, cap, &a2));
+
+        attempt(&limiter, alice.clone(), cap, &active);
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        let mut drained = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            drained.push(limiter.try_acquire(alice.clone(), Some(cap)).unwrap());
+        }
+        assert!(limiter.try_acquire(alice.clone(), Some(cap)).is_none());
+        drop(drained);
+
+        drop(bob_guard);
+        let _bob_reacquired = limiter.try_acquire(bob, Some(1)).unwrap();
     });
 }

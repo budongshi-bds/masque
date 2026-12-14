@@ -54,7 +54,7 @@ fn stage_validated_ip_to_tun(
     if !super::tun_dispatch::validate_client_ip_packet(
         payload,
         &tunnel.assigned_addrs,
-        &shared.ip_policy,
+        &tunnel.ip_policy,
         &tunnel.scope,
         stream_id,
         "http3",
@@ -722,7 +722,7 @@ impl Shard {
                 if !super::tun_dispatch::validate_tun_ip_packet(
                     payload,
                     &tunnel.assigned_addrs,
-                    &self.shared.ip_policy,
+                    &tunnel.ip_policy,
                     &tunnel.scope,
                     owner.stream_id,
                     "http3",
@@ -744,7 +744,7 @@ impl Shard {
                 && !super::tun_dispatch::validate_tun_ip_packet(
                     payload,
                     &tunnel.assigned_addrs,
-                    &self.shared.ip_policy,
+                    &tunnel.ip_policy,
                     &tunnel.scope,
                     owner.stream_id,
                     "http3",

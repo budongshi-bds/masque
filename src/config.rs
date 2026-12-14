@@ -169,12 +169,54 @@ pub struct AuthSection {
     pub users: Vec<BasicUser>,
 }
 
-/// One Basic-auth principal.
-#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+fn default_true() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// One Basic-auth principal and optional per-account governance rules.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct BasicUser {
     pub username: String,
     pub password_hash: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_tcp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_udp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_ip: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tunnels: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_targets: Option<TargetRestrictionSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_targets: Option<TargetRestrictionSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_targets: Option<IpTargetRestrictionSection>,
+}
+
+impl Default for BasicUser {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            password_hash: String::new(),
+            enabled: true,
+            allow_tcp: None,
+            allow_udp: None,
+            allow_ip: None,
+            max_tunnels: None,
+            tcp_targets: None,
+            udp_targets: None,
+            ip_targets: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for BasicUser {
@@ -189,6 +231,14 @@ impl std::fmt::Debug for BasicUser {
                     "[REDACTED]"
                 },
             )
+            .field("enabled", &self.enabled)
+            .field("allow_tcp", &self.allow_tcp)
+            .field("allow_udp", &self.allow_udp)
+            .field("allow_ip", &self.allow_ip)
+            .field("max_tunnels", &self.max_tunnels)
+            .field("tcp_targets", &self.tcp_targets)
+            .field("udp_targets", &self.udp_targets)
+            .field("ip_targets", &self.ip_targets)
             .finish()
     }
 }
@@ -240,6 +290,19 @@ impl AuthSection {
         }
     }
 
+    /// Configured Basic entries, preserving legacy scalar fields.
+    pub fn effective_basic_user_entries(&self) -> Vec<BasicUser> {
+        if self.users.is_empty() {
+            vec![BasicUser {
+                username: self.username.clone(),
+                password_hash: self.password_hash.clone(),
+                ..BasicUser::default()
+            }]
+        } else {
+            self.users.clone()
+        }
+    }
+
     /// Configured Basic username/hash pairs, preserving legacy scalar fields.
     pub fn effective_basic_users(&self) -> Vec<(&str, &str)> {
         if self.users.is_empty() {
@@ -286,13 +349,21 @@ pub struct ListenerSection {
     pub auth: AuthSection,
 }
 
-/// Additional restrictions on a listener's globally permitted destinations.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+/// Additional restrictions on a listener or account's globally permitted destinations.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TargetRestrictionSection {
     pub allow_targets: Option<Vec<String>>,
     pub deny_targets: Vec<String>,
     pub allow_ports: Option<Vec<u16>>,
+}
+
+/// Additional CIDR restrictions for CONNECT-IP traffic (destination IP only).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpTargetRestrictionSection {
+    pub allow_targets: Option<Vec<String>>,
+    pub deny_targets: Vec<String>,
 }
 
 fn default_listener_shards() -> usize {
@@ -321,7 +392,7 @@ impl ResolvedListener {
 ///
 /// The operator records the public key here and distributes the private key
 /// through a separate, confidential channel.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientEntry {
     /// Label used in logs. Optional, but makes the logs readable.
@@ -337,6 +408,42 @@ pub struct ClientEntry {
     pub ipv4: Option<String>,
     /// Fixed IPv6, inside `ip_proxy.ipv6_pool`.
     pub ipv6: Option<String>,
+    /// Whether this client identity may authenticate and hold tunnels.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_tcp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_udp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_ip: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tunnels: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_targets: Option<TargetRestrictionSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_targets: Option<TargetRestrictionSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_targets: Option<IpTargetRestrictionSection>,
+}
+
+impl Default for ClientEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            public_key: String::new(),
+            ipv4: None,
+            ipv6: None,
+            enabled: true,
+            allow_tcp: None,
+            allow_udp: None,
+            allow_ip: None,
+            max_tunnels: None,
+            tcp_targets: None,
+            udp_targets: None,
+            ip_targets: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -1757,5 +1864,76 @@ mod target_defaults_tests {
                 "expected error for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn account_governance_fields_omit_defaults_when_serialized_and_round_trip() {
+        let minimal_user = BasicUser {
+            username: "alice".into(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$hash".into(),
+            ..BasicUser::default()
+        };
+        let encoded_minimal_user = toml::to_string(&minimal_user).unwrap();
+        assert!(!encoded_minimal_user.contains("enabled"));
+        assert!(!encoded_minimal_user.contains("max_tunnels"));
+        assert!(!encoded_minimal_user.contains("tcp_targets"));
+
+        let restricted_user = BasicUser {
+            username: "bob".into(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$hash".into(),
+            enabled: false,
+            allow_tcp: Some(true),
+            allow_udp: Some(false),
+            allow_ip: Some(false),
+            max_tunnels: Some(4),
+            tcp_targets: Some(TargetRestrictionSection {
+                allow_targets: Some(vec!["192.0.2.0/24".into()]),
+                deny_targets: vec!["192.0.2.9/32".into()],
+                allow_ports: Some(vec![443]),
+            }),
+            udp_targets: None,
+            ip_targets: Some(IpTargetRestrictionSection {
+                allow_targets: Some(vec!["198.51.100.0/24".into()]),
+                deny_targets: Vec::new(),
+            }),
+        };
+        let encoded_restricted_user = toml::to_string(&restricted_user).unwrap();
+        let decoded_restricted_user: BasicUser = toml::from_str(&encoded_restricted_user).unwrap();
+        assert_eq!(decoded_restricted_user, restricted_user);
+
+        let minimal_client = ClientEntry {
+            name: "laptop".into(),
+            public_key: "key".into(),
+            ..ClientEntry::default()
+        };
+        let encoded_minimal_client = toml::to_string(&minimal_client).unwrap();
+        assert!(!encoded_minimal_client.contains("enabled"));
+        assert!(!encoded_minimal_client.contains("max_tunnels"));
+
+        let restricted_client = ClientEntry {
+            name: "quarantined".into(),
+            public_key: "key".into(),
+            ipv4: Some("10.89.0.2".into()),
+            ipv6: None,
+            enabled: false,
+            allow_tcp: Some(false),
+            allow_udp: Some(true),
+            allow_ip: Some(true),
+            max_tunnels: Some(2),
+            tcp_targets: None,
+            udp_targets: Some(TargetRestrictionSection {
+                allow_targets: None,
+                deny_targets: vec!["127.0.0.1/32".into()],
+                allow_ports: Some(vec![8443]),
+            }),
+            ip_targets: Some(IpTargetRestrictionSection {
+                allow_targets: Some(vec!["203.0.113.0/24".into()]),
+                deny_targets: Vec::new(),
+            }),
+        };
+        let encoded_restricted_client = toml::to_string(&restricted_client).unwrap();
+        let decoded_restricted_client: ClientEntry =
+            toml::from_str(&encoded_restricted_client).unwrap();
+        assert_eq!(decoded_restricted_client, restricted_client);
     }
 }

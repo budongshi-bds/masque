@@ -166,6 +166,7 @@ async fn spawn_server_at(
     config.listeners[0].auth.users = vec![BasicUser {
         username: "probe-user".into(),
         password_hash: masque::auth::hash_password(b"probe-password").unwrap(),
+        ..BasicUser::default()
     }];
     config.tcp_proxy.enabled = true;
     config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
@@ -210,6 +211,7 @@ async fn spawn_certificate_server(
         public_key,
         ipv4: None,
         ipv6: None,
+        ..Default::default()
     }];
     config.tcp_proxy.enabled = true;
     config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];

@@ -786,6 +786,7 @@ async fn live_server_maps_dns_query_timeout_to_504_dns_timeout() {
         listener.auth.users = vec![BasicUser {
             username: "alice".into(),
             password_hash: password_hash.clone(),
+            ..BasicUser::default()
         }];
     }
 

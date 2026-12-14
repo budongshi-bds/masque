@@ -363,6 +363,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$hash"
                 users: vec![BasicUser {
                     username: "bob".into(),
                     password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$hash".into(),
+                    ..BasicUser::default()
                 }],
             },
         };

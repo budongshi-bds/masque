@@ -161,6 +161,7 @@ pub fn add_listener(config_path: &Path, request: AddListener) -> anyhow::Result<
                     users: vec![BasicUser {
                         username,
                         password_hash,
+                        ..BasicUser::default()
                     }],
                 }
             }

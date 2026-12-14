@@ -687,7 +687,7 @@ impl Shard {
                                 client.streams.remove::<PendingUdpTunnel>(&stream_id);
                                 client.streams.remove::<UdpTunnel>(&stream_id);
                                 client.streams.remove::<PendingIpResponse>(&stream_id);
-                                pending_setups.ip.retain(|(id, _)| *id != stream_id);
+                                pending_setups.ip.retain(|(id, _, _)| *id != stream_id);
                                 closed_capsule_streams.push(stream_id);
                                 if client.streams.get::<IpTunnel>(&stream_id).is_some() {
                                     closed_ip_streams.push(stream_id);
@@ -747,6 +747,7 @@ impl Shard {
                             shared: &self.shared,
                             metrics: &self.metrics,
                             auth: self.auth.as_deref(),
+                            identity: client.identity.as_deref(),
                             first_auth_deadline: &mut client.first_auth_deadline,
                         };
                         if let Some(pending) = Self::handle_request(
@@ -783,20 +784,22 @@ impl Shard {
                         }
                         if pending_setups.tcp.len() > tcp_setup_count {
                             debug_assert_eq!(pending_setups.tcp.len(), tcp_setup_count + 1);
-                            debug_assert_eq!(pending_setups.tcp.last().unwrap().0, stream_id);
-                            client
-                                .streams
-                                .insert(stream_id, PendingTcpTunnel::staging(stream_id));
+                            let (pending_stream, _, account) =
+                                pending_setups.tcp.last().expect("one TCP setup added");
+                            debug_assert_eq!(*pending_stream, stream_id);
+                            let mut pending_tcp = PendingTcpTunnel::staging(stream_id);
+                            pending_tcp.basic_account = account.clone();
+                            client.streams.insert(stream_id, pending_tcp);
                         }
                         if pending_setups.udp.len() > udp_setup_count {
                             debug_assert_eq!(pending_setups.udp.len(), udp_setup_count + 1);
-                            let (pending_stream, _, header) =
+                            let (pending_stream, _, header, account) =
                                 pending_setups.udp.last().expect("one UDP setup added");
                             debug_assert_eq!(*pending_stream, stream_id);
-                            client.streams.insert(
-                                stream_id,
-                                PendingUdpTunnel::new(*header, client.early_udp_budget.clone()),
-                            );
+                            let mut pending_udp =
+                                PendingUdpTunnel::new(*header, client.early_udp_budget.clone());
+                            pending_udp.basic_account = account.clone();
+                            client.streams.insert(stream_id, pending_udp);
                         }
                     }
                     Ok((stream_id, quiche::h3::Event::Data)) => {
@@ -853,7 +856,7 @@ impl Shard {
                                 .streams
                                 .get::<PendingIpResponse>(&stream_id)
                                 .is_some()
-                            || pending_setups.ip.iter().any(|(id, _)| *id == stream_id)
+                            || pending_setups.ip.iter().any(|(id, _, _)| *id == stream_id)
                         {
                             continue;
                         }
@@ -876,7 +879,7 @@ impl Shard {
                     }
                     Ok((stream_id, quiche::h3::Event::Reset { .. })) => {
                         client.request_datagrams.remove(&stream_id);
-                        pending_setups.ip.retain(|(id, _)| *id != stream_id);
+                        pending_setups.ip.retain(|(id, _, _)| *id != stream_id);
                         client.pending_error_responses.remove(stream_id);
                         // A TCP response FIN already queued for transmission must
                         // still be delivered, including retransmissions after loss.

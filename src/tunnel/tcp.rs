@@ -14,6 +14,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::account::AccountTunnelGuard;
+use crate::auth::BasicAccount;
 use crate::policy::TargetPolicy;
 use crate::uri::TcpTarget;
 
@@ -156,6 +158,8 @@ pub struct PendingTcpTunnel {
     /// Connected target retained while the HTTP/3 response is flow-controlled.
     pub(crate) connected: Option<(TcpStream, SocketAddr)>,
     pub(crate) response_blocked_at: Option<Instant>,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
     connect_task: Option<JoinHandle<()>>,
 }
 
@@ -169,6 +173,8 @@ impl PendingTcpTunnel {
             client_finished: false,
             connected: None,
             response_blocked_at: None,
+            basic_account: None,
+            account_guard: None,
             connect_task: None,
         }
     }
@@ -238,6 +244,8 @@ pub struct TcpTunnel {
     pub(crate) writer_finished: bool,
     /// Remaining target-to-client byte budget, shared with the reader task.
     response_credit: Arc<Semaphore>,
+    pub(crate) basic_account: Option<Arc<BasicAccount>>,
+    pub(crate) account_guard: Option<AccountTunnelGuard>,
     reader_task: Option<JoinHandle<()>>,
     writer_task: Option<JoinHandle<()>>,
 }
@@ -491,6 +499,8 @@ impl TcpTunnel {
             client_capacity_waiter,
             writer_finished: false,
             response_credit,
+            basic_account: None,
+            account_guard: None,
             reader_task: Some(reader_task),
             writer_task: Some(writer_task),
         }
