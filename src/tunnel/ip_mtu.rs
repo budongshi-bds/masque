@@ -36,6 +36,12 @@ pub const MIGRATED_PROBE_CONTEXT_ID: u64 = 0x21;
 /// Minimum additional confirmation delay (in milliseconds) beyond QUIC's
 /// theoretical PTO/time-loss threshold before slow-path probe verification.
 pub const MIGRATED_PROBE_CONFIRM_FLOOR_MS: u64 = 25;
+/// RFC 9000 baseline QUIC UDP datagram size permitted prior to independent
+/// path MTU verification.
+pub const QUIC_MIN_UDP_PAYLOAD_SIZE: usize = 1200;
+/// Bounded recheck cadence (in microseconds) while a migrated-path probe sits
+/// queued under congestion or send-queue backpressure.
+pub const MIGRATED_PROBE_RECHECK_US: u64 = 25_000;
 
 /// Path-level PMTU validation state distinguishing native `quiche` DPLPMTUD on
 /// the initial path from server-created migrated paths that lack `Pmtud`.
@@ -48,8 +54,8 @@ pub enum PathMtuValidation {
     /// Newly migrated path without native `Pmtud`; must prove >= 1280-byte delivery
     /// before admitting or keeping IPv6 tunnels.
     MigratedUnverified,
-    /// Migrated path has independently verified >= 1280-byte QUIC DATAGRAM delivery.
-    MigratedVerified,
+    /// Migrated path has independently verified delivery up to `verified_inner_mtu`.
+    MigratedVerified { verified_inner_mtu: usize },
     /// Migrated path failed independent >= 1280-byte verification or timed out.
     MigratedFailed,
 }
@@ -199,8 +205,8 @@ pub const fn classify_h3_ipv6_mtu(
                 Ipv6MtuStatus::ConfirmedInsufficient
             }
         }
-        PathMtuValidation::MigratedVerified => {
-            if effective_sufficient {
+        PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
+            if effective_sufficient && verified_inner_mtu >= IPV6_MIN_TUNNEL_MTU {
                 Ipv6MtuStatus::ConfirmedSufficient
             } else {
                 Ipv6MtuStatus::ConfirmedInsufficient
@@ -340,6 +346,88 @@ pub const fn validated_h3_ip_mtu(
         Some(path_inner)
     } else {
         Some(writable_inner)
+    }
+}
+
+/// Compute the validated maximum inner IP packet size permitted for forwarding
+/// over an HTTP/3 CONNECT-IP tunnel, enforcing verified probe limits on
+/// server-created migrated paths that lack native `quiche` PMTUD state.
+#[inline]
+pub const fn validated_forwarding_h3_ip_mtu(
+    dgram_max_writable_len: Option<usize>,
+    active_path_pmtu: Option<usize>,
+    dcid_len: usize,
+    datagram_header_len: usize,
+    path_validation: PathMtuValidation,
+) -> Option<usize> {
+    let Some(base_mtu) = validated_h3_ip_mtu(
+        dgram_max_writable_len,
+        active_path_pmtu,
+        dcid_len,
+        datagram_header_len,
+    ) else {
+        return None;
+    };
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => {
+            Some(base_mtu)
+        }
+        PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
+            if verified_inner_mtu < base_mtu {
+                Some(verified_inner_mtu)
+            } else {
+                Some(base_mtu)
+            }
+        }
+        PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+            let Some(path_pmtu) = active_path_pmtu else {
+                return None;
+            };
+            let baseline_path_pmtu = if path_pmtu < QUIC_MIN_UDP_PAYLOAD_SIZE {
+                path_pmtu
+            } else {
+                QUIC_MIN_UDP_PAYLOAD_SIZE
+            };
+            validated_h3_ip_mtu(
+                dgram_max_writable_len,
+                Some(baseline_path_pmtu),
+                dcid_len,
+                datagram_header_len,
+            )
+        }
+    }
+}
+
+/// Advance a queued/pending probe recheck deadline strictly past `now_us` while
+/// staying bounded by `hard_deadline_us`, returning `None` once expired.
+#[inline]
+pub const fn advance_probe_recheck_deadline_us(
+    now_us: u64,
+    next_recheck_us: u64,
+    hard_deadline_us: u64,
+    recheck_interval_us: u64,
+) -> Option<u64> {
+    if now_us >= hard_deadline_us {
+        return None;
+    }
+    if next_recheck_us > now_us {
+        if next_recheck_us < hard_deadline_us {
+            Some(next_recheck_us)
+        } else {
+            Some(hard_deadline_us)
+        }
+    } else {
+        let step = if recheck_interval_us < 1 {
+            1
+        } else {
+            recheck_interval_us
+        };
+        let candidate = now_us.saturating_add(step);
+        if candidate < hard_deadline_us {
+            Some(candidate)
+        } else {
+            Some(hard_deadline_us)
+        }
     }
 }
 
@@ -657,13 +745,15 @@ mod tests {
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
-        // Once independently verified, MigratedVerified reaches ConfirmedSufficient (when effective_mtu >= 1280).
+        // Once independently verified at 1280, MigratedVerified reaches ConfirmedSufficient (when effective_mtu >= 1280).
         assert_eq!(
             classify_h3_ipv6_mtu(
                 true,
                 true,
                 Some(1404),
-                PathMtuValidation::MigratedVerified,
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                },
                 high_ceiling,
                 false,
             ),
@@ -673,12 +763,83 @@ mod tests {
             classify_h3_ipv6_mtu(
                 true,
                 true,
-                Some(1154),
-                PathMtuValidation::MigratedVerified,
+                Some(1404),
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU - 1,
+                },
                 high_ceiling,
                 false,
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                },
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        // Forwarding MTU on MigratedVerified { 1280 } must clamp 1404 down to verified 1280,
+        // while MigratedUnverified/MigratedFailed stay clamped at the 1200-byte baseline (1154).
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1406),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                },
+            ),
+            Some(IPV6_MIN_TUNNEL_MTU)
+        );
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1200),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::MigratedVerified {
+                    verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                },
+            ),
+            Some(1198)
+        );
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1406),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::MigratedUnverified,
+            ),
+            Some(1154)
+        );
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1406),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::MigratedFailed,
+            ),
+            Some(1154)
+        );
+        assert_eq!(
+            validated_forwarding_h3_ip_mtu(
+                Some(1406),
+                Some(1450),
+                20,
+                2,
+                PathMtuValidation::NativePmtud { confirmed: true },
+            ),
+            Some(1404)
         );
         // MigratedFailed always aborts regardless of effective_mtu or ceiling.
         assert_eq!(
@@ -961,6 +1122,38 @@ mod tests {
                 ..base
             }),
             MigratedProbeOutcome::Failed
+        );
+
+        // Recheck timer progression advances strictly past now, clamps to hard deadline, and ends on expiry.
+        assert_eq!(
+            advance_probe_recheck_deadline_us(25_000, 25_000, 5_000_000, MIGRATED_PROBE_RECHECK_US),
+            Some(50_000)
+        );
+        assert_eq!(
+            advance_probe_recheck_deadline_us(20_000, 30_000, 5_000_000, MIGRATED_PROBE_RECHECK_US),
+            Some(30_000)
+        );
+        assert_eq!(
+            advance_probe_recheck_deadline_us(
+                4_990_000,
+                4_990_000,
+                5_000_000,
+                MIGRATED_PROBE_RECHECK_US
+            ),
+            Some(5_000_000)
+        );
+        assert_eq!(
+            advance_probe_recheck_deadline_us(
+                5_000_000,
+                4_990_000,
+                5_000_000,
+                MIGRATED_PROBE_RECHECK_US
+            ),
+            None
+        );
+        assert_eq!(
+            advance_probe_recheck_deadline_us(u64::MAX - 10, u64::MAX - 10, u64::MAX, 100),
+            Some(u64::MAX)
         );
     }
 }

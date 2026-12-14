@@ -1739,10 +1739,11 @@ fn connect_ip_mtu_and_ptb_limiter() {
 fn connect_ip_ipv6_pmtud_state_machine() {
     use ip_mtu::{
         IPV6_MIN_TUNNEL_MTU, Ipv6MtuStatus, MIGRATED_PROBE_CONFIRM_FLOOR_MS,
-        MIN_QUIC_DGRAM_FRAME_OVERHEAD, MIN_QUIC_PACKET_OVERHEAD, MigratedProbeEvalInput,
-        MigratedProbeOutcome, PathMtuValidation, QUIC_DGRAM_FRAME_OVERHEAD, classify_h3_ipv6_mtu,
+        MIGRATED_PROBE_RECHECK_US, MIN_QUIC_DGRAM_FRAME_OVERHEAD, MIN_QUIC_PACKET_OVERHEAD,
+        MigratedProbeEvalInput, MigratedProbeOutcome, PathMtuValidation, QUIC_DGRAM_FRAME_OVERHEAD,
+        QUIC_MIN_UDP_PAYLOAD_SIZE, advance_probe_recheck_deadline_us, classify_h3_ipv6_mtu,
         evaluate_migrated_probe_step, max_probable_h3_ip_mtu, migrated_probe_loss_window_ms,
-        validated_h3_ip_mtu,
+        validated_forwarding_h3_ip_mtu, validated_h3_ip_mtu,
     };
 
     let local_max: usize = kani::any();
@@ -1786,6 +1787,7 @@ fn connect_ip_ipv6_pmtud_state_machine() {
     let pmtu_confirmed: bool = kani::any();
     let probe_deadline_expired: bool = kani::any();
 
+    let verified_inner_mtu: usize = kani::any();
     let validation_tag: u8 = kani::any();
     kani::assume(validation_tag <= 4);
     let path_validation = match validation_tag {
@@ -1794,7 +1796,7 @@ fn connect_ip_ipv6_pmtud_state_machine() {
             confirmed: pmtu_confirmed,
         },
         2 => PathMtuValidation::MigratedUnverified,
-        3 => PathMtuValidation::MigratedVerified,
+        3 => PathMtuValidation::MigratedVerified { verified_inner_mtu },
         _ => PathMtuValidation::MigratedFailed,
     };
 
@@ -1823,6 +1825,35 @@ fn connect_ip_ipv6_pmtud_state_machine() {
         ceiling,
         probe_deadline_expired,
     );
+    let forwarding_mtu = validated_forwarding_h3_ip_mtu(
+        dgram_writable,
+        active_path_pmtu,
+        dcid_len,
+        hdr_len,
+        path_validation,
+    );
+
+    // Migrated forwarding MTU upper-bound invariant:
+    // forwarding MTU never exceeds validated candidate MTU, never exceeds the
+    // independently verified inner size on MigratedVerified, and remains bounded
+    // to QUIC's 1200-byte baseline while unverified or failed.
+    match (effective_mtu, forwarding_mtu) {
+        (None, None) => {}
+        (Some(eff), Some(fwd)) => assert!(fwd <= eff),
+        _ => panic!("validated_forwarding_h3_ip_mtu Some/None mismatch"),
+    }
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => {
+            assert_eq!(forwarding_mtu, effective_mtu);
+        }
+        PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
+            assert!(forwarding_mtu.is_none_or(|fwd| fwd <= verified_inner_mtu));
+        }
+        PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+            let baseline_cap = QUIC_MIN_UDP_PAYLOAD_SIZE.saturating_sub(path_overhead);
+            assert!(forwarding_mtu.is_none_or(|fwd| fwd <= baseline_cap));
+        }
+    }
 
     if !native_datagrams || !has_ipv6 {
         assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
@@ -1914,7 +1945,9 @@ fn connect_ip_ipv6_pmtud_state_machine() {
                             true,
                             true,
                             effective_mtu,
-                            PathMtuValidation::MigratedVerified,
+                            PathMtuValidation::MigratedVerified {
+                                verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                            },
                             ceiling,
                             false,
                         ),
@@ -1946,8 +1979,8 @@ fn connect_ip_ipv6_pmtud_state_machine() {
                     assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
                 }
             }
-            PathMtuValidation::MigratedVerified => {
-                if effective_ok {
+            PathMtuValidation::MigratedVerified { verified_inner_mtu } => {
+                if effective_ok && verified_inner_mtu >= IPV6_MIN_TUNNEL_MTU {
                     assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
                 } else {
                     assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
@@ -2026,4 +2059,33 @@ fn connect_ip_ipv6_pmtud_state_machine() {
     assert!(window_ms >= MIGRATED_PROBE_CONFIRM_FLOOR_MS);
     assert!(window_ms >= expected_pto);
     assert!(window_ms >= expected_loss);
+
+    // Verify timer progress invariant: while before hard_deadline_us, advancing
+    // recheck deadline always yields Some(t) strictly > now_us and <= hard_deadline_us.
+    let now_us: u64 = kani::any();
+    let next_recheck_us: u64 = kani::any();
+    let hard_deadline_us: u64 = kani::any();
+    let recheck_interval_us: u64 = kani::any();
+    let advanced = advance_probe_recheck_deadline_us(
+        now_us,
+        next_recheck_us,
+        hard_deadline_us,
+        recheck_interval_us,
+    );
+    if now_us >= hard_deadline_us {
+        assert_eq!(advanced, None);
+    } else {
+        let Some(next) = advanced else {
+            panic!("unexpired probe timer must remain armed");
+        };
+        assert!(next > now_us);
+        assert!(next <= hard_deadline_us);
+    }
+    let default_advanced = advance_probe_recheck_deadline_us(
+        now_us,
+        next_recheck_us,
+        hard_deadline_us,
+        MIGRATED_PROBE_RECHECK_US,
+    );
+    assert_eq!(default_advanced.is_some(), now_us < hard_deadline_us);
 }

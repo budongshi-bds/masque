@@ -1761,4 +1761,379 @@ mod tests {
             TunRelayOutcome::AbortIpv6Mtu
         );
     }
+
+    #[test]
+    fn migrated_verified_path_caps_forwarding_mtu_to_verified_1280_and_emits_ptb() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        fn build_v4_udp(src: Ipv4Addr, dst: Ipv4Addr, total_len: usize) -> Vec<u8> {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            pkt[6] = 0x40;
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt
+        }
+
+        fn build_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+            pkt[6] = 17;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&src.octets());
+            pkt[24..40].copy_from_slice(&dst.octets());
+            pkt
+        }
+
+        let dir = crate::test_support::TempDir::new("h3-relay-migrated-cap");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let sa: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer1: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let peer2: std::net::SocketAddr = "192.0.2.10:40001".parse().unwrap();
+
+        let mut sc = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        sc.load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        sc.load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        sc.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        sc.enable_dgram(true, 16, 16);
+        sc.discover_pmtu(true);
+        sc.set_pmtud_max_probes(2);
+        sc.set_max_recv_udp_payload_size(1450);
+        sc.set_max_send_udp_payload_size(1450);
+        sc.set_active_connection_id_limit(4);
+        sc.set_initial_max_data(1_000_000);
+        sc.set_initial_max_stream_data_bidi_local(1_000_000);
+        sc.set_initial_max_stream_data_bidi_remote(1_000_000);
+        sc.set_initial_max_stream_data_uni(1_000_000);
+        sc.set_initial_max_streams_bidi(16);
+        sc.set_initial_max_streams_uni(16);
+
+        let mut cc = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        cc.verify_peer(false);
+        cc.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        cc.enable_dgram(true, 16, 16);
+        cc.set_max_recv_udp_payload_size(1450);
+        cc.set_max_send_udp_payload_size(1200);
+        cc.set_active_connection_id_limit(4);
+        cc.set_initial_max_data(1_000_000);
+        cc.set_initial_max_stream_data_bidi_local(1_000_000);
+        cc.set_initial_max_stream_data_bidi_remote(1_000_000);
+        cc.set_initial_max_stream_data_uni(1_000_000);
+        cc.set_initial_max_streams_bidi(16);
+        cc.set_initial_max_streams_uni(16);
+
+        let scid = [0x8b; CONN_ID_LEN];
+        let mut srv = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            sa,
+            peer1,
+            &mut sc,
+        )
+        .unwrap();
+        let mut cli = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&[0x8c; CONN_ID_LEN]),
+            peer1,
+            sa,
+            &mut cc,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, si)) = cli.send(&mut buf) {
+                let _ = srv.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            while let Ok((len, si)) = srv.send(&mut buf) {
+                let _ = cli.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            if cli.is_established() && srv.is_established() {
+                break;
+            }
+        }
+        assert!(cli.is_established() && srv.is_established());
+
+        let metrics_reg = Metrics::new(true);
+        let shard_metrics = metrics_reg
+            .register_listener(sa, "http3", "none", 1, false, false)
+            .remove(0);
+        let limiter = SourceAdmissionLimiter::new(8);
+        let mut conn = ClientConnection::new(
+            srv,
+            1,
+            Arc::clone(&shard_metrics),
+            limiter.try_acquire(peer1.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        let mut h3c = quiche::h3::Config::new().unwrap();
+        h3c.enable_extended_connect(true);
+        let mut h3_cli = quiche::h3::Connection::with_transport(&mut cli, &h3c).unwrap();
+        let mut h3_srv = quiche::h3::Connection::with_transport(&mut conn.quic, &h3c).unwrap();
+        let _ = h3_cli.poll(&mut cli);
+        for _ in 0..2 {
+            while let Ok((len, si)) = cli.send(&mut buf) {
+                let _ = conn.quic.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            let _ = h3_srv.poll(&mut conn.quic);
+            while let Ok((len, si)) = conn.quic.send(&mut buf) {
+                let _ = cli.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            let _ = h3_cli.poll(&mut cli);
+        }
+        conn.h3 = Some(h3_srv);
+        assert!(conn.native_datagrams());
+
+        let new_scid = [0x8d; CONN_ID_LEN];
+        conn.quic
+            .new_scid(&quiche::ConnectionId::from_ref(&new_scid), 1, false)
+            .unwrap();
+        let new_cscid = [0x8e; CONN_ID_LEN];
+        cli.new_scid(&quiche::ConnectionId::from_ref(&new_cscid), 2, false)
+            .unwrap();
+
+        let policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            pmtud_max_probes: 2,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let pump_pair = |cli: &mut quiche::Connection, conn: &mut ClientConnection, cap: usize| {
+            let mut pkt = [0u8; 2048];
+            for _ in 0..4 {
+                while let Ok((len, si)) = cli.send(&mut pkt) {
+                    if len <= cap {
+                        let _ = conn.quic.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: si.from,
+                                to: si.to,
+                            },
+                        );
+                    }
+                }
+                while let Some(pre) = conn.capture_migrated_probe_send_snapshot() {
+                    let Ok((len, si)) = conn.quic.send(&mut pkt) else {
+                        break;
+                    };
+                    conn.observe_migrated_probe_send(pre, len, Some(si), Instant::now());
+                    if len <= cap {
+                        let _ = cli.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: si.from,
+                                to: si.to,
+                            },
+                        );
+                    }
+                }
+                while let Ok((len, si)) = conn.quic.send(&mut pkt) {
+                    if len <= cap {
+                        let _ = cli.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: si.from,
+                                to: si.to,
+                            },
+                        );
+                    }
+                }
+            }
+        };
+        pump_pair(&mut cli, &mut conn, 1450);
+
+        // Migrate onto peer2 where PathStats::pmtu == 1450, quic.pmtu() == None, and real path
+        // only carries ~1350-byte UDP datagrams (passes 1328-byte probe, drops 1421/1441-byte pkts).
+        cli.migrate(peer2, sa).unwrap();
+        let _ = cli.probe_path(peer2, sa);
+        let _ = cli.send_ack_eliciting();
+        pump_pair(&mut cli, &mut conn, 1450);
+        let _ = Shard::handle_path_events(None, &shard_metrics, &mut conn, policy);
+        assert_eq!(
+            conn.quic
+                .path_stats()
+                .find(|p| p.active)
+                .map(|p| p.peer_addr),
+            Some(peer2)
+        );
+        assert_eq!(
+            conn.quic.path_stats().find(|p| p.active).map(|p| p.pmtu),
+            Some(1450)
+        );
+        assert!(conn.quic.pmtu().is_none());
+
+        let now = Instant::now();
+        conn.sync_migrated_path_probe();
+        // Before verification, even an IPv4-only tunnel stays clamped to the 1200-byte baseline (1158 B for 16B CID).
+        let unverified_v4 = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn)
+            .classify(false, 2, policy, false);
+        assert_eq!(
+            unverified_v4,
+            (
+                Some(1158),
+                crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient
+            )
+        );
+
+        let mut connections = FxHashMap::default();
+        let mut tun = IpTunnel::new_with_policy(
+            0,
+            crate::tunnel::ip_scope::ConnectIpScope::unscoped(),
+            crate::server::TargetPolicy::new(&["0.0.0.0/0".into(), "::/0".into()], &[]).unwrap(),
+        );
+        tun.assigned_addrs = vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V6("fd00::2".parse().unwrap()),
+        ];
+        conn.streams.insert(0, tun);
+        connections.insert(1u64, conn);
+
+        let owner = TunnelOwner {
+            conn_id: 1,
+            stream_id: 0,
+        };
+        let mut dirty = DirtySet::default();
+
+        // While unverified, verify the migrated path using a 1328-byte probe (under 1350-byte cap).
+        {
+            let c = connections.get_mut(&1).unwrap();
+            assert_eq!(
+                c.ensure_migrated_path_probe(0, policy.pmtud_max_probes, now),
+                crate::connection::migrated_probe::MigratedValidationState::Unverified
+            );
+            pump_pair(&mut cli, c, 1350);
+            assert!(c.poll_migrated_path_probe(
+                policy.pmtud_max_probes,
+                policy.probe_timeout,
+                now + Duration::from_millis(100),
+            ));
+            let snap = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(c);
+            assert_eq!(
+                snap.classify(true, 2, policy, false),
+                (
+                    Some(crate::tunnel::ip_mtu::IPV6_MIN_TUNNEL_MTU),
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient
+                )
+            );
+        }
+
+        // Packets larger than verified 1280 B (1380 B IPv4 DF & 1400 B IPv6) must NOT be forwarded
+        // even though PathStats::pmtu == 1450; they must return ICMP PTB with Next-Hop MTU = 1280.
+        let v4_oversize = build_v4_udp(
+            Ipv4Addr::new(198, 51, 100, 9),
+            Ipv4Addr::new(10, 0, 0, 2),
+            1380,
+        );
+        let TunRelayOutcome::SendPtb(ptb4) = relay_tun_packet_to_connection(
+            &mut connections,
+            &mut dirty,
+            &shard_metrics,
+            1500,
+            policy,
+            owner,
+            TunPacket::Local(&v4_oversize),
+            now,
+        ) else {
+            panic!(
+                "1380-byte IPv4 DF packet on 1280-verified migrated path must emit ICMP Frag Needed"
+            );
+        };
+        assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1280);
+
+        let v6_oversize = build_v6_udp(
+            "2001:db8::9".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            1400,
+        );
+        let TunRelayOutcome::SendPtb(ptb6) = relay_tun_packet_to_connection(
+            &mut connections,
+            &mut dirty,
+            &shard_metrics,
+            1500,
+            policy,
+            owner,
+            TunPacket::Local(&v6_oversize),
+            now,
+        ) else {
+            panic!("1400-byte IPv6 packet on 1280-verified migrated path must emit ICMPv6 PTB");
+        };
+        assert_eq!(
+            u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
+            1280
+        );
+        assert_eq!(connections[&1].quic.dgram_send_queue_len(), 0);
+
+        // Packets <= verified 1280 B (both IPv4 & IPv6) are forwarded into the QUIC datagram queue.
+        let v4_fit = build_v4_udp(
+            Ipv4Addr::new(198, 51, 100, 9),
+            Ipv4Addr::new(10, 0, 0, 2),
+            1280,
+        );
+        let v6_fit = build_v6_udp(
+            "2001:db8::9".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            1280,
+        );
+        assert_eq!(
+            relay_tun_packet_to_connection(
+                &mut connections,
+                &mut dirty,
+                &shard_metrics,
+                1500,
+                policy,
+                owner,
+                TunPacket::Local(&v4_fit),
+                now,
+            ),
+            TunRelayOutcome::None
+        );
+        assert_eq!(
+            relay_tun_packet_to_connection(
+                &mut connections,
+                &mut dirty,
+                &shard_metrics,
+                1500,
+                policy,
+                owner,
+                TunPacket::Local(&v6_fit),
+                now,
+            ),
+            TunRelayOutcome::None
+        );
+        assert_eq!(connections[&1].quic.dgram_send_queue_len(), 2);
+    }
 }

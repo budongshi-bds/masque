@@ -1598,57 +1598,68 @@ fn migrate_to_peer_socket(
     panic!("migrated peer path did not validate within {timeout:?}");
 }
 
-fn spawn_switchable_1200_blackhole_relay(
+fn spawn_post_validation_1200_blackhole_relay(
     target: SocketAddr,
-    cap_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (
     SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
     std::thread::JoinHandle<()>,
 ) {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     relay
         .set_read_timeout(Some(Duration::from_millis(25)))
         .unwrap();
     let relay_addr = relay.local_addr().unwrap();
+    let dropped_probes = Arc::new(AtomicUsize::new(0));
+    let dropped_flag = Arc::clone(&dropped_probes);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut client_addr: Option<SocketAddr> = None;
+        let mut validation_forwarded = false;
         while !stop_flag.load(Ordering::Relaxed) {
             let Ok((len, src)) = relay.recv_from(&mut buf) else {
                 continue;
             };
-            let max_len = if cap_enabled.load(Ordering::Acquire) {
-                1200
-            } else {
-                1450
-            };
             if src == target {
-                if len <= max_len
-                    && let Some(peer) = client_addr
-                {
+                let Some(peer) = client_addr else {
+                    continue;
+                };
+                if !validation_forwarded {
+                    if len <= 1450 {
+                        let _ = relay.send_to(&buf[..len], peer);
+                        // Flip immediately inside the relay once the server emits its
+                        // 1450-byte PATH_RESPONSE/PATH_CHALLENGE packet so any later
+                        // >1200-byte DATAGRAM probe on the migrated path is dropped.
+                        if len > 1200 {
+                            validation_forwarded = true;
+                        }
+                    }
+                } else if len <= 1200 {
                     let _ = relay.send_to(&buf[..len], peer);
+                } else {
+                    dropped_flag.fetch_add(1, Ordering::AcqRel);
                 }
             } else {
                 client_addr = Some(src);
+                let max_len = if validation_forwarded { 1200 } else { 1450 };
                 if len <= max_len {
                     let _ = relay.send_to(&buf[..len], target);
                 }
             }
         }
     });
-    (relay_addr, stop, handle)
+    (relay_addr, dropped_probes, stop, handle)
 }
 
 #[test]
 fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     let dir = TempDir::new("h3-dplpmtud-migrated-1200-blackhole");
     let key = p256_key();
@@ -1745,9 +1756,8 @@ fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
 
     // Part 2: A live IPv6 CONNECT-IP tunnel established on a healthy 1450-byte initial path is
     // terminated with ConnectError once the connection migrates onto a 1200-byte blackhole path.
-    let cap_bh = Arc::new(AtomicBool::new(false));
-    let (relay_bh, stop_bh, thread_bh) =
-        spawn_switchable_1200_blackhole_relay(server_addr, Arc::clone(&cap_bh));
+    let (relay_bh, dropped_probes, stop_bh, thread_bh) =
+        spawn_post_validation_1200_blackhole_relay(server_addr);
     let mut live_client =
         Client::connect_anonymous_with_send_recv_mtu(server_addr, 1200, 1450).unwrap();
     live_client.handshake(Duration::from_secs(5)).unwrap();
@@ -1768,8 +1778,6 @@ fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
     let _old = migrate_to_peer_socket(&mut live_client, bh_sock, Duration::from_secs(5));
-    cap_bh.store(true, Ordering::Release);
-    let _ = live_client.quic.send_ack_eliciting();
 
     let reset_deadline = Instant::now() + Duration::from_secs(10);
     let mut live_reset = None;
@@ -1789,6 +1797,11 @@ fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
     }
     stop_bh.store(true, Ordering::Relaxed);
     thread_bh.join().unwrap();
+    assert!(
+        dropped_probes.load(Ordering::Acquire) >= 2,
+        "expected >= 2 dropped >1200-byte probes after path validation, got {}",
+        dropped_probes.load(Ordering::Acquire)
+    );
     assert_eq!(
         live_reset,
         Some(quiche::h3::WireErrorCode::ConnectError as u64),

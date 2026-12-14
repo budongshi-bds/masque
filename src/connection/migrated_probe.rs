@@ -13,19 +13,19 @@ use std::time::{Duration, Instant};
 
 use crate::connection::ServerQuic;
 use crate::tunnel::ip_mtu::{
-    IPV6_MIN_TUNNEL_MTU, MIGRATED_PROBE_CONTEXT_ID, MigratedProbeEvalInput, MigratedProbeOutcome,
-    PathMtuValidation, evaluate_migrated_probe_step, migrated_probe_loss_window_ms,
+    IPV6_MIN_TUNNEL_MTU, MIGRATED_PROBE_CONTEXT_ID, MIGRATED_PROBE_RECHECK_US,
+    MigratedProbeEvalInput, MigratedProbeOutcome, PathMtuValidation,
+    advance_probe_recheck_deadline_us, evaluate_migrated_probe_step, migrated_probe_loss_window_ms,
 };
 
 pub(crate) type PathTuple = (SocketAddr, SocketAddr);
 
-const QUEUED_PROBE_RECHECK_DELAY: Duration = Duration::from_millis(25);
 const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MigratedValidationState {
     Unverified,
-    Verified,
+    Verified { verified_inner_mtu: usize },
     Failed,
 }
 
@@ -34,7 +34,9 @@ impl MigratedValidationState {
     pub(crate) const fn into_path_validation(self) -> PathMtuValidation {
         match self {
             Self::Unverified => PathMtuValidation::MigratedUnverified,
-            Self::Verified => PathMtuValidation::MigratedVerified,
+            Self::Verified { verified_inner_mtu } => {
+                PathMtuValidation::MigratedVerified { verified_inner_mtu }
+            }
             Self::Failed => PathMtuValidation::MigratedFailed,
         }
     }
@@ -59,9 +61,10 @@ enum State {
         stream_id: u64,
         attempts: u8,
         started_at: Instant,
-        queued_at: Instant,
+        next_recheck_at: Instant,
         target_dgram_sent: usize,
         probe_payload_len: usize,
+        probe_inner_mtu: usize,
     },
     InFlight {
         path: PathTuple,
@@ -69,8 +72,10 @@ enum State {
         attempts: u8,
         started_at: Instant,
         sent_at: Instant,
+        next_recheck_at: Instant,
         loss_window: Duration,
         probe_wire_len: u64,
+        probe_inner_mtu: usize,
         sent_bytes_before: u64,
         sent_bytes_with_probe: u64,
         acked_bytes_before: u64,
@@ -83,6 +88,7 @@ enum State {
     },
     Verified {
         path: PathTuple,
+        verified_inner_mtu: usize,
     },
     Failed {
         path: PathTuple,
@@ -129,6 +135,36 @@ fn duration_ms_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn duration_us_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn advance_recheck_instant(
+    started_at: Instant,
+    probe_timeout: Duration,
+    current_recheck: Instant,
+    now: Instant,
+) -> Option<Instant> {
+    let hard_deadline = started_at + probe_timeout;
+    if now >= hard_deadline {
+        return None;
+    }
+    let now_us = duration_us_u64(now.saturating_duration_since(started_at));
+    let cur_us = duration_us_u64(current_recheck.saturating_duration_since(started_at));
+    let hard_us = duration_us_u64(probe_timeout);
+    let next =
+        match advance_probe_recheck_deadline_us(now_us, cur_us, hard_us, MIGRATED_PROBE_RECHECK_US)
+        {
+            Some(next_us) => (started_at + Duration::from_micros(next_us)).min(hard_deadline),
+            None => hard_deadline,
+        };
+    if next > now {
+        Some(next)
+    } else {
+        Some(hard_deadline)
+    }
+}
+
 impl MigratedPathProbe {
     fn tracked_path(&self) -> Option<PathTuple> {
         match self.state {
@@ -136,7 +172,7 @@ impl MigratedPathProbe {
             State::Unverified { path }
             | State::Queued { path, .. }
             | State::InFlight { path, .. }
-            | State::Verified { path }
+            | State::Verified { path, .. }
             | State::Failed { path } => Some(path),
         }
     }
@@ -160,8 +196,11 @@ impl MigratedPathProbe {
 
     pub(crate) fn validation_for(&self, active_path: Option<PathTuple>) -> MigratedValidationState {
         match self.state {
-            State::Verified { path } if Some(path) == active_path => {
-                MigratedValidationState::Verified
+            State::Verified {
+                path,
+                verified_inner_mtu,
+            } if Some(path) == active_path => {
+                MigratedValidationState::Verified { verified_inner_mtu }
             }
             State::Failed { path } if Some(path) == active_path => MigratedValidationState::Failed,
             _ => MigratedValidationState::Unverified,
@@ -180,15 +219,14 @@ impl MigratedPathProbe {
         match self.state {
             State::Queued {
                 started_at,
-                queued_at,
+                next_recheck_at,
                 ..
-            } => Some((queued_at + QUEUED_PROBE_RECHECK_DELAY).min(started_at + probe_timeout)),
-            State::InFlight {
+            }
+            | State::InFlight {
                 started_at,
-                sent_at,
-                loss_window,
+                next_recheck_at,
                 ..
-            } => Some((sent_at + loss_window).min(started_at + probe_timeout)),
+            } => Some(next_recheck_at.min(started_at + probe_timeout)),
             State::None
             | State::Unverified { .. }
             | State::Verified { .. }
@@ -248,9 +286,10 @@ impl MigratedPathProbe {
                     stream_id,
                     attempts: attempts.saturating_add(1),
                     started_at,
-                    queued_at: now,
+                    next_recheck_at: now + Duration::from_micros(MIGRATED_PROBE_RECHECK_US),
                     target_dgram_sent,
                     probe_payload_len: probe.len(),
+                    probe_inner_mtu: IPV6_MIN_TUNNEL_MTU,
                 };
             }
             Err(quiche::Error::Done) => {
@@ -289,6 +328,7 @@ impl MigratedPathProbe {
             started_at,
             target_dgram_sent,
             probe_payload_len,
+            probe_inner_mtu,
             ..
         } = self.state
         else {
@@ -329,14 +369,17 @@ impl MigratedPathProbe {
         let probe_wire_len = u64::try_from(write_len.max(probe_payload_len)).unwrap_or(u64::MAX);
         let post_conn = quic.stats();
 
+        let loss_window = Duration::from_millis(loss_window_ms);
         self.state = State::InFlight {
             path,
             stream_id,
             attempts,
             started_at,
             sent_at: wire_time,
-            loss_window: Duration::from_millis(loss_window_ms),
+            next_recheck_at: wire_time + loss_window,
+            loss_window,
             probe_wire_len,
+            probe_inner_mtu,
             sent_bytes_before: pre_send.conn_sent_bytes,
             sent_bytes_with_probe: post_conn.sent_bytes,
             acked_bytes_before: pre_send.conn_acked_bytes,
@@ -367,13 +410,19 @@ impl MigratedPathProbe {
 
         match self.state {
             State::Queued {
-                path, started_at, ..
+                path,
+                started_at,
+                ref mut next_recheck_at,
+                ..
             } => {
-                if now.saturating_duration_since(started_at) >= probe_timeout {
-                    self.state = State::Failed { path };
-                    return true;
+                if let Some(next) =
+                    advance_recheck_instant(started_at, probe_timeout, *next_recheck_at, now)
+                {
+                    *next_recheck_at = next;
+                    return false;
                 }
-                false
+                self.state = State::Failed { path };
+                true
             }
             State::InFlight {
                 path,
@@ -381,8 +430,10 @@ impl MigratedPathProbe {
                 attempts,
                 started_at,
                 sent_at,
+                ref mut next_recheck_at,
                 loss_window,
                 probe_wire_len,
+                probe_inner_mtu,
                 sent_bytes_before,
                 sent_bytes_with_probe,
                 acked_bytes_before,
@@ -434,9 +485,25 @@ impl MigratedPathProbe {
                 });
 
                 match outcome {
-                    MigratedProbeOutcome::Pending => false,
+                    MigratedProbeOutcome::Pending => {
+                        if let Some(next) = advance_recheck_instant(
+                            started_at,
+                            probe_timeout,
+                            *next_recheck_at,
+                            now,
+                        ) {
+                            *next_recheck_at = next;
+                            false
+                        } else {
+                            self.state = State::Failed { path };
+                            true
+                        }
+                    }
                     MigratedProbeOutcome::Verified => {
-                        self.state = State::Verified { path };
+                        self.state = State::Verified {
+                            path,
+                            verified_inner_mtu: probe_inner_mtu,
+                        };
                         true
                     }
                     MigratedProbeOutcome::Failed => {
