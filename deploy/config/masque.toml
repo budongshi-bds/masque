@@ -24,6 +24,24 @@ max_tunnels_per_connection = 100
 # [observability]
 # listen_addr = "127.0.0.1:9090"
 
+# Target DNS resolution for hostnames in CONNECT and CONNECT-UDP.
+# Defaults to non-blocking async UDP resolution using /etc/resolv.conf and
+# /etc/hosts. Set mode = "system" to fall back to OS getaddrinfo.
+[dns]
+mode = "async"
+ip_strategy = "ipv6_first"
+query_timeout_secs = 3
+max_concurrent_lookups = 128
+use_hosts_file = true
+# Custom CA bundle for encrypted DNS upstreams (DoT / DoH / DoQ).
+# ca_cert_path = "/etc/masque/certs/dns-ca.crt"
+# Custom upstreams must use IP literals (optionally `#<server_name>` for TLS).
+# Examples: "1.1.1.1", "udp://1.1.1.1:53", "tcp://9.9.9.9:53",
+# "tls://1.1.1.1:853#cloudflare-dns.com",
+# "https://1.1.1.1/dns-query#cloudflare-dns.com",
+# "quic://94.140.14.140:853#unfiltered.adguard-dns.com"
+upstreams = []
+
 [tls]
 # Replace both files, then send SIGHUP (systemctl reload masque). New HTTP/2
 # and HTTP/3 handshakes use the validated pair; established connections stay up.

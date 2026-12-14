@@ -41,7 +41,7 @@ def require(output, pattern):
 def z3():
     require(run("z3", "-version"), r"^Z3 version 5\.4\.1\b")
     properties = []
-    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 6), ("timeouts.smt2", 3)]:
+    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 7), ("timeouts.smt2", 3)]:
         if run("z3", str(MODELS / file)).splitlines() != ["sat", "unsat"] * pairs:
             raise RuntimeError(f"{file}: expected satisfiable domains and unsatisfiable negations")
         properties.append({"file": file, "sat_unsat_pairs": pairs})
@@ -88,10 +88,15 @@ KANI_GROUPS = {
     "wire": (WIRE_KANI, {
         "production_varint_roundtrip", "production_stream_association", "production_capsule_split",
         "production_forwarded_ip_frame", "production_ip_header_projection", "production_ip_control_limits", "production_uri_hex_digit",
+        "production_dns_header_validation", "production_dns_query_and_answer_roundtrip", "production_dns_name_pointer_bounds",
+        "production_dns_snapshot_completeness", "production_dns_cname_chain_bounds",
     }),
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
     "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
-                          "ipv6_pool_cursor", "production_percent_triplet"}),
+                          "ipv6_pool_cursor", "production_percent_triplet",
+                          "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
+                          "dns_dual_stack_snapshot_completeness", "dns_udp_tcp_fallback_preserves_truncation",
+                          "dns_permit_lifecycle"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {

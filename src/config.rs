@@ -26,6 +26,9 @@ pub struct ServerConfig {
     /// Optional loopback-only HTTP endpoint for health checks and Prometheus.
     #[serde(default)]
     pub observability: ObservabilitySection,
+    /// Target DNS resolution policy and upstream resolvers.
+    #[serde(default)]
+    pub dns: DnsSection,
     /// Pre-registered clients, identified by their TLS client certificate key.
     ///
     /// Only consulted when a listener uses `auth.mode = "client_cert"`.
@@ -492,6 +495,269 @@ pub struct ObservabilitySection {
     pub listen_addr: Option<SocketAddr>,
 }
 
+/// How target hostnames are resolved into IP addresses.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsMode {
+    /// Non-blocking, cancel-safe async DNS client supporting UDP, TCP, DoT, DoH, and DoQ.
+    #[default]
+    Async,
+    /// Legacy blocking OS `getaddrinfo` pool.
+    System,
+}
+
+impl DnsMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Async => "async",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Address-family ordering and filtering for target DNS answers.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsIpStrategy {
+    #[default]
+    Ipv6First,
+    Ipv4First,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DnsIpStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ipv6First => "ipv6_first",
+            Self::Ipv4First => "ipv4_first",
+            Self::Ipv4Only => "ipv4_only",
+            Self::Ipv6Only => "ipv6_only",
+        }
+    }
+}
+
+/// Supported upstream DNS transport protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DnsProtocol {
+    Udp,
+    Tcp,
+    Dot,
+    Doh,
+    Doq,
+}
+
+impl DnsProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Dot => "dot",
+            Self::Doh => "doh",
+            Self::Doq => "doq",
+        }
+    }
+}
+
+/// Target DNS resolver configuration.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsSection {
+    pub mode: DnsMode,
+    pub ip_strategy: DnsIpStrategy,
+    pub query_timeout_secs: u64,
+    pub max_concurrent_lookups: usize,
+    pub use_hosts_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+}
+
+impl Default for DnsSection {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::Async,
+            ip_strategy: DnsIpStrategy::Ipv6First,
+            query_timeout_secs: 3,
+            max_concurrent_lookups: 128,
+            use_hosts_file: true,
+            ca_cert_path: None,
+            upstreams: Vec::new(),
+        }
+    }
+}
+
+/// A parsed, validated upstream DNS endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsUpstream {
+    pub protocol: DnsProtocol,
+    pub address: SocketAddr,
+    pub server_name: Option<String>,
+    pub path: Option<String>,
+}
+
+/// Parse one configured `dns.upstreams` entry.
+///
+/// Upstream authorities must use an IPv4 or bracketed IPv6 literal (not a
+/// hostname) to prevent recursive DNS lookups during resolver bootstrap.
+/// Encrypted upstreams (`tls://`, `https://`, `quic://`) may append
+/// `#<server_name>` for TLS SNI and certificate hostname verification.
+pub fn parse_dns_upstream(raw: &str) -> Result<DnsUpstream, String> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(
+            "DNS upstream must be non-empty without whitespace or control characters".into(),
+        );
+    }
+
+    let (main, fragment) = match raw.split_once('#') {
+        Some((head, frag)) => {
+            if frag.is_empty() || frag.contains('/') || frag.contains('?') {
+                return Err(format!(
+                    "DNS upstream '{raw}' has an invalid #server_name fragment"
+                ));
+            }
+            (head, Some(frag))
+        }
+        None => (raw, None),
+    };
+
+    let (protocol, default_port, authority, path) = if let Some((scheme, rest)) =
+        main.split_once("://")
+    {
+        let (protocol, default_port) = match scheme {
+            "udp" => (DnsProtocol::Udp, 53_u16),
+            "tcp" => (DnsProtocol::Tcp, 53_u16),
+            "tls" => (DnsProtocol::Dot, 853_u16),
+            "https" => (DnsProtocol::Doh, 443_u16),
+            "quic" => (DnsProtocol::Doq, 853_u16),
+            _ => {
+                return Err(format!(
+                    "unsupported DNS upstream scheme '{scheme}' in '{raw}'; expected udp, tcp, tls, https, or quic"
+                ));
+            }
+        };
+
+        let (authority, path_suffix) = match rest.split_once('/') {
+            Some((auth, suffix)) => (auth, Some(suffix)),
+            None => (rest, None),
+        };
+
+        let path = match (protocol, path_suffix) {
+            (DnsProtocol::Doh, None) => Some("/dns-query".to_string()),
+            (DnsProtocol::Doh, Some(suffix)) => {
+                if suffix.contains('?') {
+                    return Err(format!(
+                        "DNS upstream '{raw}' must not include a query string in the DoH path"
+                    ));
+                }
+                let normalized = format!("/{suffix}");
+                if !normalized.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(format!("DNS upstream '{raw}' has an invalid DoH path"));
+                }
+                Some(normalized)
+            }
+            (_, Some(_)) => {
+                return Err(format!(
+                    "DNS upstream '{raw}' must not include a path for {}",
+                    protocol.label()
+                ));
+            }
+            (_, None) => None,
+        };
+
+        if matches!(protocol, DnsProtocol::Udp | DnsProtocol::Tcp) && fragment.is_some() {
+            return Err(format!(
+                "DNS upstream '{raw}' cannot use #server_name with plain {}",
+                protocol.label()
+            ));
+        }
+
+        (protocol, default_port, authority, path)
+    } else {
+        if fragment.is_some() || main.contains('/') || main.contains('?') {
+            return Err(format!(
+                "bare DNS upstream '{raw}' must be an IP or IP:port literal"
+            ));
+        }
+        (DnsProtocol::Udp, 53_u16, main, None)
+    };
+
+    let address = parse_upstream_socket_addr(authority, default_port, raw)?;
+    if address.port() == 0 {
+        return Err(format!("DNS upstream '{raw}' must use a non-zero port"));
+    }
+    if address.ip().to_canonical().is_unspecified() {
+        return Err(format!(
+            "DNS upstream '{raw}' must not use an unspecified IP address"
+        ));
+    }
+
+    let server_name = match fragment {
+        Some(name) => {
+            if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+                if ip.to_canonical().is_unspecified() {
+                    return Err(format!(
+                        "DNS upstream '{raw}' #server_name must not be an unspecified IP"
+                    ));
+                }
+                Some(ip.to_string())
+            } else {
+                let normalized = crate::dns::normalize_dns_name(name).map_err(|_| {
+                    format!("DNS upstream '{raw}' has an invalid #server_name '{name}'")
+                })?;
+                Some(normalized)
+            }
+        }
+        None => None,
+    };
+
+    Ok(DnsUpstream {
+        protocol,
+        address,
+        server_name,
+        path,
+    })
+}
+
+fn parse_upstream_socket_addr(
+    authority: &str,
+    default_port: u16,
+    raw: &str,
+) -> Result<SocketAddr, String> {
+    if authority.is_empty() {
+        return Err(format!("DNS upstream '{raw}' is missing an IP address"));
+    }
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = authority.parse::<std::net::IpAddr>() {
+        // Bare unbracketed IPv6 with an explicit port is already rejected by SocketAddr;
+        // unbracketed bare IPv6 like `2606:4700::1111` is accepted only for bare UDP,
+        // while URI authorities use RFC 3986 `[IPv6]` syntax.
+        if ip.is_ipv6() && raw.contains("://") {
+            return Err(format!(
+                "IPv6 URI authority in DNS upstream '{raw}' must be bracketed as [addr]"
+            ));
+        }
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    if let Some(inner) = authority
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+        && ip.is_ipv6()
+    {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    Err(format!(
+        "DNS upstream '{raw}' must specify an IP literal (not a hostname); for TLS verification append #<server_name>, e.g. \"https://1.1.1.1/dns-query#cloudflare-dns.com\""
+    ))
+}
+
 // ── Defaults ──────────────────────────────────────────────────────────
 
 impl Default for ServerConfig {
@@ -505,6 +771,7 @@ impl Default for ServerConfig {
             udp_proxy: UdpProxySection::default(),
             ip_proxy: IpProxySection::default(),
             observability: ObservabilitySection::default(),
+            dns: DnsSection::default(),
             clients: Vec::new(),
             listeners: vec![ListenerSection {
                 listen_addr: "0.0.0.0:443".parse().unwrap(),
@@ -1418,5 +1685,77 @@ mod target_defaults_tests {
         assert!(!udp.is_allowed("10.20.0.1".parse().unwrap()));
         let explicit = parse_toml(&format!("{LISTENER}[udp_proxy]\ndeny_targets = []\n")).unwrap();
         assert!(explicit.udp_proxy.deny_targets.is_empty());
+    }
+
+    #[test]
+    fn dns_section_defaults_and_upstream_uri_parsing() {
+        let omitted = parse_toml(LISTENER).unwrap();
+        assert_eq!(omitted.dns, DnsSection::default());
+        assert_eq!(omitted.dns.mode, DnsMode::Async);
+        assert_eq!(omitted.dns.ip_strategy, DnsIpStrategy::Ipv6First);
+        assert_eq!(omitted.dns.query_timeout_secs, 3);
+        assert_eq!(omitted.dns.max_concurrent_lookups, 128);
+        assert!(omitted.dns.use_hosts_file);
+        assert!(omitted.dns.upstreams.is_empty());
+
+        let bare_v4 = parse_dns_upstream("1.1.1.1").unwrap();
+        assert_eq!(bare_v4.protocol, DnsProtocol::Udp);
+        assert_eq!(bare_v4.address, "1.1.1.1:53".parse().unwrap());
+        assert_eq!(bare_v4.server_name, None);
+        assert_eq!(bare_v4.path, None);
+
+        let bare_v6 = parse_dns_upstream("[2001:db8::53]").unwrap();
+        assert_eq!(bare_v6.protocol, DnsProtocol::Udp);
+        assert_eq!(bare_v6.address, "[2001:db8::53]:53".parse().unwrap());
+
+        let udp = parse_dns_upstream("udp://1.1.1.1:5353").unwrap();
+        assert_eq!(udp.protocol, DnsProtocol::Udp);
+        assert_eq!(udp.address, "1.1.1.1:5353".parse().unwrap());
+
+        let tcp = parse_dns_upstream("tcp://[2001:db8::53]").unwrap();
+        assert_eq!(tcp.protocol, DnsProtocol::Tcp);
+        assert_eq!(tcp.address, "[2001:db8::53]:53".parse().unwrap());
+
+        let dot = parse_dns_upstream("tls://1.1.1.1#Cloudflare-DNS.com").unwrap();
+        assert_eq!(dot.protocol, DnsProtocol::Dot);
+        assert_eq!(dot.address, "1.1.1.1:853".parse().unwrap());
+        assert_eq!(dot.server_name.as_deref(), Some("cloudflare-dns.com"));
+
+        let doh_default = parse_dns_upstream("https://1.1.1.1").unwrap();
+        assert_eq!(doh_default.protocol, DnsProtocol::Doh);
+        assert_eq!(doh_default.address, "1.1.1.1:443".parse().unwrap());
+        assert_eq!(doh_default.path.as_deref(), Some("/dns-query"));
+
+        let doh_custom = parse_dns_upstream("https://[2001:db8::1]:8443/custom#dns.test").unwrap();
+        assert_eq!(doh_custom.protocol, DnsProtocol::Doh);
+        assert_eq!(doh_custom.address, "[2001:db8::1]:8443".parse().unwrap());
+        assert_eq!(doh_custom.path.as_deref(), Some("/custom"));
+        assert_eq!(doh_custom.server_name.as_deref(), Some("dns.test"));
+
+        let doq = parse_dns_upstream("quic://94.140.14.140:8853#dns.adguard.example").unwrap();
+        assert_eq!(doq.protocol, DnsProtocol::Doq);
+        assert_eq!(doq.address, "94.140.14.140:8853".parse().unwrap());
+        assert_eq!(doq.server_name.as_deref(), Some("dns.adguard.example"));
+
+        for invalid in [
+            "",
+            " 1.1.1.1",
+            "https://dns.example.test/dns-query",
+            "1.1.1.1:0",
+            "0.0.0.0:53",
+            "udp://[::]:53",
+            "udp://1.1.1.1/path",
+            "tls://1.1.1.1/dns-query",
+            "udp://1.1.1.1#dns.test",
+            "tcp://1.1.1.1#dns.test",
+            "ftp://1.1.1.1",
+            "https://1.1.1.1/dns-query?dns=abc",
+            "tls://1.1.1.1#",
+        ] {
+            assert!(
+                parse_dns_upstream(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
     }
 }

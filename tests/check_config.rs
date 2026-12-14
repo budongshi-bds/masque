@@ -1155,3 +1155,104 @@ fn status_compares_running_config_and_successful_reload_without_exposing_values(
         "listeners: applied",
     ]);
 }
+
+#[test]
+fn dns_configuration_validation_and_support_bundle_redaction() {
+    let dir = TempDir::new();
+    let (cert_path, key_path) = write_server_identity(dir.path());
+    let ca_path = dir.path().join("dns-ca.crt");
+    let (_, ca_cert) = {
+        let key = support::p256_key();
+        (
+            key.clone(),
+            support::self_signed_cert(&key, Some("DNS CA"), 9),
+        )
+    };
+    std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
+
+    let mut valid_cfg = masque::config::parse_toml(&format!(
+        r#"
+{}
+[dns]
+mode = "async"
+ip_strategy = "ipv4_first"
+query_timeout_secs = 2
+max_concurrent_lookups = 64
+use_hosts_file = false
+ca_cert_path = "{}"
+upstreams = [
+    "192.0.2.53",
+    "udp://192.0.2.53:5353",
+    "tcp://[2001:db8::53]:53",
+    "tls://192.0.2.53:853#dns.example.test",
+    "https://192.0.2.53/custom-dns#dns.example.test",
+    "quic://192.0.2.53:853#dns.example.test",
+]
+"#,
+        config_text(
+            "127.0.0.1:8443".parse().unwrap(),
+            &cert_path,
+            &key_path,
+            "bbr2"
+        ),
+        ca_path.display(),
+    ))
+    .unwrap();
+    masque::server::validate_config(&valid_cfg).unwrap();
+
+    let config_path = dir.path().join("dns-masque.toml");
+    let bundle_path = dir.path().join("dns-support.json");
+    std::fs::write(&config_path, toml::to_string(&valid_cfg).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_masque-server"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("support-bundle")
+        .arg("--out")
+        .arg(&bundle_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "support-bundle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bundle = std::fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle.contains("\"mode\": \"async\""));
+    assert!(bundle.contains("\"ip_strategy\": \"ipv4_first\""));
+    assert!(bundle.contains("\"upstream_count\": 6"));
+    assert!(bundle.contains("\"custom_ca_configured\": true"));
+    for redacted in [
+        "192.0.2.53",
+        "2001:db8::53",
+        "dns.example.test",
+        "/custom-dns",
+        ca_path.to_str().unwrap(),
+    ] {
+        assert!(
+            !bundle.contains(redacted),
+            "support bundle leaked {redacted}"
+        );
+    }
+
+    // Invalid configurations must fail closed.
+    let mut bad_hostname_upstream = valid_cfg.clone();
+    bad_hostname_upstream.dns.upstreams = vec!["https://dns.example.test/dns-query".into()];
+    assert!(masque::server::validate_config(&bad_hostname_upstream).is_err());
+
+    let mut bad_system_with_upstreams = valid_cfg.clone();
+    bad_system_with_upstreams.dns.mode = masque::config::DnsMode::System;
+    bad_system_with_upstreams.dns.ca_cert_path = None;
+    assert!(masque::server::validate_config(&bad_system_with_upstreams).is_err());
+
+    let mut bad_system_with_ca = valid_cfg.clone();
+    bad_system_with_ca.dns.mode = masque::config::DnsMode::System;
+    bad_system_with_ca.dns.upstreams.clear();
+    assert!(masque::server::validate_config(&bad_system_with_ca).is_err());
+
+    let mut bad_timeout = valid_cfg.clone();
+    bad_timeout.dns.query_timeout_secs = 0;
+    assert!(masque::server::validate_config(&bad_timeout).is_err());
+
+    valid_cfg.dns.ca_cert_path = Some(dir.path().join("missing-ca.crt"));
+    assert!(masque::server::validate_config(&valid_cfg).is_err());
+}

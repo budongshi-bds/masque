@@ -101,6 +101,12 @@ where
     } else {
         match tokio::time::timeout_at(deadline, resolver(host.to_owned(), port)).await {
             Ok(Ok(addresses)) => addresses,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(TargetSetupFailure {
+                    proxy_status: Some("masque; error=dns_timeout"),
+                    ..TargetSetupFailure::timeout("DNS resolution")
+                });
+            }
             Ok(Err(error)) => {
                 return Err(TargetSetupFailure {
                     status: 502,
@@ -219,6 +225,38 @@ mod tests {
 
         assert_eq!(error.status, 504);
         assert!(error.reason.contains("DNS resolution"));
+    }
+
+    #[tokio::test]
+    async fn resolver_timeout_error_maps_to_504_dns_timeout() {
+        let timeout_err = resolve_allowed_with(
+            "timeout.test",
+            443,
+            &policy(&["0.0.0.0/0", "::/0"], &[]),
+            Instant::now() + Duration::from_secs(10),
+            |_, _| {
+                future::ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream DNS query timed out",
+                )))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.status, 504);
+        assert_eq!(timeout_err.proxy_status, Some("masque; error=dns_timeout"));
+
+        let other_err = resolve_allowed_with(
+            "failed.test",
+            443,
+            &policy(&["0.0.0.0/0", "::/0"], &[]),
+            Instant::now() + Duration::from_secs(10),
+            |_, _| future::ready(Err(std::io::Error::other("upstream SERVFAIL"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(other_err.status, 502);
+        assert_eq!(other_err.proxy_status, Some("masque; error=dns_error"));
     }
 
     #[tokio::test]
