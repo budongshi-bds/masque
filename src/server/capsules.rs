@@ -57,7 +57,7 @@ pub(crate) struct CapsuleStream {
     send: VecDeque<Vec<u8>>,
     offset: usize,
     bytes: usize,
-    max_payload: usize,
+    pub(super) max_payload: usize,
     finished_at: Option<Instant>,
     // Keep the original shared budget charged until the first body read can
     // distinguish an open request from an unread body followed by FIN.

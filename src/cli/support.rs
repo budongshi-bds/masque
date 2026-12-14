@@ -124,6 +124,7 @@ struct QuicSummary {
     udp_gso: bool,
     udp_gro: bool,
     path_mtu_discovery: bool,
+    pmtud_max_probes: u8,
     datagram_receive_queue: usize,
     datagram_send_queue: usize,
 }
@@ -268,6 +269,7 @@ pub fn collect(
                 udp_gso: config.quic.enable_udp_gso,
                 udp_gro: config.quic.enable_udp_gro,
                 path_mtu_discovery: config.quic.discover_pmtu,
+                pmtud_max_probes: config.quic.pmtud_max_probes,
                 datagram_receive_queue: config.quic.dgram_recv_queue_len,
                 datagram_send_queue: config.quic.dgram_send_queue_len,
             },

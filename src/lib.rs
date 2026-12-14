@@ -1,4 +1,4 @@
-pub use masque_wire::{capsule, datagram, dns, ip_packet, uri, varint};
+pub use masque_wire::{capsule, datagram, dns, icmp, ip_packet, uri, varint};
 
 pub mod account;
 pub mod address_pool;

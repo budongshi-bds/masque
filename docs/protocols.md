@@ -128,6 +128,15 @@ IPv6 extension headers and failing closed on non-initial IPv6 fragments when
 unauthenticated requests receive an empty `404`, without exposing URI validation
 results.
 
+When a valid, policy-permitted, and in-scope CONNECT-IP packet exceeds the
+outgoing TUN MTU or the peer's negotiated HTTP/2 or native QUIC `DATAGRAM` payload
+ceiling (`dgram_max_writable_len` minus framing), it is dropped without tearing
+down the tunnel and—subject to RFC 791/1812/4443 eligibility (IPv4 `DF=1` and
+Next-Hop MTU `>= 68`, IPv6 Next-Hop MTU `>= 1280`, non-fragmented initial
+packet, non-error ICMP types) and a per-tunnel per-direction burst-capped token
+bucket—the server returns an ICMPv4 Fragmentation Needed (`Type 3, Code 4`) or
+ICMPv6 Packet Too Big (`Type 2, Code 0`) packet to the originating endpoint.
+
 The configured `cf-connect-ip` compatibility dialect retains its deployed URI
 behavior. See [URI template configuration](configuration.md#connect-ip) for the
 supported template forms and the compatibility boundary.

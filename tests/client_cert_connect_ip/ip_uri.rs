@@ -710,3 +710,292 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
         );
     }
 }
+
+#[test]
+fn connect_ip_oversized_native_datagram_returns_rate_limited_icmp_ptb_over_http3() {
+    use std::net::Ipv6Addr;
+
+    fn make_v4_udp(
+        src: std::net::Ipv4Addr,
+        dst: std::net::Ipv4Addr,
+        df: bool,
+        total_len: usize,
+    ) -> Vec<u8> {
+        let mut pkt = vec![0x42u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&(if df { 0x4000u16 } else { 0 }).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn make_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x24u8; total_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    let dir = TempDir::new("h3-ip-ptb");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.max_datagram_size = 1500;
+    config.ip_proxy.tun_mtu = 1280;
+    config.observability.listen_addr = Some(ephemeral_addr());
+    let v4_net: ipnet::Ipv4Net = config.ip_proxy.ipv4_pool.parse().unwrap();
+    let v6_net: ipnet::Ipv6Net = config.ip_proxy.ipv6_pool.parse().unwrap();
+    let gw_v4 = std::net::Ipv4Addr::from(u32::from(v4_net.network()) | 1);
+    let gw_v6 = Ipv6Addr::from(u128::from(v6_net.network()) | 1);
+
+    let server = spawn_server_with_observability(config);
+    let mut client = Client::connect_anonymous_with_mtu(server.addr(), 1500).unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
+    client.init_h3().unwrap();
+    let stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let frames = client.capsules(stream, 2, Duration::from_secs(5));
+    let CapsuleFrame::AddressAssign(assigned) = &frames[0] else {
+        panic!("expected ADDRESS_ASSIGN");
+    };
+    let client_v4 = assigned
+        .iter()
+        .find_map(|entry| match entry.ip {
+            IpAddress::V4(ip) => Some(ip),
+            IpAddress::V6(_) => None,
+        })
+        .unwrap();
+    let client_v6 = assigned
+        .iter()
+        .find_map(|entry| match entry.ip {
+            IpAddress::V6(ip) => Some(ip),
+            IpAddress::V4(_) => None,
+        })
+        .unwrap();
+
+    let header = masque::datagram::DatagramHeader::new(stream).unwrap();
+    let remote_v4 = std::net::Ipv4Addr::new(198, 51, 100, 20);
+    let remote_v6: Ipv6Addr = "2001:db8::20".parse().unwrap();
+
+    let mut icmp4_err_pkt = make_v4_udp(client_v4, remote_v4, true, 1350);
+    icmp4_err_pkt[9] = 1;
+    icmp4_err_pkt[20] = 3;
+
+    let mut icmp6_err_pkt = make_v6_udp(client_v6, remote_v6, 1350);
+    icmp6_err_pkt[6] = 58;
+    icmp6_err_pkt[40] = 2;
+
+    for bad in [
+        make_v4_udp(
+            std::net::Ipv4Addr::new(198, 51, 100, 99),
+            remote_v4,
+            true,
+            1350,
+        ),
+        make_v4_udp(client_v4, std::net::Ipv4Addr::new(127, 0, 0, 1), true, 1350),
+        make_v6_udp(client_v6, "::1".parse().unwrap(), 1350),
+        make_v4_udp(client_v4, remote_v4, false, 1350),
+        icmp4_err_pkt,
+        icmp6_err_pkt,
+    ] {
+        client.quic.dgram_send(&header.encode(&bad)).unwrap();
+    }
+    client.drive().unwrap();
+
+    let valid_v4 = make_v4_udp(client_v4, remote_v4, true, 1350);
+    let valid_v6 = make_v6_udp(client_v6, remote_v6, 1350);
+    client.quic.dgram_send(&header.encode(&valid_v4)).unwrap();
+    client.quic.dgram_send(&header.encode(&valid_v6)).unwrap();
+    for _ in 0..10 {
+        client.quic.dgram_send(&header.encode(&valid_v4)).unwrap();
+    }
+
+    let mut dgram_buf = [0u8; 2048];
+    let mut ptbs = Vec::new();
+    let start = std::time::Instant::now();
+    let mut last_recv = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(3)
+        && (ptbs.len() < 8 || last_recv.elapsed() < Duration::from_millis(120))
+    {
+        client.drive().unwrap();
+        while let Ok(len) = client.quic.dgram_recv(&mut dgram_buf) {
+            let wire = &dgram_buf[..len];
+            if let Ok((sid, hlen)) = masque::datagram::decode_stream_id(wire)
+                && sid == stream
+                && let Ok((0, clen)) = masque_wire::varint::decode(&wire[hlen..])
+            {
+                ptbs.push(wire[hlen + clen..].to_vec());
+                last_recv = std::time::Instant::now();
+            }
+        }
+    }
+    assert_eq!(ptbs.len(), 8);
+
+    let ptb4 = ptbs
+        .iter()
+        .find(|p| (p[0] >> 4) == 4)
+        .expect("missing HTTP/3 ICMPv4 Frag Needed");
+    assert_eq!(masque::icmp::internet_checksum(&[&ptb4[..20]]), 0);
+    assert_eq!(masque::icmp::internet_checksum(&[&ptb4[20..]]), 0);
+    assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1280);
+    assert_eq!(ptb4[12..16], gw_v4.octets());
+
+    let ptb6 = ptbs
+        .iter()
+        .find(|p| (p[0] >> 4) == 6)
+        .expect("missing HTTP/3 ICMPv6 PTB");
+    let upper_len = ((ptb6.len() - 40) as u32).to_be_bytes();
+    assert_eq!(
+        masque::icmp::internet_checksum(&[&ptb6[8..40], &upper_len, &[0, 0, 0, 58], &ptb6[40..]]),
+        0
+    );
+    assert_eq!(
+        u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
+        1280
+    );
+    assert_eq!(ptb6[8..24], gw_v6.octets());
+
+    let rendered = support::scrape_metrics(server.observability().unwrap());
+    assert!(
+        rendered.contains("reason=\"ip_tun_oversize\"} 15\n"),
+        "expected 15 valid oversized egress packets:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("masque_ip_icmp_ptb_sent_total")
+            && rendered.contains("direction=\"to_client\"} 8\n"),
+        "expected 8 burst-capped PTBs:\n{rendered}"
+    );
+}
+
+#[test]
+fn dplpmtud_configuration_and_migration_revalidation_over_http3() {
+    let dir = TempDir::new("h3-dplpmtud-migrate");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.discover_pmtu = true;
+    config.quic.pmtud_max_probes = 2;
+    config.quic.max_datagram_size = 1450;
+    config.observability.listen_addr = Some(ephemeral_addr());
+
+    let server = spawn_server_with_observability(config);
+    let mut client = Client::connect_anonymous_with_mtu(server.addr(), 1450).unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
+    client.init_h3().unwrap();
+
+    let first_stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(first_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let _ = client.capsules(first_stream, 2, Duration::from_secs(5));
+
+    let obs_addr = server.observability().unwrap();
+    let path_event_count = |event: &str| -> u64 {
+        let needle = format!("event=\"{event}\"");
+        support::scrape_metrics(obs_addr)
+            .lines()
+            .filter(|line| {
+                line.starts_with("masque_quic_path_events_total{") && line.contains(&needle)
+            })
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    };
+
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while path_event_count("pmtu_updated") < 1 && std::time::Instant::now() < poll_deadline {
+        client.drive().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pmtu_before = path_event_count("pmtu_updated");
+    assert!(
+        pmtu_before >= 1,
+        "expected initial pmtu_updated event before migration:\n{}",
+        support::scrape_metrics(obs_addr)
+    );
+
+    let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    replacement.connect(server.addr()).unwrap();
+    replacement
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let old_sock = client
+        .migrate_to_socket(replacement, Duration::from_secs(5))
+        .unwrap();
+
+    let later_stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(later_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let mig1_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while path_event_count("peer_migrated") < 1 && std::time::Instant::now() < mig1_deadline {
+        client.drive().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        path_event_count("peer_migrated") >= 1,
+        "expected first peer_migrated path event:\n{}",
+        support::scrape_metrics(obs_addr)
+    );
+
+    // Returning to the original validated 4-tuple exercises server PMTU revalidation on an active PMTUD path.
+    let _alt_sock = client
+        .migrate_to_socket(old_sock, Duration::from_secs(5))
+        .unwrap();
+    let return_stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(return_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+
+    let mig2_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (path_event_count("peer_migrated") < 2
+        || path_event_count("pmtu_updated") < pmtu_before + 2)
+        && std::time::Instant::now() < mig2_deadline
+    {
+        client.drive().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!client.quic.is_closed());
+
+    let rendered = support::scrape_metrics(obs_addr);
+    assert!(
+        path_event_count("peer_migrated") >= 2,
+        "expected at least 2 peer_migrated events:\n{rendered}"
+    );
+    assert!(
+        path_event_count("pmtu_updated") >= pmtu_before + 2,
+        "expected PMTU revalidation reset and re-probe events (before={pmtu_before}):\n{rendered}"
+    );
+}

@@ -298,7 +298,14 @@ impl Client {
     /// Connect without a client certificate, the way a standards-compliant
     /// MASQUE client that authenticates with `Proxy-Authorization` does.
     fn connect_anonymous(peer: SocketAddr) -> anyhow::Result<Self> {
-        Self::connect_with(peer, None)
+        Self::connect_with_mtu(peer, None, MAX_DATAGRAM_SIZE)
+    }
+
+    fn connect_anonymous_with_mtu(
+        peer: SocketAddr,
+        max_udp_payload: usize,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_mtu(peer, None, max_udp_payload)
     }
 
     #[cfg(target_os = "linux")]
@@ -312,7 +319,25 @@ impl Client {
     }
 
     fn connect_with(peer: SocketAddr, identity: Option<(&Path, &Path)>) -> anyhow::Result<Self> {
-        Self::connect_with_session(peer, identity, None, false)
+        Self::connect_with_mtu(peer, identity, MAX_DATAGRAM_SIZE)
+    }
+
+    fn connect_with_mtu(
+        peer: SocketAddr,
+        identity: Option<(&Path, &Path)>,
+        max_udp_payload: usize,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_windows_and_mtu(
+            peer,
+            identity,
+            None,
+            false,
+            "127.0.0.1".parse().unwrap(),
+            true,
+            262_144,
+            1_048_576,
+            max_udp_payload,
+        )
     }
 
     /// Build a resuming client that is willing to send Early Data if the
@@ -382,6 +407,31 @@ impl Client {
         stream_window: u64,
         connection_window: u64,
     ) -> anyhow::Result<Self> {
+        Self::connect_with_windows_and_mtu(
+            peer,
+            identity,
+            session,
+            enable_early_data,
+            source_ip,
+            native_datagrams,
+            stream_window,
+            connection_window,
+            MAX_DATAGRAM_SIZE,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with_windows_and_mtu(
+        peer: SocketAddr,
+        identity: Option<(&Path, &Path)>,
+        session: Option<&[u8]>,
+        enable_early_data: bool,
+        source_ip: std::net::IpAddr,
+        native_datagrams: bool,
+        stream_window: u64,
+        connection_window: u64,
+        max_udp_payload: usize,
+    ) -> anyhow::Result<Self> {
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
         config.verify_peer(false);
         if let Some((cert, key)) = identity {
@@ -390,8 +440,8 @@ impl Client {
         }
         config.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
         config.set_max_idle_timeout(10_000);
-        config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
-        config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
+        config.set_max_recv_udp_payload_size(max_udp_payload);
+        config.set_max_send_udp_payload_size(max_udp_payload);
         config.set_initial_max_data(connection_window);
         config.set_initial_max_stream_data_bidi_local(stream_window);
         config.set_initial_max_stream_data_bidi_remote(262_144);
@@ -444,7 +494,7 @@ impl Client {
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
-        let mut out = [0u8; MAX_DATAGRAM_SIZE];
+        let mut out = [0u8; 2048];
         loop {
             match self.quic.send(&mut out) {
                 Ok((len, _)) => loop {
@@ -522,6 +572,48 @@ impl Client {
     /// connection, then wait for the replacement path to validate.
     fn migrate_source(&mut self, timeout: Duration) -> anyhow::Result<(SocketAddr, SocketAddr)> {
         self.migrate_source_from("127.0.0.1".parse().unwrap(), timeout)
+    }
+
+    fn migrate_to_socket(
+        &mut self,
+        replacement: UdpSocket,
+        timeout: Duration,
+    ) -> anyhow::Result<UdpSocket> {
+        let new_local = replacement.local_addr()?;
+        let peer = self.socket.peer_addr()?;
+        let returning = self.quic.is_path_validated(new_local, peer) == Ok(true);
+        if !returning {
+            self.publish_spare_connection_id()?;
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.quic.migrate_source(new_local) {
+                Ok(_) => {
+                    if !returning {
+                        self.quic.probe_path(new_local, peer)?;
+                    }
+                    self.quic.send_ack_eliciting()?;
+                    break;
+                }
+                Err(quiche::Error::OutOfIdentifiers) if Instant::now() < deadline => {
+                    self.drive()?;
+                }
+                Err(error) => anyhow::bail!("cannot start QUIC migration: {error}"),
+            }
+        }
+
+        let previous = std::mem::replace(&mut self.socket, replacement);
+        while Instant::now() < deadline {
+            self.drive()?;
+            if self.quic.is_path_validated(new_local, peer) == Ok(true) {
+                return Ok(previous);
+            }
+            if self.quic.is_closed() {
+                anyhow::bail!("connection closed during migration");
+            }
+        }
+        anyhow::bail!("replacement QUIC path did not validate within {timeout:?}")
     }
 
     fn migrate_source_from(

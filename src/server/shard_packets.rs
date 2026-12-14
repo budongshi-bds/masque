@@ -131,7 +131,11 @@ impl Shard {
     /// `PeerMigrated` is emitted by quiche only after PATH_RESPONSE validated
     /// the replacement path, so it is the first safe point to move IP-based
     /// resource accounting.
-    fn handle_path_events(metrics: &ShardMetrics, client: &mut ClientConnection) -> bool {
+    fn handle_path_events(
+        metrics: &ShardMetrics,
+        client: &mut ClientConnection,
+        discover_pmtu: bool,
+    ) -> bool {
         while let Some(event) = client.quic.path_event_next() {
             metrics.record_quic_path_event(&event);
             match event {
@@ -148,6 +152,12 @@ impl Shard {
                             b"migration source limit",
                         );
                         return false;
+                    }
+                    if crate::tunnel::ip_mtu::should_revalidate_pmtu_on_migration(
+                        discover_pmtu,
+                        true,
+                    ) {
+                        client.quic.revalidate_pmtu();
                     }
                     info!(connection_index = client.index, "QUIC peer path migrated");
                 }
@@ -565,7 +575,7 @@ impl Shard {
         }
         client.peer_packets_received = true;
 
-        if !Self::handle_path_events(&self.metrics, client) {
+        if !Self::handle_path_events(&self.metrics, client, self.config.quic.discover_pmtu) {
             return;
         }
         Self::sync_connection_ids(
@@ -1033,5 +1043,227 @@ mod cid_tests {
         remove_connection_routes(&mut routes, &mut local, &published);
         assert!(routes.is_empty());
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn handle_path_events_revalidates_pmtu_only_when_discover_pmtu_and_admission_allow() {
+        let dir = crate::test_support::TempDir::new("shard-pmtu-migrate");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer1: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let peer2_same_ip: std::net::SocketAddr = "192.0.2.10:40001".parse().unwrap();
+        let peer2_other_ip: std::net::SocketAddr = "192.0.2.11:40001".parse().unwrap();
+
+        let make_pair = |initial_peer: std::net::SocketAddr,
+                         alt_peer: std::net::SocketAddr,
+                         max_per_ip: usize,
+                         occupy_initial: bool| {
+            let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            server_cfg
+                .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .load_priv_key_from_pem_file(key.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            server_cfg.set_max_recv_udp_payload_size(1450);
+            server_cfg.set_max_send_udp_payload_size(1450);
+            server_cfg.set_active_connection_id_limit(2);
+            server_cfg.discover_pmtu(true);
+            server_cfg.set_pmtud_max_probes(2);
+            server_cfg.set_initial_max_data(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            server_cfg.set_initial_max_stream_data_uni(1_000_000);
+            server_cfg.set_initial_max_streams_bidi(16);
+            server_cfg.set_initial_max_streams_uni(16);
+
+            let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            client_cfg.verify_peer(false);
+            client_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            client_cfg.set_max_recv_udp_payload_size(1450);
+            client_cfg.set_max_send_udp_payload_size(1450);
+            client_cfg.set_active_connection_id_limit(2);
+            client_cfg.set_initial_max_data(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            client_cfg.set_initial_max_stream_data_uni(1_000_000);
+            client_cfg.set_initial_max_streams_bidi(16);
+            client_cfg.set_initial_max_streams_uni(16);
+
+            let scid = [0x11; CONN_ID_LEN];
+            let c_scid = [0x22; CONN_ID_LEN];
+            let mut server = quiche::accept_with_buf_factory(
+                &quiche::ConnectionId::from_ref(&scid),
+                None,
+                server_addr,
+                initial_peer,
+                &mut server_cfg,
+            )
+            .unwrap();
+            let mut client = quiche::connect(
+                Some("localhost"),
+                &quiche::ConnectionId::from_ref(&c_scid),
+                initial_peer,
+                server_addr,
+                &mut client_cfg,
+            )
+            .unwrap();
+
+            let mut buf = vec![0u8; 2048];
+            let exchange = |client: &mut quiche::Connection,
+                            server: &mut crate::connection::ServerQuic,
+                            drive_pmtu_timeout: bool,
+                            buf: &mut [u8]| {
+                for _ in 0..16 {
+                    let mut progressed = false;
+                    while let Ok((len, send_info)) = client.send(buf) {
+                        progressed = true;
+                        let _ = server.recv(
+                            &mut buf[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                    while let Ok((len, send_info)) = server.send(buf) {
+                        progressed = true;
+                        let _ = client.recv(
+                            &mut buf[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                    if !progressed {
+                        if drive_pmtu_timeout && server.pmtu().is_none() {
+                            let Some(delay) = [client.timeout(), server.timeout()]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                            else {
+                                break;
+                            };
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay.min(std::time::Duration::from_millis(50)));
+                            }
+                            client.on_timeout();
+                            server.on_timeout();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            };
+
+            exchange(&mut client, &mut server, true, &mut buf);
+            assert!(client.is_established() && server.is_established());
+            assert_eq!(server.pmtu(), Some(1450));
+
+            let spare_s = [0x55; CONN_ID_LEN];
+            let spare_c = [0x66; CONN_ID_LEN];
+            server
+                .new_scid(&quiche::ConnectionId::from_ref(&spare_s), 1, false)
+                .unwrap();
+            client
+                .new_scid(&quiche::ConnectionId::from_ref(&spare_c), 2, false)
+                .unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+
+            // Migrate to `alt_peer`, confirm activation, and clear prior path events.
+            client.migrate_source(alt_peer).unwrap();
+            client.stream_send(0, b"to-alt", false).unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+            assert!(
+                server
+                    .path_stats()
+                    .any(|p| p.active && p.peer_addr == alt_peer),
+                "server should activate alt_peer"
+            );
+            while server.path_event_next().is_some() {}
+
+            // Migrate back to `initial_peer`, whose cached Pmtud state has `Some(1450)`.
+            client.migrate_source(initial_peer).unwrap();
+            client.stream_send(4, b"back-initial", true).unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+            assert!(
+                server
+                    .path_stats()
+                    .any(|p| p.active && p.peer_addr == initial_peer),
+                "server should reactivate initial_peer"
+            );
+            assert_eq!(server.pmtu(), Some(1450));
+
+            let metrics_reg = Metrics::new(true);
+            let shard_metrics = metrics_reg
+                .register_listener(server_addr, "http3", "none", 1, false, false)
+                .remove(0);
+            let limiter = SourceAdmissionLimiter::new(max_per_ip);
+            let permit = limiter.try_acquire(alt_peer.ip()).unwrap();
+            let occupied = occupy_initial.then(|| limiter.try_acquire(initial_peer.ip()).unwrap());
+            let conn = ClientConnection::new(
+                server,
+                0,
+                Arc::clone(&shard_metrics),
+                permit,
+                scid,
+                ResolverBudget::default().connection(),
+            );
+            (conn, metrics_reg, shard_metrics, occupied)
+        };
+
+        // Case 1: discover_pmtu = true & admission accepts -> revalidates PMTU (clears cached pmtu).
+        let (mut conn_enabled, metrics_reg_enabled, metrics_enabled, _hold1) =
+            make_pair(peer1, peer2_same_ip, 4, false);
+        assert!(Shard::handle_path_events(
+            &metrics_enabled,
+            &mut conn_enabled,
+            true
+        ));
+        assert!(conn_enabled.quic.pmtu().is_none());
+        assert!(
+            metrics_reg_enabled
+                .render()
+                .contains("event=\"pmtu_updated\"} 1")
+        );
+
+        // Case 2: handle_path_events called with discover_pmtu = false -> does NOT revalidate.
+        let (mut conn_disabled, metrics_reg_disabled, metrics_disabled, _hold2) =
+            make_pair(peer1, peer2_same_ip, 4, false);
+        assert!(Shard::handle_path_events(
+            &metrics_disabled,
+            &mut conn_disabled,
+            false
+        ));
+        assert_eq!(conn_disabled.quic.pmtu(), Some(1450));
+        assert!(
+            !metrics_reg_disabled
+                .render()
+                .contains("event=\"pmtu_updated\"} 1")
+        );
+
+        // Case 3: cross-IP migration rejected at source limit -> closes without revalidating.
+        let (mut conn_limited, metrics_reg_limited, metrics_limited, _hold3) =
+            make_pair(peer2_other_ip, peer1, 1, true);
+        assert!(!Shard::handle_path_events(
+            &metrics_limited,
+            &mut conn_limited,
+            true
+        ));
+        assert_eq!(conn_limited.quic.pmtu(), Some(1450));
+        assert_eq!(
+            conn_limited.quic.local_error().map(|err| err.error_code),
+            Some(MIGRATION_SOURCE_LIMIT_ERROR)
+        );
+        assert!(metrics_reg_limited.render().contains(
+            "masque_quic_path_migrations_rejected_total{listener=\"127.0.0.1:8443\",transport=\"http3\",auth=\"none\",reason=\"source_limit\"} 1"
+        ));
     }
 }

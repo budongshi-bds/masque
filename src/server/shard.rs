@@ -372,6 +372,7 @@ impl Shard {
             self.dirty.end_round();
             serviced.clear();
             stateless_batch.clear();
+            tun_send.clear();
             for batch in &mut forward_batches {
                 debug_assert!(batch.packets.is_empty());
                 debug_assert_eq!(batch.bytes, 0);
@@ -534,7 +535,7 @@ impl Shard {
                 }
                 Event::TcpRelay(None) => {}
                 Event::TunPacket(Ok(segments)) => {
-                    self.dispatch_tun_batch(&tun_recv, segments, &mut tun_batches);
+                    self.dispatch_tun_batch(&tun_recv, segments, &mut tun_batches, &mut tun_send);
                 }
                 Event::TunPacket(Err(e)) => {
                     error!(%e, "TUN recv error");
@@ -566,7 +567,7 @@ impl Shard {
                 }
                 Event::Forwarded(None) => {}
                 Event::TunInbound(Some(batch)) => {
-                    tun_remainder = self.handle_forwarded_tun(batch);
+                    tun_remainder = self.handle_forwarded_tun(batch, &mut tun_send);
                 }
                 Event::TunInbound(None) => {}
                 Event::AuthDone(Some(outcome)) => {
@@ -1046,6 +1047,7 @@ impl Shard {
             self.dirty.end_round();
             serviced.clear();
             stateless_batch.clear();
+            tun_send.clear();
             for batch in &mut forward_batches {
                 debug_assert!(batch.packets.is_empty());
                 debug_assert_eq!(batch.bytes, 0);
@@ -1241,7 +1243,7 @@ impl Shard {
                         .or_else(|| self.tun_rx.try_recv().ok())
                 {
                     debug_assert!(pending.tun_inbound.is_none());
-                    tun_remainder = self.handle_forwarded_tun(batch);
+                    tun_remainder = self.handle_forwarded_tun(batch, &mut tun_send);
                 }
                 for _ in 0..16 {
                     let Some(result) = pending

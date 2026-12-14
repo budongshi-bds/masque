@@ -42,6 +42,7 @@ pub(super) fn flush_tun_send_nonblocking(
     record_tun_write_outcome(tun.try_send_batch(tun_send), metrics);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_validated_ip_to_tun(
     shared: &Shared,
     metrics: &ShardMetrics,
@@ -49,8 +50,11 @@ fn stage_validated_ip_to_tun(
     payload: &[u8],
     stream_id: u64,
     now: Instant,
+    tun_mtu: usize,
+    native_datagrams: bool,
+    dgram_max_writable_len: Option<usize>,
     tun_send: &mut TunSendBatch,
-) {
+) -> Option<(Vec<u8>, datagram::DatagramHeader)> {
     if !super::tun_dispatch::validate_client_ip_packet(
         payload,
         &tunnel.assigned_addrs,
@@ -59,7 +63,24 @@ fn stage_validated_ip_to_tun(
         stream_id,
         "http3",
     ) {
-        return;
+        return None;
+    }
+    if payload.len() > tun_mtu {
+        metrics.record_ip_tun_oversize(1);
+        let max_reply_len = if native_datagrams {
+            crate::tunnel::ip_mtu::effective_h3_ip_mtu(dgram_max_writable_len, tunnel.header.len())
+                .unwrap_or(0)
+        } else {
+            tun_mtu
+        };
+        if let Ok(ptb) =
+            crate::icmp::build_packet_too_big(payload, tun_mtu, max_reply_len, shared.tun_gateways)
+            && tunnel.egress_ptb_limiter.try_take(now)
+        {
+            tunnel.last_activity = now;
+            return Some((ptb, tunnel.header));
+        }
+        return None;
     }
     tunnel.last_activity = now;
     if let Some(tun) = &shared.tun {
@@ -67,6 +88,26 @@ fn stage_validated_ip_to_tun(
             flush_tun_send_nonblocking(tun, tun_send, metrics);
         }
         tun_send.push(payload);
+    }
+    None
+}
+
+fn send_client_ip_ptb(
+    client: &mut ClientConnection,
+    metrics: &ShardMetrics,
+    stream_id: u64,
+    header: &datagram::DatagramHeader,
+    ptb: &[u8],
+) {
+    if client.native_datagrams() {
+        if client.quic.is_dgram_send_queue_full() {
+            return;
+        }
+        if client.quic.dgram_send_buf(header.encode_bytes(ptb)).is_ok() {
+            metrics.record_icmp_ptb_to_client(1);
+        }
+    } else if client.queue_datagram_capsule(stream_id, ptb) {
+        metrics.record_icmp_ptb_to_client(1);
     }
 }
 
@@ -147,6 +188,11 @@ impl Shard {
             }
 
             let now = Instant::now();
+            let tun_mtu = self.config.ip_proxy.tun_mtu;
+            let native_datagrams = client.native_datagrams();
+            let dgram_max_writable = native_datagrams
+                .then(|| client.quic.dgram_max_writable_len())
+                .flatten();
             staged_udp_tunnels.clear();
 
             loop {
@@ -231,17 +277,25 @@ impl Shard {
                             continue;
                         }
                         NativeDatagramRoute::Ip(row_index) => {
-                            let payload = &wire[payload_offset..];
-                            let tunnel = client.streams.ip_at_mut(row_index);
-                            stage_validated_ip_to_tun(
-                                &self.shared,
-                                &self.metrics,
-                                tunnel,
-                                payload,
-                                stream_id,
-                                now,
-                                tun_send,
-                            );
+                            let ptb_reply = {
+                                let payload = &wire[payload_offset..];
+                                let tunnel = client.streams.ip_at_mut(row_index);
+                                stage_validated_ip_to_tun(
+                                    &self.shared,
+                                    &self.metrics,
+                                    tunnel,
+                                    payload,
+                                    stream_id,
+                                    now,
+                                    tun_mtu,
+                                    native_datagrams,
+                                    dgram_max_writable,
+                                    tun_send,
+                                )
+                            };
+                            if let Some((ptb, header)) = ptb_reply {
+                                send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                            }
                             continue;
                         }
                         NativeDatagramRoute::Pending => {}
@@ -269,19 +323,30 @@ impl Shard {
                         continue;
                     }
 
-                    let payload = &wire[payload_offset..];
-
                     // Check IP tunnels — validate source and destination before TUN.
-                    if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                        stage_validated_ip_to_tun(
-                            &self.shared,
-                            &self.metrics,
-                            tunnel,
-                            payload,
-                            stream_id,
-                            now,
-                            tun_send,
-                        );
+                    let ptb_reply = {
+                        let payload = &wire[payload_offset..];
+                        if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
+                            Some(stage_validated_ip_to_tun(
+                                &self.shared,
+                                &self.metrics,
+                                tunnel,
+                                payload,
+                                stream_id,
+                                now,
+                                tun_mtu,
+                                native_datagrams,
+                                dgram_max_writable,
+                                tun_send,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ptb_reply) = ptb_reply {
+                        if let Some((ptb, header)) = ptb_reply {
+                            send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                        }
                         continue;
                     }
                 }
@@ -356,6 +421,11 @@ impl Shard {
             }
 
             let now = Instant::now();
+            let tun_mtu = self.config.ip_proxy.tun_mtu;
+            let native_datagrams = client.native_datagrams();
+            let dgram_max_writable = native_datagrams
+                .then(|| client.quic.dgram_max_writable_len())
+                .flatten();
             staged_udp_tunnels.clear();
 
             loop {
@@ -444,17 +514,25 @@ impl Shard {
                             continue;
                         }
                         NativeDatagramRoute::Ip(row_index) => {
-                            let payload = &wire[payload_offset..];
-                            let tunnel = client.streams.ip_at_mut(row_index);
-                            stage_validated_ip_to_tun(
-                                &self.shared,
-                                &self.metrics,
-                                tunnel,
-                                payload,
-                                stream_id,
-                                now,
-                                tun_send,
-                            );
+                            let ptb_reply = {
+                                let payload = &wire[payload_offset..];
+                                let tunnel = client.streams.ip_at_mut(row_index);
+                                stage_validated_ip_to_tun(
+                                    &self.shared,
+                                    &self.metrics,
+                                    tunnel,
+                                    payload,
+                                    stream_id,
+                                    now,
+                                    tun_mtu,
+                                    native_datagrams,
+                                    dgram_max_writable,
+                                    tun_send,
+                                )
+                            };
+                            if let Some((ptb, header)) = ptb_reply {
+                                send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                            }
                             continue;
                         }
                         NativeDatagramRoute::Pending => {}
@@ -483,17 +561,29 @@ impl Shard {
                         continue;
                     }
 
-                    let payload = &wire[payload_offset..];
-                    if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
-                        stage_validated_ip_to_tun(
-                            &self.shared,
-                            &self.metrics,
-                            tunnel,
-                            payload,
-                            stream_id,
-                            now,
-                            tun_send,
-                        );
+                    let ptb_reply = {
+                        let payload = &wire[payload_offset..];
+                        if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&stream_id) {
+                            Some(stage_validated_ip_to_tun(
+                                &self.shared,
+                                &self.metrics,
+                                tunnel,
+                                payload,
+                                stream_id,
+                                now,
+                                tun_mtu,
+                                native_datagrams,
+                                dgram_max_writable,
+                                tun_send,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ptb_reply) = ptb_reply {
+                        if let Some((ptb, header)) = ptb_reply {
+                            send_client_ip_ptb(client, &self.metrics, stream_id, &header, &ptb);
+                        }
                         continue;
                     }
                 }
@@ -654,6 +744,7 @@ impl Shard {
         batch: &TunRecvBatch,
         segments: usize,
         pending: &mut [PendingTunBatch],
+        tun_send: &mut TunSendBatch,
     ) {
         let now = Instant::now();
         for (index, target) in self
@@ -667,7 +758,7 @@ impl Shard {
             };
             match target {
                 RouteTarget::Http3 { owner, shard } if shard == self.index => {
-                    self.relay_local_tun_packet(owner, TunPacket::Local(packet), now);
+                    self.relay_local_tun_packet(owner, TunPacket::Local(packet), now, tun_send);
                 }
                 RouteTarget::Http3 { owner, shard } => stage_forwarded_tun_packet(
                     &self.shared.tun_slots,
@@ -690,13 +781,14 @@ impl Shard {
     pub(super) fn handle_forwarded_tun(
         &mut self,
         mut batch: ForwardedTunBatch,
+        tun_send: &mut TunSendBatch,
     ) -> Option<ForwardedTunBatch> {
         let now = Instant::now();
         let mut remaining = MAX_TUN_RECV_BATCH;
         loop {
             let count = remaining.min(batch.packets.len());
             for (owner, packet) in batch.packets.by_ref().take(count) {
-                self.relay_local_tun_packet(owner, TunPacket::Forwarded(packet), now);
+                self.relay_local_tun_packet(owner, TunPacket::Forwarded(packet), now, tun_send);
             }
             remaining -= count;
             if batch.packets.len() != 0 {
@@ -709,73 +801,149 @@ impl Shard {
         }
     }
 
-    fn relay_local_tun_packet(&mut self, owner: TunnelOwner, pkt: TunPacket<'_>, now: Instant) {
-        let Some(client) = self.connections.get_mut(&owner.conn_id) else {
-            return;
-        };
-
-        if !client.native_datagrams() {
-            if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
-                let Some(payload) = pkt.payload(&tunnel.header) else {
-                    return;
-                };
-                if !super::tun_dispatch::validate_tun_ip_packet(
-                    payload,
-                    &tunnel.assigned_addrs,
-                    &tunnel.ip_policy,
-                    &tunnel.scope,
-                    owner.stream_id,
-                    "http3",
-                ) {
-                    return;
-                }
-                tunnel.last_activity = now;
-                self.dirty.mark(owner.conn_id);
-                if !client.queue_datagram_capsule(owner.stream_id, payload) {
-                    self.metrics.record_datagram_queue_drop(1);
-                }
+    fn relay_local_tun_packet(
+        &mut self,
+        owner: TunnelOwner,
+        pkt: TunPacket<'_>,
+        now: Instant,
+        tun_send: &mut TunSendBatch,
+    ) {
+        if let Some(ptb) = self.relay_local_tun_packet_inner(owner, pkt, now)
+            && let Some(tun) = &self.shared.tun
+        {
+            if tun_send.is_full() {
+                flush_tun_send_nonblocking(tun, tun_send, &self.metrics);
             }
-            return;
-        }
-
-        // Update tunnel activity and send DATAGRAM to client.
-        if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
-            if let Some(payload) = pkt.payload(&tunnel.header)
-                && !super::tun_dispatch::validate_tun_ip_packet(
-                    payload,
-                    &tunnel.assigned_addrs,
-                    &tunnel.ip_policy,
-                    &tunnel.scope,
-                    owner.stream_id,
-                    "http3",
-                )
-            {
-                return;
-            }
-            // Local packets still need framing. Check capacity before allocating.
-            if client.quic.is_dgram_send_queue_full() {
-                self.metrics.record_datagram_queue_drop(1);
-                return;
-            }
-
-            tunnel.last_activity = now;
-            self.dirty.mark(owner.conn_id);
-
-            match client.quic.dgram_send_buf(pkt.into_wire(&tunnel.header)) {
-                Ok(()) => {}
-                Err(quiche::Error::Done) => self.metrics.record_datagram_queue_drop(1),
-                // Oversized, or datagrams disabled — dropping this packet says
-                // nothing about the next one, so keep draining the device.
-                Err(e) => {
-                    debug!(
-                        stream_id = owner.stream_id,
-                        %e,
-                        "dgram_send for TUN packet failed"
-                    );
-                }
-            }
+            tun_send.push(&ptb);
+            self.metrics.record_icmp_ptb_to_tun(1);
         }
     }
+
+    fn relay_local_tun_packet_inner(
+        &mut self,
+        owner: TunnelOwner,
+        pkt: TunPacket<'_>,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        relay_tun_packet_to_connection(
+            &mut self.connections,
+            &mut self.dirty,
+            &self.metrics,
+            self.config.ip_proxy.tun_mtu,
+            self.shared.tun_gateways,
+            owner,
+            pkt,
+            now,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_tun_packet_to_connection(
+    connections: &mut FxHashMap<u64, ClientConnection>,
+    dirty: &mut DirtySet,
+    metrics: &ShardMetrics,
+    tun_mtu: usize,
+    gateways: crate::icmp::GatewayAddresses,
+    owner: TunnelOwner,
+    pkt: TunPacket<'_>,
+    now: Instant,
+) -> Option<Vec<u8>> {
+    let client = connections.get_mut(&owner.conn_id)?;
+
+    if !client.native_datagrams() {
+        let max_inner_mtu = client
+            .capsule_streams
+            .get(&owner.stream_id)
+            .map_or(tun_mtu, |stream| stream.max_payload);
+        let tunnel = client.streams.get_mut::<IpTunnel>(&owner.stream_id)?;
+        let payload = pkt.payload(&tunnel.header)?;
+        if !super::tun_dispatch::validate_tun_ip_packet(
+            payload,
+            &tunnel.assigned_addrs,
+            &tunnel.ip_policy,
+            &tunnel.scope,
+            owner.stream_id,
+            "http3",
+        ) {
+            return None;
+        }
+        if payload.len() > max_inner_mtu {
+            metrics.record_ip_tunnel_oversize(1);
+            if let Ok(ptb) =
+                crate::icmp::build_packet_too_big(payload, max_inner_mtu, tun_mtu, gateways)
+                && tunnel.ingress_ptb_limiter.try_take(now)
+            {
+                tunnel.last_activity = now;
+                return Some(ptb);
+            }
+            return None;
+        }
+        tunnel.last_activity = now;
+        dirty.mark(owner.conn_id);
+        if !client.queue_datagram_capsule(owner.stream_id, payload) {
+            metrics.record_datagram_queue_drop(1);
+        }
+        return None;
+    }
+
+    let header_len = client
+        .streams
+        .get::<IpTunnel>(&owner.stream_id)?
+        .header
+        .len();
+    let writable_mtu = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+        client.quic.dgram_max_writable_len(),
+        header_len,
+    );
+    let queue_full = client.quic.is_dgram_send_queue_full();
+    let wire = {
+        let tunnel = client.streams.get_mut::<IpTunnel>(&owner.stream_id)?;
+        let payload = pkt.payload(&tunnel.header)?;
+        if !super::tun_dispatch::validate_tun_ip_packet(
+            payload,
+            &tunnel.assigned_addrs,
+            &tunnel.ip_policy,
+            &tunnel.scope,
+            owner.stream_id,
+            "http3",
+        ) {
+            return None;
+        }
+        let max_inner_mtu = writable_mtu?;
+        if payload.len() > max_inner_mtu {
+            metrics.record_ip_tunnel_oversize(1);
+            if let Ok(ptb) =
+                crate::icmp::build_packet_too_big(payload, max_inner_mtu, tun_mtu, gateways)
+                && tunnel.ingress_ptb_limiter.try_take(now)
+            {
+                tunnel.last_activity = now;
+                return Some(ptb);
+            }
+            return None;
+        }
+        if queue_full {
+            metrics.record_datagram_queue_drop(1);
+            return None;
+        }
+        tunnel.last_activity = now;
+        pkt.into_wire(&tunnel.header)
+    };
+
+    dirty.mark(owner.conn_id);
+    match client.quic.dgram_send_buf(wire) {
+        Ok(()) => {}
+        Err(quiche::Error::Done) => metrics.record_datagram_queue_drop(1),
+        Err(quiche::Error::BufferTooShort) => metrics.record_ip_tunnel_oversize(1),
+        Err(e) => {
+            debug!(
+                stream_id = owner.stream_id,
+                %e,
+                "dgram_send for TUN packet failed"
+            );
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -894,5 +1062,352 @@ mod tests {
         let after = metrics.render();
         assert!(after.contains("masque_tun_write_backpressure_batches_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\"} 1\n"));
         assert!(after.contains("masque_packets_dropped_total{listener=\"127.0.0.1:10000\",transport=\"http3\",auth=\"none\",reason=\"tun_queue\"} 0\n"));
+    }
+
+    #[test]
+    fn relay_tun_packet_native_datagram_emits_icmp_ptb_respecting_min_v6_mtu_and_rate_limit() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        fn build_v4_udp(src: Ipv4Addr, dst: Ipv4Addr, total_len: usize) -> Vec<u8> {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            pkt[6] = 0x40;
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt
+        }
+
+        fn build_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+            pkt[6] = 17;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&src.octets());
+            pkt[24..40].copy_from_slice(&dst.octets());
+            pkt
+        }
+
+        let dir = crate::test_support::TempDir::new("shard-datagram-ptb");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+
+        let make_native_client = |max_udp_payload: usize| {
+            let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            server_cfg
+                .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .load_priv_key_from_pem_file(key.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            server_cfg.set_max_recv_udp_payload_size(max_udp_payload);
+            server_cfg.set_max_send_udp_payload_size(max_udp_payload);
+            server_cfg.set_initial_max_data(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            server_cfg.set_initial_max_stream_data_uni(1_000_000);
+            server_cfg.set_initial_max_streams_bidi(16);
+            server_cfg.set_initial_max_streams_uni(16);
+            server_cfg.enable_dgram(true, 16, 16);
+
+            let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            client_cfg.verify_peer(false);
+            client_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            client_cfg.set_max_recv_udp_payload_size(max_udp_payload);
+            client_cfg.set_max_send_udp_payload_size(max_udp_payload);
+            client_cfg.set_initial_max_data(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            client_cfg.set_initial_max_stream_data_uni(1_000_000);
+            client_cfg.set_initial_max_streams_bidi(16);
+            client_cfg.set_initial_max_streams_uni(16);
+            client_cfg.enable_dgram(true, 16, 16);
+
+            let scid = [0x33; CONN_ID_LEN];
+            let c_scid = [0x44; CONN_ID_LEN];
+            let mut server = quiche::accept_with_buf_factory(
+                &quiche::ConnectionId::from_ref(&scid),
+                None,
+                server_addr,
+                peer,
+                &mut server_cfg,
+            )
+            .unwrap();
+            let mut client = quiche::connect(
+                Some("localhost"),
+                &quiche::ConnectionId::from_ref(&c_scid),
+                peer,
+                server_addr,
+                &mut client_cfg,
+            )
+            .unwrap();
+
+            let mut buf = vec![0u8; 2048];
+            for _ in 0..8 {
+                while let Ok((len, send_info)) = client.send(&mut buf) {
+                    let _ = server.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+                while let Ok((len, send_info)) = server.send(&mut buf) {
+                    let _ = client.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+                if client.is_established() && server.is_established() {
+                    break;
+                }
+            }
+            let h3_cfg = quiche::h3::Config::new().unwrap();
+            let mut h3_client =
+                quiche::h3::Connection::with_transport(&mut client, &h3_cfg).unwrap();
+            let mut h3_server =
+                quiche::h3::Connection::with_transport(&mut server, &h3_cfg).unwrap();
+            for _ in 0..4 {
+                while let Ok((len, send_info)) = client.send(&mut buf) {
+                    let _ = server.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+                while let Ok((len, send_info)) = server.send(&mut buf) {
+                    let _ = client.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+                let _ = h3_client.poll(&mut client);
+                let _ = h3_server.poll(&mut server);
+            }
+
+            let metrics = Metrics::new(true);
+            let shard_metrics = metrics
+                .register_listener(server_addr, "http3", "none", 1, false, false)
+                .remove(0);
+            let limiter = SourceAdmissionLimiter::new(4);
+            let mut conn = ClientConnection::new(
+                server,
+                1,
+                Arc::clone(&shard_metrics),
+                limiter.try_acquire(peer.ip()).unwrap(),
+                scid,
+                ResolverBudget::default().connection(),
+            );
+            conn.h3 = Some(h3_server);
+            assert!(conn.native_datagrams());
+
+            let mut tunnel = IpTunnel::new_with_policy(
+                0,
+                crate::tunnel::ip_scope::ConnectIpScope::unscoped(),
+                crate::server::TargetPolicy::new(
+                    &["0.0.0.0/0".into(), "::/0".into()],
+                    &["127.0.0.0/8".into(), "::1/128".into()],
+                )
+                .unwrap(),
+            );
+            tunnel.assigned_addrs = vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V6("fd00::2".parse().unwrap()),
+            ];
+            conn.streams.insert(0, tunnel);
+
+            let mut connections = FxHashMap::default();
+            connections.insert(1, conn);
+            (connections, metrics, shard_metrics)
+        };
+
+        let gateways = crate::icmp::GatewayAddresses {
+            ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ipv6: Some("fd00::1".parse().unwrap()),
+        };
+        let owner = TunnelOwner {
+            conn_id: 1,
+            stream_id: 0,
+        };
+        let mut dirty = DirtySet::default();
+        let now = Instant::now();
+
+        // 1. max_udp_payload = 1350 -> effective_h3_ip_mtu >= 1280 -> both IPv4 & IPv6 emit PTB.
+        let (mut connections, metrics, shard_metrics) = make_native_client(1350);
+        let max_inner = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+            connections[&1].quic.dgram_max_writable_len(),
+            connections[&1]
+                .streams
+                .get::<IpTunnel>(&0)
+                .unwrap()
+                .header
+                .len(),
+        )
+        .unwrap();
+        assert!((1280..1350).contains(&max_inner));
+
+        let denied = build_v4_udp(
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            max_inner + 40,
+        );
+        assert!(
+            relay_tun_packet_to_connection(
+                &mut connections,
+                &mut dirty,
+                &shard_metrics,
+                1500,
+                gateways,
+                owner,
+                TunPacket::Local(&denied),
+                now,
+            )
+            .is_none()
+        );
+        assert!(
+            metrics
+                .render()
+                .contains("reason=\"ip_tunnel_oversize\"} 0\n")
+        );
+
+        let v4_big = build_v4_udp(
+            Ipv4Addr::new(198, 51, 100, 9),
+            Ipv4Addr::new(10, 0, 0, 2),
+            max_inner + 40,
+        );
+        let ptb4 = relay_tun_packet_to_connection(
+            &mut connections,
+            &mut dirty,
+            &shard_metrics,
+            1500,
+            gateways,
+            owner,
+            TunPacket::Local(&v4_big),
+            now,
+        )
+        .expect("IPv4 oversize must synthesize ICMP Frag Needed");
+        assert_eq!(ptb4[20], crate::icmp::ICMPV4_TYPE_DEST_UNREACHABLE);
+        assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), max_inner as u16);
+
+        let v6_big = build_v6_udp(
+            "2001:db8::9".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            max_inner + 40,
+        );
+        let ptb6 = relay_tun_packet_to_connection(
+            &mut connections,
+            &mut dirty,
+            &shard_metrics,
+            1500,
+            gateways,
+            owner,
+            TunPacket::Local(&v6_big),
+            now,
+        )
+        .expect("IPv6 oversize with MTU >= 1280 must synthesize ICMPv6 PTB");
+        assert_eq!(ptb6[40], crate::icmp::ICMPV6_TYPE_PACKET_TOO_BIG);
+        assert_eq!(
+            u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
+            max_inner as u32
+        );
+
+        // Exhaust burst (remaining 6 of 8 tokens), then 9th hits limiter.
+        for _ in 0..6 {
+            assert!(
+                relay_tun_packet_to_connection(
+                    &mut connections,
+                    &mut dirty,
+                    &shard_metrics,
+                    1500,
+                    gateways,
+                    owner,
+                    TunPacket::Local(&v4_big),
+                    now,
+                )
+                .is_some()
+            );
+        }
+        assert!(
+            relay_tun_packet_to_connection(
+                &mut connections,
+                &mut dirty,
+                &shard_metrics,
+                1500,
+                gateways,
+                owner,
+                TunPacket::Local(&v4_big),
+                now,
+            )
+            .is_none()
+        );
+
+        // 2. max_udp_payload = 1200 -> max_inner < 1280: IPv4 PTB succeeds, IPv6 PTB suppressed.
+        let (mut narrow_conns, _, narrow_metrics) = make_native_client(1200);
+        let narrow_inner = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+            narrow_conns[&1].quic.dgram_max_writable_len(),
+            narrow_conns[&1]
+                .streams
+                .get::<IpTunnel>(&0)
+                .unwrap()
+                .header
+                .len(),
+        )
+        .unwrap();
+        assert!(narrow_inner < 1280);
+        let narrow_v6 = build_v6_udp(
+            "2001:db8::9".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            1280,
+        );
+        assert!(
+            relay_tun_packet_to_connection(
+                &mut narrow_conns,
+                &mut dirty,
+                &narrow_metrics,
+                1280,
+                gateways,
+                owner,
+                TunPacket::Local(&narrow_v6),
+                now,
+            )
+            .is_none()
+        );
+        let narrow_v4 = build_v4_udp(
+            Ipv4Addr::new(198, 51, 100, 9),
+            Ipv4Addr::new(10, 0, 0, 2),
+            narrow_inner + 40,
+        );
+        assert!(
+            relay_tun_packet_to_connection(
+                &mut narrow_conns,
+                &mut dirty,
+                &narrow_metrics,
+                1280,
+                gateways,
+                owner,
+                TunPacket::Local(&narrow_v4),
+                now,
+            )
+            .is_some()
+        );
     }
 }

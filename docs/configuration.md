@@ -862,6 +862,7 @@ max_stream_window = 16777216
 dgram_recv_queue_len = 2048
 dgram_send_queue_len = 2048
 discover_pmtu = false
+pmtud_max_probes = 3
 retry_mode = "adaptive"
 retry_connection_threshold = 64
 retry_token_ttl_secs = 30
@@ -877,7 +878,12 @@ Important relationships:
 - Both `dgram_*_queue_len` values must be `1..4096`; queue depth is measured in
   whole datagrams, so increasing it raises per-connection memory directly.
 - Path-MTU discovery cannot probe beyond `max_datagram_size`; raising only
-  `discover_pmtu` has no benefit.
+  `discover_pmtu` has no benefit. `pmtud_max_probes` (`1..=10`, default `3`)
+  controls consecutive probe failures per candidate size per RFC 8899 §5.1.2,
+  and an accepted `PeerMigrated` path change revalidates the active path's
+  PMTU when `discover_pmtu = true` (resetting cached PMTU state on paths with
+  active PMTUD state, such as returning to a previously probed path, while
+  newly created server paths in quiche 0.30 start without per-path PMTUD state).
 - `quic.max_datagram_size` remains the default for every HTTP/3 listener. An
   individual listener may override it in its own block:
 

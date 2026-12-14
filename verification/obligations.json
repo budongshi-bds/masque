@@ -1019,6 +1019,43 @@
         "verification/models/limits.smt2"
       ],
       "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), quota_admit_step/quota_release_step bounds, and shared_account_cap_consistent symmetry/transitivity; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners) and immediate auth-reload Dekker wakeup synchronization; Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
+    },
+    {
+      "id": "ip.mtu.ptb-and-dplpmtud",
+      "source": "RFC 9484 §4 / §7.2.1, RFC 4443 §3.2, RFC 1812 §4.3.2.7, and RFC 8899 §5.1.2",
+      "strength": "MUST",
+      "role": "IP proxy and QUIC transport",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A CONNECT-IP packet exceeds the outgoing TUN or QUIC/HTTP2 tunnel MTU, or a peer QUIC migration completes while DPLPMTUD is enabled.",
+      "outcome": "Validate packet integrity, source lease, policy, and scope before MTU checks; drop oversized packets without resetting tunnels; synthesize checksummed ICMPv4 Fragmentation Needed (Type 3 Code 4, DF=1, Next-Hop MTU >= 68, <= 576B) or ICMPv6 Packet Too Big (Type 2 Code 0, MTU >= 1280, <= 1280B) back toward allowed peers under a per-tunnel per-direction token bucket while suppressing ICMP error loops and non-initial fragments; validate quic.pmtud_max_probes in 1..=10 and revalidate PMTU on accepted PeerMigrated transitions when discover_pmtu is enabled.",
+      "owner": "IP proxy",
+      "implementation": "crates/masque-wire/src/icmp.rs",
+      "tests": [
+        "internet_checksum_matches_across_arbitrary_splits",
+        "builds_valid_ipv4_frag_needed_with_options_and_enforces_anti_loop",
+        "ipv4_rejects_df_clear_fragments_error_types_bad_mtu_and_bad_addresses",
+        "builds_valid_ipv6_packet_too_big_and_enforces_rfc4443_rules",
+        "probe_and_migration_helpers_respect_bounds",
+        "ptb_limiter_enforces_burst_sub_ms_preservation_and_saturation",
+        "validates_pmtud_max_probes_range_and_applies_to_quic_config",
+        "handle_path_events_revalidates_pmtu_only_when_discover_pmtu_and_admission_allow",
+        "relay_tun_packet_native_datagram_emits_icmp_ptb_respecting_min_v6_mtu_and_rate_limit",
+        "tun_return_packet_emits_rate_limited_icmp_ptb_only_for_allowed_traffic",
+        "connect_ip_oversized_egress_returns_rate_limited_icmp_ptb_on_both_capsule_modes",
+        "connect_ip_oversized_native_datagram_returns_rate_limited_icmp_ptb_over_http3",
+        "dplpmtud_configuration_and_migration_revalidation_over_http3"
+      ],
+      "evidence": [
+        "production_internet_checksum_chunk_invariance",
+        "production_icmp_ptb_plan_safety",
+        "production_icmp_ptb_encode_and_no_loop",
+        "connect_ip_mtu_and_ptb_limiter",
+        "verification/models/limits.smt2"
+      ],
+      "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains) and full symbolic addresses/gateways, compositional IPv4 (56-byte, proto 6/17/1) / IPv6 (96-byte, proto 6/17/58) PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop over full symbolic addresses, lengths, MTU, and 8-byte payload, and saturating/burst-bounded ptb_limiter_step + effective_h3_ip_mtu + validate_pmtud_max_probes + should_revalidate_pmtu_on_migration helpers; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests verify native QUIC DATAGRAM and capsule PTB responses, policy-first suppression, rate limiting, and PMTU migration revalidation."
     }
   ],
   "concurrency": [

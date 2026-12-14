@@ -6,6 +6,9 @@ mod account_rules;
 
 #[path = "../../../src/policy/intervals.rs"]
 mod intervals;
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/ip_mtu.rs"]
+mod ip_mtu;
 
 macro_rules! interval_proof {
     ($name:ident, $address:ty) => {
@@ -1633,5 +1636,76 @@ fn account_shared_cap_consistency() {
             assert!(cap_b.is_none_or(|c| after_second <= c));
             assert_eq!(quota_release_step(next_a), active);
         }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn connect_ip_mtu_and_ptb_limiter() {
+    use ip_mtu::{
+        MAX_PMTUD_MAX_PROBES, MIN_PMTUD_MAX_PROBES, effective_h3_ip_mtu, ptb_limiter_step,
+        should_revalidate_pmtu_on_migration, validate_pmtud_max_probes,
+    };
+
+    let probes: u8 = kani::any();
+    assert_eq!(
+        validate_pmtud_max_probes(probes),
+        (MIN_PMTUD_MAX_PROBES..=MAX_PMTUD_MAX_PROBES).contains(&probes)
+    );
+
+    let discover_pmtu: bool = kani::any();
+    let rebound: bool = kani::any();
+    assert_eq!(
+        should_revalidate_pmtu_on_migration(discover_pmtu, rebound),
+        discover_pmtu && rebound
+    );
+
+    let writable: Option<usize> = kani::any();
+    let hdr_len: usize = kani::any();
+    match (writable, effective_h3_ip_mtu(writable, hdr_len)) {
+        (None, None) => {}
+        (Some(w), Some(m)) => assert_eq!(m, w.saturating_sub(hdr_len)),
+        _ => panic!("effective_h3_ip_mtu diverged from Option::map"),
+    }
+
+    let tokens: u32 = kani::any();
+    let carry: u64 = kani::any();
+    let elapsed: u64 = kani::any();
+    let burst: u32 = kani::any();
+    let interval: u64 = kani::any();
+    kani::assume(burst <= 8);
+    let (allowed, next_tokens, next_carry) =
+        ptb_limiter_step(tokens, carry, elapsed, burst, interval);
+    assert!(next_tokens <= burst);
+    if burst == 0 {
+        assert!(!allowed);
+        assert_eq!(next_tokens, 0);
+        assert_eq!(next_carry, 0);
+    } else if interval > 0 {
+        assert!(next_carry < interval);
+    } else {
+        assert!(allowed);
+        assert_eq!(next_tokens, burst - 1);
+        assert_eq!(next_carry, 0);
+    }
+
+    // Over `burst + 1` zero-elapsed calls at most `burst` succeed.
+    if burst > 0 && interval > 0 {
+        let mut cur_tokens = burst;
+        let mut cur_carry = 0u64;
+        let mut admitted = 0u32;
+        for _ in 0..=burst {
+            let (ok, nt, nc) = ptb_limiter_step(cur_tokens, cur_carry, 0, burst, interval);
+            cur_tokens = nt;
+            cur_carry = nc;
+            if ok {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, burst);
+
+        // One refill interval recovers liveness from zero tokens.
+        let (recovered, _, _) = ptb_limiter_step(0, 0, interval, burst, interval);
+        assert!(recovered);
     }
 }
