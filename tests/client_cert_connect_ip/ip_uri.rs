@@ -663,7 +663,7 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
                     if src == allowed_ip
                         && inner[6] == 58
                         && inner[40] == 129
-                        && &inner[44..48] == &[0x12, 0x34, 0x00, 0x01]
+                        && inner[44..48] == [0x12, 0x34, 0x00, 0x01]
                     {
                         got_icmp_reply = true;
                     }
