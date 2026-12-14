@@ -825,7 +825,26 @@ fn dns_udp_tcp_fallback_preserves_truncation() {
     let mut completed = false;
     let mut failed_incomplete_early = false;
 
-    match state.on_attempt(udp_outcome, is_udp) {
+    let udp_was_truncated = matches!(
+        udp_outcome,
+        ExchangeAttemptOutcome::Response {
+            truncated: true,
+            ..
+        }
+    );
+    let primary_step = state.on_attempt(udp_outcome, is_udp);
+    if udp_was_truncated {
+        assert!(state.saw_truncated);
+        if is_udp {
+            assert_eq!(primary_step, FailoverStep::FallbackToTcp);
+        } else {
+            assert_eq!(primary_step, FailoverStep::RetryNextUpstream);
+        }
+    } else {
+        assert_ne!(primary_step, FailoverStep::FallbackToTcp);
+    }
+
+    match primary_step {
         FailoverStep::AcceptAddresses | FailoverStep::AcceptNxDomain => {
             completed = true;
         }
@@ -865,13 +884,6 @@ fn dns_udp_tcp_fallback_preserves_truncation() {
     // Core invariant: whenever UDP reported TC=1 and neither TCP fallback nor a
     // backup upstream returned a complete response, failover exhausts as
     // SnapshotIncomplete and fails dual-stack combination closed in both orders.
-    let udp_was_truncated = matches!(
-        udp_outcome,
-        ExchangeAttemptOutcome::Response {
-            truncated: true,
-            ..
-        }
-    );
     if udp_was_truncated && !completed {
         let exhausted = state.on_exhausted();
         assert_eq!(exhausted, FailoverExhausted::SnapshotIncomplete);
