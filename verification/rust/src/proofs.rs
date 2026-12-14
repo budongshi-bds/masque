@@ -791,6 +791,112 @@ fn dns_failover_rejects_truncated() {
 }
 
 #[kani::proof]
+fn dns_udp_tcp_fallback_preserves_truncation() {
+    use dns_strategy::{
+        DualStackDecision, DualStackFamily, ExchangeAttemptOutcome, FailoverExhausted,
+        FailoverState, FailoverStep, combine_dual_stack_decision,
+    };
+
+    let sample_all = |tag: u8| match tag % 6 {
+        0 => ExchangeAttemptOutcome::Response {
+            truncated: false,
+            rcode: 0,
+        },
+        1 => ExchangeAttemptOutcome::Response {
+            truncated: true,
+            rcode: 0,
+        },
+        2 => ExchangeAttemptOutcome::Response {
+            truncated: false,
+            rcode: 2,
+        },
+        3 => ExchangeAttemptOutcome::SnapshotIncomplete,
+        4 => ExchangeAttemptOutcome::TimedOut,
+        _ => ExchangeAttemptOutcome::IoError,
+    };
+
+    let udp_outcome = sample_all(kani::any());
+    let tcp_fallback_outcome = sample_all(kani::any());
+    let backup_outcome = sample_all(kani::any());
+    let has_backup: bool = kani::any();
+    let is_udp: bool = kani::any();
+
+    let mut state = FailoverState::default();
+    let mut completed = false;
+    let mut failed_incomplete_early = false;
+
+    match state.on_attempt(udp_outcome, is_udp) {
+        FailoverStep::AcceptAddresses | FailoverStep::AcceptNxDomain => {
+            completed = true;
+        }
+        FailoverStep::FailSnapshotIncomplete => {
+            failed_incomplete_early = true;
+        }
+        FailoverStep::RetryNextUpstream => {}
+        FailoverStep::FallbackToTcp => {
+            assert!(is_udp);
+            assert!(state.saw_truncated);
+            match state.on_attempt(tcp_fallback_outcome, false) {
+                FailoverStep::AcceptAddresses | FailoverStep::AcceptNxDomain => {
+                    completed = true;
+                }
+                FailoverStep::FailSnapshotIncomplete => {
+                    failed_incomplete_early = true;
+                }
+                FailoverStep::RetryNextUpstream => {}
+                FailoverStep::FallbackToTcp => unreachable!(),
+            }
+        }
+    }
+
+    if !completed && !failed_incomplete_early && has_backup {
+        match state.on_attempt(backup_outcome, false) {
+            FailoverStep::AcceptAddresses | FailoverStep::AcceptNxDomain => {
+                completed = true;
+            }
+            FailoverStep::FailSnapshotIncomplete => {
+                assert!(state.saw_truncated);
+            }
+            FailoverStep::RetryNextUpstream => {}
+            FailoverStep::FallbackToTcp => unreachable!(),
+        }
+    }
+
+    // Core invariant: whenever UDP reported TC=1 and neither TCP fallback nor a
+    // backup upstream returned a complete response, failover exhausts as
+    // SnapshotIncomplete and fails dual-stack combination closed in both orders.
+    let udp_was_truncated = matches!(
+        udp_outcome,
+        ExchangeAttemptOutcome::Response {
+            truncated: true,
+            ..
+        }
+    );
+    if udp_was_truncated && !completed {
+        let exhausted = state.on_exhausted();
+        assert_eq!(exhausted, FailoverExhausted::SnapshotIncomplete);
+
+        let sibling = match kani::any::<u8>() % 5 {
+            0 => DualStackFamily::Addresses,
+            1 => DualStackFamily::Empty,
+            2 => DualStackFamily::SnapshotIncomplete,
+            3 => DualStackFamily::TimedOut,
+            _ => DualStackFamily::OtherError,
+        };
+        assert_eq!(
+            combine_dual_stack_decision(DualStackFamily::SnapshotIncomplete, sibling),
+            DualStackDecision::FailFirst
+        );
+        if sibling != DualStackFamily::SnapshotIncomplete {
+            assert_eq!(
+                combine_dual_stack_decision(sibling, DualStackFamily::SnapshotIncomplete),
+                DualStackDecision::FailSecond
+            );
+        }
+    }
+}
+
+#[kani::proof]
 fn dns_dual_stack_snapshot_completeness() {
     use dns_strategy::{DualStackDecision, DualStackFamily, combine_dual_stack_decision};
 

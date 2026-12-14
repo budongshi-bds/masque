@@ -146,6 +146,13 @@ impl UpstreamTransport {
             Self::Doq(doq) => Box::pin(doq.exchange(host, qtype)).await,
         }
     }
+
+    pub(crate) fn tcp_fallback_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Udp(addr) => Some(*addr),
+            Self::Tcp(_) | Self::Dot(_) | Self::Doh(_) | Self::Doq(_) => None,
+        }
+    }
 }
 
 /// Shared TLS connector templates for encrypted DNS upstreams.
@@ -241,14 +248,10 @@ async fn exchange_udp(
 
     let mut buf = vec![0_u8; MAX_DNS_UDP_PACKET];
     let len = socket.recv(&mut buf).await?;
-    let response = decode_dns_response(&buf[..len], id, host, qtype)?;
-    if response.truncated {
-        return Box::pin(exchange_tcp(addr, host, qtype)).await;
-    }
-    Ok(response)
+    decode_dns_response(&buf[..len], id, host, qtype)
 }
 
-async fn exchange_tcp(
+pub(crate) async fn exchange_tcp(
     addr: SocketAddr,
     host: &str,
     qtype: RecordType,

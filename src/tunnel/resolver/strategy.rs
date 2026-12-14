@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Address-family ordering and filtering applied to resolved DNS results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,16 +63,33 @@ pub(crate) fn partition_unique_into<T: Copy + Eq>(
     count
 }
 
+fn apply_ip_strategy_items<T: Copy + Eq>(
+    items: &[T],
+    is_v4: impl Fn(T) -> bool + Copy,
+    order: IpFamilyOrder,
+) -> Vec<T> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![items[0]; items.len()];
+    let len = partition_unique_into(items, is_v4, order, &mut out);
+    out.truncate(len);
+    out
+}
+
 /// Partition, deduplicate, and order addresses according to `order`, keeping
 /// first-seen order within each IP family.
 pub(crate) fn apply_ip_strategy(ips: &[IpAddr], order: IpFamilyOrder) -> Vec<IpAddr> {
-    if ips.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![ips[0]; ips.len()];
-    let len = partition_unique_into(ips, |ip| ip.is_ipv4(), order, &mut out);
-    out.truncate(len);
-    out
+    apply_ip_strategy_items(ips, |ip| ip.is_ipv4(), order)
+}
+
+/// Partition, deduplicate, and order socket addresses according to `order`,
+/// preserving IPv6 `flowinfo` / `scope_id` and first-seen order within each family.
+pub(crate) fn apply_ip_strategy_socket_addrs(
+    addrs: &[SocketAddr],
+    order: IpFamilyOrder,
+) -> Vec<SocketAddr> {
+    apply_ip_strategy_items(addrs, |addr| addr.is_ipv4(), order)
 }
 
 /// Deduplicate addresses while preserving their first-seen order.
@@ -104,6 +121,94 @@ pub(crate) fn classify_upstream_response(truncated: bool, rcode: u8) -> Response
         0 => ResponseAction::AcceptAddresses,
         3 => ResponseAction::AcceptNxDomain,
         _ => ResponseAction::RetryNextUpstream,
+    }
+}
+
+/// Outcome of one upstream DNS transport exchange attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExchangeAttemptOutcome {
+    Response { truncated: bool, rcode: u8 },
+    SnapshotIncomplete,
+    TimedOut,
+    IoError,
+}
+
+/// Control-flow transition returned by [`FailoverState::on_attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailoverStep {
+    AcceptAddresses,
+    AcceptNxDomain,
+    FallbackToTcp,
+    RetryNextUpstream,
+    FailSnapshotIncomplete,
+}
+
+/// Final classification returned by [`FailoverState::on_exhausted`] after every upstream failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailoverExhausted {
+    SnapshotIncomplete,
+    TimedOut,
+    IoError,
+}
+
+/// Explicit failover and UDP-to-TCP fallback state shared between production
+/// resolution and Kani verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FailoverState {
+    pub(crate) saw_truncated: bool,
+    pub(crate) last_was_timeout: bool,
+}
+
+impl FailoverState {
+    pub(crate) fn on_attempt(
+        &mut self,
+        outcome: ExchangeAttemptOutcome,
+        can_tcp_fallback: bool,
+    ) -> FailoverStep {
+        match outcome {
+            ExchangeAttemptOutcome::Response { truncated, rcode } => {
+                match classify_upstream_response(truncated, rcode) {
+                    ResponseAction::AcceptAddresses => FailoverStep::AcceptAddresses,
+                    ResponseAction::AcceptNxDomain => FailoverStep::AcceptNxDomain,
+                    ResponseAction::RetryNextUpstream => {
+                        self.last_was_timeout = false;
+                        if truncated {
+                            self.saw_truncated = true;
+                            if can_tcp_fallback {
+                                FailoverStep::FallbackToTcp
+                            } else {
+                                FailoverStep::RetryNextUpstream
+                            }
+                        } else {
+                            FailoverStep::RetryNextUpstream
+                        }
+                    }
+                }
+            }
+            ExchangeAttemptOutcome::SnapshotIncomplete => {
+                self.saw_truncated = true;
+                self.last_was_timeout = false;
+                FailoverStep::FailSnapshotIncomplete
+            }
+            ExchangeAttemptOutcome::TimedOut => {
+                self.last_was_timeout = true;
+                FailoverStep::RetryNextUpstream
+            }
+            ExchangeAttemptOutcome::IoError => {
+                self.last_was_timeout = false;
+                FailoverStep::RetryNextUpstream
+            }
+        }
+    }
+
+    pub(crate) const fn on_exhausted(self) -> FailoverExhausted {
+        if self.saw_truncated {
+            FailoverExhausted::SnapshotIncomplete
+        } else if self.last_was_timeout {
+            FailoverExhausted::TimedOut
+        } else {
+            FailoverExhausted::IoError
+        }
     }
 }
 

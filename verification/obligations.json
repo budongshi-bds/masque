@@ -906,6 +906,8 @@
         "tcp_truncated_response_fails_over_to_backup_upstream",
         "dual_stack_rejects_oversized_sibling_snapshot",
         "dual_stack_rejects_unrecovered_truncated_sibling",
+        "dual_stack_rejects_udp_truncated_when_tcp_fallback_fails_or_times_out",
+        "system_mode_preserves_ipv6_scope_id",
         "hosts_unspecified_blocks_bypass_network_dns_and_fail_policy_closed",
         "async_timeout_and_failure_release_both_permit_slots",
         "async_cancel_during_global_wait_and_blocking_timeout_permit_lifecycle",
@@ -916,10 +918,11 @@
         "dns_ip_strategy_partition",
         "dns_failover_rejects_truncated",
         "dns_dual_stack_snapshot_completeness",
+        "dns_udp_tcp_fallback_preserves_truncation",
         "dns_permit_lifecycle",
         "verification/models/limits.smt2"
       ],
-      "scope": "Kani proves membership, uniqueness, family ordering, and first-seen preservation across all four IpFamilyOrder modes for up to 3 symbolic addresses, truncated-response failover classification, fail-closed dual-stack combination when either family hits an incomplete snapshot (TooManyRecords or unresolved TC=1), and the bounded two-level PermitAccounting state machine coupled to production permit_release_timing across Async and BlockingSystem modes. Actual Tokio OwnedSemaphorePermit RAII drop-on-cancellation and spawn_blocking retention are verified by the production Tokio resolver concurrency tests; Z3 checks two-level DNS permit admission arithmetic."
+      "scope": "Kani proves membership, uniqueness, family ordering (including IPv6 scope_id preservation across generic partition_unique_into), first-seen preservation across all four IpFamilyOrder modes for up to 3 symbolic addresses, truncated-response failover classification, truncation preservation across UDP-to-TCP fallback failures, fail-closed dual-stack combination when either family hits an incomplete snapshot (TooManyRecords or unresolved TC=1), and the bounded two-level PermitAccounting state machine coupled to production permit_release_timing across Async and BlockingSystem modes. Actual Tokio OwnedSemaphorePermit RAII drop-on-cancellation and spawn_blocking retention are verified by the production Tokio resolver concurrency tests; Z3 checks two-level DNS permit admission arithmetic."
     }
   ],
   "concurrency": [

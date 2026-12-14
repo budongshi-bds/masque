@@ -18,9 +18,9 @@ mod system_files;
 mod transport;
 
 use self::strategy::{
-    DualStackDecision, DualStackFamily, IpFamilyOrder, LookupMode, LookupOutcome,
-    PermitReleaseTiming, ResponseAction, classify_upstream_response, combine_dual_stack_decision,
-    dedup_ips, permit_release_timing,
+    DualStackDecision, DualStackFamily, ExchangeAttemptOutcome, FailoverExhausted, FailoverState,
+    FailoverStep, IpFamilyOrder, LookupMode, LookupOutcome, PermitReleaseTiming,
+    combine_dual_stack_decision, dedup_ips, permit_release_timing,
 };
 use self::system_files::{HostsTable, load_system_hosts, load_system_resolv_conf};
 use self::transport::{ExchangeError, TlsClientContexts, UpstreamTransport};
@@ -163,11 +163,10 @@ impl TargetResolver {
                             .map(Iterator::collect)
                     })
                     .await?;
-                let ips: Vec<IpAddr> = addresses.into_iter().map(|addr| addr.ip()).collect();
-                Ok(apply_strategy_preserving_unspecified(&ips, ip_strategy)
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect())
+                Ok(apply_socket_addr_strategy_preserving_unspecified(
+                    &addresses,
+                    ip_strategy,
+                ))
             }
             ResolverEngine::Async {
                 ip_strategy,
@@ -441,6 +440,49 @@ fn combine_dual_stack(
     }
 }
 
+fn classify_exchange_attempt(
+    result: &Result<Result<crate::dns::DnsResponse, ExchangeError>, tokio::time::error::Elapsed>,
+    truncated_error: &mut Option<io::Error>,
+    last_error: &mut Option<io::Error>,
+) -> ExchangeAttemptOutcome {
+    match result {
+        Ok(Ok(response)) => {
+            if response.truncated {
+                *truncated_error = Some(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "upstream DNS returned truncated response",
+                ));
+            } else if !matches!(response.rcode.as_u8(), 0 | 3) {
+                *last_error = Some(io::Error::other(format!(
+                    "upstream DNS returned {:?}",
+                    response.rcode
+                )));
+            }
+            ExchangeAttemptOutcome::Response {
+                truncated: response.truncated,
+                rcode: response.rcode.as_u8(),
+            }
+        }
+        Ok(Err(ExchangeError::SnapshotIncomplete(_))) => ExchangeAttemptOutcome::SnapshotIncomplete,
+        Ok(Err(ExchangeError::Io(error))) => {
+            let timed_out = error.kind() == ErrorKind::TimedOut;
+            *last_error = Some(io::Error::new(error.kind(), error.to_string()));
+            if timed_out {
+                ExchangeAttemptOutcome::TimedOut
+            } else {
+                ExchangeAttemptOutcome::IoError
+            }
+        }
+        Err(_) => {
+            *last_error = Some(io::Error::new(
+                ErrorKind::TimedOut,
+                "upstream DNS query timed out",
+            ));
+            ExchangeAttemptOutcome::TimedOut
+        }
+    }
+}
+
 async fn query_with_failover(
     host: &str,
     qtype: RecordType,
@@ -451,73 +493,119 @@ async fn query_with_failover(
         return Err(io::Error::new(ErrorKind::NotConnected, "no DNS upstreams configured").into());
     }
 
-    let mut saw_truncated: Option<io::Error> = None;
+    let mut state = FailoverState::default();
+    let mut truncated_error: Option<io::Error> = None;
     let mut last_error: Option<io::Error> = None;
     for upstream in upstreams {
-        match tokio::time::timeout(query_timeout, upstream.exchange(host, qtype)).await {
-            Ok(Ok(response)) => {
-                match classify_upstream_response(response.truncated, response.rcode.as_u8()) {
-                    ResponseAction::AcceptAddresses => {
-                        return Ok(FailoverOutcome::Addresses(response.addresses));
-                    }
-                    ResponseAction::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
-                    ResponseAction::RetryNextUpstream => {
-                        if response.truncated {
-                            saw_truncated = Some(io::Error::new(
-                                ErrorKind::InvalidData,
-                                "upstream DNS returned truncated response",
-                            ));
-                        } else {
-                            last_error = Some(io::Error::other(format!(
-                                "upstream DNS returned {:?}",
-                                response.rcode
-                            )));
-                        }
-                    }
+        let deadline = tokio::time::Instant::now() + query_timeout;
+        let result = tokio::time::timeout(query_timeout, upstream.exchange(host, qtype)).await;
+        match state.on_attempt(
+            classify_exchange_attempt(&result, &mut truncated_error, &mut last_error),
+            upstream.tcp_fallback_addr().is_some(),
+        ) {
+            FailoverStep::AcceptAddresses => {
+                if let Ok(Ok(response)) = result {
+                    return Ok(FailoverOutcome::Addresses(response.addresses));
                 }
             }
-            // A snapshot exceeding the wire decoder's record/address bound is an
-            // incomplete address set and must fail closed immediately.
-            Ok(Err(error @ ExchangeError::SnapshotIncomplete(_))) => return Err(error),
-            Ok(Err(ExchangeError::Io(error))) => {
-                last_error = Some(error);
+            FailoverStep::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
+            FailoverStep::FailSnapshotIncomplete => {
+                if let Ok(Err(error)) = result {
+                    return Err(error);
+                }
             }
-            Err(_) => {
-                last_error = Some(io::Error::new(
-                    ErrorKind::TimedOut,
-                    "upstream DNS query timed out",
-                ));
+            FailoverStep::RetryNextUpstream => {}
+            FailoverStep::FallbackToTcp => {
+                if let Some(addr) = upstream.tcp_fallback_addr() {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let tcp_result = tokio::time::timeout(
+                        remaining,
+                        Box::pin(transport::exchange_tcp(addr, host, qtype)),
+                    )
+                    .await;
+                    match state.on_attempt(
+                        classify_exchange_attempt(
+                            &tcp_result,
+                            &mut truncated_error,
+                            &mut last_error,
+                        ),
+                        false,
+                    ) {
+                        FailoverStep::AcceptAddresses => {
+                            if let Ok(Ok(response)) = tcp_result {
+                                return Ok(FailoverOutcome::Addresses(response.addresses));
+                            }
+                        }
+                        FailoverStep::AcceptNxDomain => return Ok(FailoverOutcome::NxDomain),
+                        FailoverStep::FailSnapshotIncomplete => {
+                            if let Ok(Err(error)) = tcp_result {
+                                return Err(error);
+                            }
+                        }
+                        FailoverStep::FallbackToTcp | FailoverStep::RetryNextUpstream => {}
+                    }
+                }
             }
         }
     }
 
-    if let Some(error) = saw_truncated {
-        Err(ExchangeError::SnapshotIncomplete(error))
-    } else {
-        Err(last_error
-            .unwrap_or_else(|| io::Error::other("all DNS upstreams failed"))
-            .into())
+    match state.on_exhausted() {
+        FailoverExhausted::SnapshotIncomplete => Err(ExchangeError::SnapshotIncomplete(
+            truncated_error.unwrap_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "upstream DNS returned truncated response",
+                )
+            }),
+        )),
+        FailoverExhausted::TimedOut => Err(ExchangeError::Io(last_error.unwrap_or_else(|| {
+            io::Error::new(ErrorKind::TimedOut, "upstream DNS query timed out")
+        }))),
+        FailoverExhausted::IoError => {
+            Err(ExchangeError::Io(last_error.unwrap_or_else(|| {
+                io::Error::other("all DNS upstreams failed")
+            })))
+        }
     }
 }
 
-fn apply_strategy_preserving_unspecified(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
-    let mut selected = apply_ip_strategy(ips, strategy);
-    for &ip in ips {
-        if ip.to_canonical().is_unspecified() && !selected.contains(&ip) {
-            selected.push(ip);
+fn preserve_unspecified<T: Copy + PartialEq>(
+    items: &[T],
+    mut selected: Vec<T>,
+    ip_of: impl Fn(T) -> IpAddr,
+) -> Vec<T> {
+    for &item in items {
+        if ip_of(item).to_canonical().is_unspecified() && !selected.contains(&item) {
+            selected.push(item);
         }
     }
     selected
 }
 
-fn apply_ip_strategy(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
-    let order = match strategy {
+fn apply_strategy_preserving_unspecified(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
+    let selected = apply_ip_strategy(ips, strategy);
+    preserve_unspecified(ips, selected, |ip| ip)
+}
+
+fn apply_socket_addr_strategy_preserving_unspecified(
+    addrs: &[SocketAddr],
+    strategy: DnsIpStrategy,
+) -> Vec<SocketAddr> {
+    let selected = strategy::apply_ip_strategy_socket_addrs(addrs, to_ip_family_order(strategy));
+    preserve_unspecified(addrs, selected, |addr| addr.ip())
+}
+
+fn to_ip_family_order(strategy: DnsIpStrategy) -> IpFamilyOrder {
+    match strategy {
         DnsIpStrategy::Ipv6First => IpFamilyOrder::Ipv6First,
         DnsIpStrategy::Ipv4First => IpFamilyOrder::Ipv4First,
         DnsIpStrategy::Ipv4Only => IpFamilyOrder::Ipv4Only,
         DnsIpStrategy::Ipv6Only => IpFamilyOrder::Ipv6Only,
-    };
-    strategy::apply_ip_strategy(ips, order)
+    }
+}
+
+fn apply_ip_strategy(ips: &[IpAddr], strategy: DnsIpStrategy) -> Vec<IpAddr> {
+    strategy::apply_ip_strategy(ips, to_ip_family_order(strategy))
 }
 
 #[cfg(test)]
@@ -1746,5 +1834,146 @@ mod tests {
             blocking_resolver.local.available_permits(),
             MAX_LOOKUPS_PER_CONNECTION
         );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_rejects_udp_truncated_when_tcp_fallback_fails_or_times_out() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 88);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x88);
+
+        for stall_tcp in [false, true] {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let tcp = TcpListener::bind(addr).await.unwrap();
+
+            // UDP returns a full A record but sets TC=1 on AAAA.
+            let udp_task = tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                    let mut pos = 12usize;
+                    while pos < len && buf[pos] != 0 {
+                        pos += 1 + usize::from(buf[pos]);
+                    }
+                    let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
+                    let resp = mock_dns_answer(&buf[..len], v4, v6, qtype == 28);
+                    let _ = udp.send_to(&resp, peer).await;
+                }
+            });
+            // Same-endpoint TCP either disconnects immediately (EOF) or stalls past timeout.
+            let tcp_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = tcp.accept().await {
+                    if stall_tcp {
+                        tokio::spawn(async move {
+                            let _hold = stream;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        });
+                    }
+                }
+            });
+
+            for strategy in [DnsIpStrategy::Ipv4First, DnsIpStrategy::Ipv6First] {
+                let dns = DnsSection {
+                    mode: DnsMode::Async,
+                    ip_strategy: strategy,
+                    query_timeout_secs: 1,
+                    use_hosts_file: false,
+                    upstreams: vec![format!("udp://{addr}")],
+                    ..DnsSection::default()
+                };
+                let resolver = ResolverBudget::from_config(&dns).unwrap().connection();
+                let err = resolver
+                    .lookup("udp-tc-fallback.example.test".into(), 443)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::InvalidData,
+                    "stall_tcp={stall_tcp} {strategy:?} must fail closed instead of returning partial v4"
+                );
+            }
+
+            // Adding a complete backup upstream after the broken UDP/TCP endpoint still recovers.
+            let (_good_udp, backup_tcp_addr, good_udp_task, backup_tcp_task) =
+                spawn_mock_udp_and_tcp_dns(v4, v6, false).await;
+            good_udp_task.abort();
+            let recovery_dns = DnsSection {
+                mode: DnsMode::Async,
+                ip_strategy: DnsIpStrategy::Ipv4First,
+                query_timeout_secs: 1,
+                use_hosts_file: false,
+                upstreams: vec![format!("udp://{addr}"), format!("tcp://{backup_tcp_addr}")],
+                ..DnsSection::default()
+            };
+            let addrs = ResolverBudget::from_config(&recovery_dns)
+                .unwrap()
+                .connection()
+                .lookup("udp-tc-recovery.example.test".into(), 443)
+                .await
+                .unwrap();
+            assert_eq!(
+                addrs,
+                vec![
+                    SocketAddr::new(IpAddr::V4(v4), 443),
+                    SocketAddr::new(IpAddr::V6(v6), 443),
+                ]
+            );
+
+            backup_tcp_task.abort();
+            udp_task.abort();
+            tcp_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn system_mode_preserves_ipv6_scope_id() {
+        let ll_scope1 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            0x12,
+            1,
+        ));
+        let ll_scope2 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            0x34,
+            2,
+        ));
+        let v4 = SocketAddr::V4("192.0.2.10:443".parse().unwrap());
+        let unspec_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            443,
+            0,
+            3,
+        ));
+        let input = vec![ll_scope1, ll_scope1, v4, ll_scope2, unspec_v6];
+
+        assert_eq!(
+            apply_socket_addr_strategy_preserving_unspecified(&input, DnsIpStrategy::Ipv6First),
+            vec![ll_scope1, ll_scope2, unspec_v6, v4]
+        );
+        assert_eq!(
+            apply_socket_addr_strategy_preserving_unspecified(&input, DnsIpStrategy::Ipv4First),
+            vec![v4, ll_scope1, ll_scope2, unspec_v6]
+        );
+        assert_eq!(
+            apply_socket_addr_strategy_preserving_unspecified(&input, DnsIpStrategy::Ipv6Only),
+            vec![ll_scope1, ll_scope2, unspec_v6]
+        );
+        assert_eq!(
+            apply_socket_addr_strategy_preserving_unspecified(&input, DnsIpStrategy::Ipv4Only),
+            vec![v4, unspec_v6]
+        );
+
+        // Verify system blocking runner propagates scoped SocketAddr values untouched.
+        let resolver = TargetResolver {
+            global: Arc::new(Semaphore::new(2)),
+            local: Arc::new(Semaphore::new(2)),
+            engine: test_system_engine(DnsIpStrategy::Ipv6First),
+        };
+        let returned = resolver.run(move || Ok(vec![ll_scope1, v4])).await.unwrap();
+        let ordered =
+            apply_socket_addr_strategy_preserving_unspecified(&returned, DnsIpStrategy::Ipv6First);
+        assert_eq!(ordered, vec![ll_scope1, v4]);
+        assert!(matches!(ordered[0], SocketAddr::V6(v6) if v6.scope_id() == 1));
     }
 }
