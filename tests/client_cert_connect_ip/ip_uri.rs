@@ -999,3 +999,334 @@ fn dplpmtud_configuration_and_migration_revalidation_over_http3() {
         "expected PMTU revalidation reset and re-probe events (before={pmtu_before}):\n{rendered}"
     );
 }
+
+#[test]
+fn connect_ip_oversized_h3_capsule_returns_rate_limited_icmp_ptb_without_resetting_stream() {
+    use std::net::Ipv6Addr;
+
+    fn make_v4_udp(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x42u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn make_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x24u8; total_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn encode_ip_capsule(pkt: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(1 + pkt.len());
+        payload.push(0);
+        payload.extend_from_slice(pkt);
+        let mut wire = Vec::new();
+        masque::capsule::encoder::encode(&CapsuleFrame::Datagram(payload), &mut wire);
+        wire
+    }
+
+    fn send_body_all(client: &mut Client, stream: u64, mut wire: &[u8]) {
+        while !wire.is_empty() {
+            match client
+                .h3
+                .as_mut()
+                .unwrap()
+                .send_body(&mut client.quic, stream, wire, false)
+            {
+                Ok(n) => wire = &wire[n..],
+                Err(quiche::h3::Error::Done) => {}
+                Err(e) => panic!("send_body failed: {e}"),
+            }
+            client.drive().unwrap();
+        }
+    }
+
+    let dir = TempDir::new("h3-capsule-ptb");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.max_datagram_size = 1500;
+    config.ip_proxy.tun_mtu = 1280;
+    config.observability.listen_addr = Some(ephemeral_addr());
+    let gw_v4 = {
+        let v4_net: ipnet::Ipv4Net = config.ip_proxy.ipv4_pool.parse().unwrap();
+        std::net::Ipv4Addr::from(u32::from(v4_net.network()) | 1)
+    };
+    let gw_v6 = {
+        let v6_net: ipnet::Ipv6Net = config.ip_proxy.ipv6_pool.parse().unwrap();
+        Ipv6Addr::from(u128::from(v6_net.network()) | 1)
+    };
+
+    let server = spawn_server_with_observability(config);
+    let mut client = Client::connect_with_windows_and_mtu(
+        server.addr(),
+        None,
+        None,
+        false,
+        "127.0.0.1".parse().unwrap(),
+        false,
+        262_144,
+        1_048_576,
+        1500,
+    )
+    .unwrap();
+    client.handshake(Duration::from_secs(5)).unwrap();
+    client.init_h3().unwrap();
+    let stream = client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        client
+            .response_status(stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let setup = client.capsules(stream, 2, Duration::from_secs(5));
+    let CapsuleFrame::AddressAssign(assigned) = &setup[0] else {
+        panic!("expected ADDRESS_ASSIGN");
+    };
+    let client_v4 = assigned
+        .iter()
+        .find_map(|entry| match entry.ip {
+            IpAddress::V4(ip) => Some(ip),
+            IpAddress::V6(_) => None,
+        })
+        .unwrap();
+    let client_v6 = assigned
+        .iter()
+        .find_map(|entry| match entry.ip {
+            IpAddress::V6(ip) => Some(ip),
+            IpAddress::V4(_) => None,
+        })
+        .unwrap();
+
+    let v4_big = make_v4_udp(client_v4, std::net::Ipv4Addr::new(198, 51, 100, 20), 1350);
+    let v6_big = make_v6_udp(client_v6, "2001:db8::20".parse().unwrap(), 1350);
+    send_body_all(&mut client, stream, &encode_ip_capsule(&v4_big));
+    send_body_all(&mut client, stream, &encode_ip_capsule(&v6_big));
+    for _ in 0..10 {
+        send_body_all(&mut client, stream, &encode_ip_capsule(&v4_big));
+    }
+
+    let mut decoder = CapsuleDecoder::new();
+    let mut buf = [0u8; 4096];
+    let mut ptbs = Vec::new();
+    let start = Instant::now();
+    let mut last_recv = Instant::now();
+    while start.elapsed() < Duration::from_secs(3)
+        && (ptbs.len() < 8 || last_recv.elapsed() < Duration::from_millis(120))
+    {
+        client.drive().unwrap();
+        loop {
+            match client.h3.as_mut().unwrap().poll(&mut client.quic) {
+                Ok((id, quiche::h3::Event::Reset(code))) if id == stream => {
+                    panic!("oversized H3 IP capsule reset stream with {code}");
+                }
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(_) => break,
+            }
+        }
+        while let Ok(n) = client
+            .h3
+            .as_mut()
+            .unwrap()
+            .recv_body(&mut client.quic, stream, &mut buf)
+        {
+            match decoder.decode(&buf[..n]) {
+                Ok(frames) => {
+                    for frame in frames {
+                        if let CapsuleFrame::Datagram(raw) = frame
+                            && raw.first() == Some(&0)
+                        {
+                            ptbs.push(raw[1..].to_vec());
+                            last_recv = Instant::now();
+                        }
+                    }
+                }
+                Err(DecodeError::Incomplete) => {}
+                Err(err) => panic!("unexpected capsule decode error: {err:?}"),
+            }
+        }
+    }
+    assert_eq!(ptbs.len(), 8);
+
+    let ptb4 = ptbs
+        .iter()
+        .find(|p| (p[0] >> 4) == 4)
+        .expect("missing H3 capsule ICMPv4 Frag Needed");
+    assert_eq!(ptb4[12..16], gw_v4.octets());
+    assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1280);
+    assert_eq!(masque::icmp::internet_checksum(&[&ptb4[..20]]), 0);
+    assert_eq!(masque::icmp::internet_checksum(&[&ptb4[20..]]), 0);
+
+    let ptb6 = ptbs
+        .iter()
+        .find(|p| (p[0] >> 4) == 6)
+        .expect("missing H3 capsule ICMPv6 PTB");
+    assert_eq!(ptb6[8..24], gw_v6.octets());
+    assert_eq!(
+        u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
+        1280
+    );
+
+    // Confirm the CONNECT-IP stream remained open and healthy after oversized packets.
+    let mut addr_req = Vec::new();
+    masque::capsule::encoder::encode(
+        &CapsuleFrame::AddressRequest(vec![masque::capsule::AssignedAddress {
+            request_id: 91,
+            ip: IpAddress::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            prefix_len: 32,
+        }]),
+        &mut addr_req,
+    );
+    send_body_all(&mut client, stream, &addr_req);
+    let follow_up = client.capsules(stream, 1, Duration::from_secs(3));
+    assert!(matches!(
+        follow_up.first(),
+        Some(CapsuleFrame::AddressAssign(_))
+    ));
+
+    let rendered = support::scrape_metrics(server.observability().unwrap());
+    assert!(
+        rendered.contains("reason=\"ip_tun_oversize\"} 12\n"),
+        "expected 12 oversized capsule packets recorded:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("direction=\"to_client\"} 8\n"),
+        "expected 8 capsule PTBs sent:\n{rendered}"
+    );
+
+    // Capsules exceeding the 64 KiB decode safety cap must still reset the stream.
+    let mut over_cap_wire = Vec::new();
+    masque::capsule::encoder::encode(
+        &CapsuleFrame::Datagram(vec![0u8; 66_000]),
+        &mut over_cap_wire,
+    );
+    let mut pos = 0;
+    while pos < over_cap_wire.len() {
+        match client.h3.as_mut().unwrap().send_body(
+            &mut client.quic,
+            stream,
+            &over_cap_wire[pos..],
+            false,
+        ) {
+            Ok(n) => pos += n,
+            Err(quiche::h3::Error::Done) => {}
+            Err(_) => break,
+        }
+        client.drive().unwrap();
+    }
+    assert_eq!(
+        client.stream_reset(stream),
+        quiche::h3::WireErrorCode::MessageError as u64
+    );
+}
+
+#[test]
+fn connect_ip_ipv6_native_datagram_aborts_below_min_mtu_while_ipv4_and_capsules_survive() {
+    let dir = TempDir::new("h3-v6-min-mtu");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.max_datagram_size = 1200;
+    config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+    config.ip_proxy.ipv6_pool = "fd00:99::/126".into();
+    let server = spawn_server(config);
+
+    // 1. Native QUIC DATAGRAM listener at max_datagram_size=1200 cannot carry IPv6 1280 MTU:
+    //    both unscoped (dual-stack) and IPv6-only requests must abort with ConnectError
+    //    without leaking leases, whereas IPv4-only requests succeed on the sole /30 lease.
+    let mut native_client = Client::connect_anonymous_with_mtu(server.addr(), 1200).unwrap();
+    native_client.handshake(Duration::from_secs(5)).unwrap();
+    native_client.init_h3().unwrap();
+
+    let dual_stream = native_client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        native_client.stream_reset(dual_stream),
+        quiche::h3::WireErrorCode::ConnectError as u64
+    );
+
+    let v6_stream = native_client
+        .send_connect_ip_path(
+            "connect-ip",
+            "/.well-known/masque/ip/2001%3Adb8%3A%3A1/*/",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        native_client.stream_reset(v6_stream),
+        quiche::h3::WireErrorCode::ConnectError as u64
+    );
+
+    let v4_stream = native_client
+        .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/0.0.0.0%2F0/*/", None)
+        .unwrap();
+    assert_eq!(
+        native_client
+            .response_status(v4_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let v4_addrs = assigned_addresses(&mut native_client, v4_stream);
+    assert_eq!(v4_addrs, vec![IpAddress::V4("192.0.2.2".parse().unwrap())]);
+    let _ = native_client
+        .quic
+        .stream_shutdown(v4_stream, quiche::Shutdown::Read, 0);
+    let _ = native_client
+        .quic
+        .stream_shutdown(v4_stream, quiche::Shutdown::Write, 0);
+    let _ = native_client.flush();
+    for _ in 0..3 {
+        let _ = native_client.drive();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(native_client);
+
+    // Capsule fallback on the same 1200-byte listener must still negotiate IPv6
+    // cleanly without having leaked the /126 IPv6 or /30 IPv4 leases above.
+    let mut capsule_client = Client::connect_with_windows_and_mtu(
+        server.addr(),
+        None,
+        None,
+        false,
+        "127.0.0.1".parse().unwrap(),
+        false,
+        262_144,
+        1_048_576,
+        1200,
+    )
+    .unwrap();
+    capsule_client.handshake(Duration::from_secs(5)).unwrap();
+    capsule_client.init_h3().unwrap();
+    let capsule_stream = capsule_client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        capsule_client
+            .response_status(capsule_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let capsule_addrs = assigned_addresses(&mut capsule_client, capsule_stream);
+    assert!(capsule_addrs.contains(&IpAddress::V6("fd00:99::2".parse().unwrap())));
+}

@@ -898,8 +898,11 @@ Important relationships:
   restart. Keep ordinary direct listeners at the 1350 default; 1200 is useful
   for a low-MTU path or an inner QUIC connection carried through another
   MASQUE hop. A 1200-byte listener cannot carry the default 1280-byte
-  CONNECT-IP packets; reserve it for CONNECT-UDP/TCP traffic, or lower
-  `ip_proxy.tun_mtu` consistently on both ends before using CONNECT-IP there.
+  CONNECT-IP packets: when native QUIC `DATAGRAM`s are negotiated, any IPv6
+  CONNECT-IP tunnel whose effective MTU falls below 1280 bytes is aborted per
+  RFC 9484 §7.2, while IPv4-only scoped CONNECT-IP tunnels and HTTP/3 capsule
+  fallback tunnels remain usable (reserve 1200-byte native listeners for
+  CONNECT-UDP/TCP or IPv4-only CONNECT-IP, or keep the listener at >= 1350).
 - UDP GSO is opt-in because some virtual egress paths advertise it but drop
   super-packets. Enable it only after an external-path A/B test.
 - `enable_io_uring` enables the dedicated Linux per-shard `io_uring` loop

@@ -34,3 +34,13 @@ fn account_tunnel_quota_concurrency_cap_2() {
 fn account_tunnel_quota_shared_account_id_concurrency() {
     concurrency::account_tunnel_quota_shared_account_id_concurrency(2);
 }
+
+#[test]
+fn h2_ip_fin_drains_ptb_control_closed_first() {
+    concurrency::h2_ip_fin_drains_accepted_ptb_before_close(true);
+}
+
+#[test]
+fn h2_ip_fin_drains_ptb_ptb_closed_first() {
+    concurrency::h2_ip_fin_drains_accepted_ptb_before_close(false);
+}

@@ -366,29 +366,32 @@ pub(super) async fn serve(
     };
 
     let tun_to_client = async {
-        let mut ptb_open = true;
+        let mut drain = crate::tunnel::ip_mtu::H2IpDrainState::new();
         let tun_mtu = context.config.ip_proxy.tun_mtu;
         loop {
+            if drain.is_finished() {
+                return Ok::<_, anyhow::Error>(());
+            }
             let packet = tokio::select! {
                 biased;
-                control = control_receiver.recv() => {
-                    let Some(control) = control else {
-                        return Ok::<_, anyhow::Error>(());
-                    };
-                    send_data(&mut send, control, false).await?;
+                control = control_receiver.recv(), if drain.control_open => {
+                    match control {
+                        Some(control) => send_data(&mut send, control, false).await?,
+                        None => drain.close_control(),
+                    }
                     continue;
                 }
-                ptb = ptb_receiver.recv(), if ptb_open => {
+                ptb = ptb_receiver.recv(), if drain.ptb_open => {
                     match ptb {
                         Some(frame) => {
                             activity.touch();
                             send_data(&mut send, frame, false).await?;
                         }
-                        None => ptb_open = false,
+                        None => drain.close_ptb(),
                     }
                     continue;
                 }
-                packet = return_packets.recv() => {
+                packet = return_packets.recv(), if drain.accepts_tun_returns() => {
                     packet.ok_or_else(|| anyhow::anyhow!("HTTP/2 TUN return path closed"))?
                 }
             };
@@ -400,7 +403,6 @@ pub(super) async fn serve(
                 stream_id,
                 max_ip_packet,
                 tun_mtu,
-                context.shared.tun_gateways,
                 capsule_mode,
                 &mut capsule_pool,
                 &mut response_capsules,
@@ -425,7 +427,6 @@ pub(super) async fn serve(
                     stream_id,
                     max_ip_packet,
                     tun_mtu,
-                    context.shared.tun_gateways,
                     capsule_mode,
                     &mut capsule_pool,
                     &mut response_capsules,
@@ -446,8 +447,6 @@ pub(super) async fn serve(
             )
             .await?;
         }
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
     };
 
     let relay = {
@@ -478,7 +477,6 @@ fn handle_tun_return_packet(
     stream_id: u64,
     max_ip_packet: usize,
     tun_mtu: usize,
-    gateways: crate::icmp::GatewayAddresses,
     capsule_mode: IpCapsuleMode,
     capsule_pool: &mut CapsuleSlabPool,
     response_capsules: &mut BytesMut,
@@ -492,8 +490,12 @@ fn handle_tun_return_packet(
     }
     if packet.len() > max_ip_packet {
         metrics.record_ip_tunnel_oversize(1);
-        if let Ok(ptb) = crate::icmp::build_packet_too_big(packet, max_ip_packet, tun_mtu, gateways)
-            && ingress_ptb_limiter.try_take(Instant::now())
+        if let Ok(ptb) = crate::icmp::build_packet_too_big(
+            packet,
+            max_ip_packet,
+            tun_mtu,
+            crate::icmp::reverse_ptb_source(packet),
+        ) && ingress_ptb_limiter.try_take(Instant::now())
         {
             if let Some(tun) = tun {
                 if ptb_tun_send.is_full() {
@@ -639,10 +641,6 @@ mod tests {
         )
         .unwrap();
         let scope = ConnectIpScope::unscoped();
-        let gateways = crate::icmp::GatewayAddresses {
-            ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
-            ipv6: Some("fd00::1".parse().unwrap()),
-        };
         let mut pool = CapsuleSlabPool::new();
         let mut response_capsules = BytesMut::new();
         let mut limiter = PacketTooBigLimiter::new(Instant::now());
@@ -664,7 +662,6 @@ mod tests {
                 0,
                 1280,
                 1280,
-                gateways,
                 IpCapsuleMode::Standard,
                 &mut pool,
                 &mut response_capsules,
@@ -681,7 +678,7 @@ mod tests {
                 .contains("reason=\"ip_tunnel_oversize\"} 0\n")
         );
 
-        // Oversized valid IPv4 DF=1 packet -> ICMPv4 Frag Needed.
+        // Oversized valid IPv4 DF=1 packet -> ICMPv4 Frag Needed using leased client IP as outer src.
         let oversized_v4 = build_v4_udp(
             Ipv4Addr::new(198, 51, 100, 10),
             Ipv4Addr::new(10, 0, 0, 2),
@@ -696,7 +693,6 @@ mod tests {
             0,
             1280,
             1280,
-            gateways,
             IpCapsuleMode::Standard,
             &mut pool,
             &mut response_capsules,
@@ -706,11 +702,12 @@ mod tests {
             &shard_metrics,
         )
         .expect("IPv4 oversized ingress must emit ICMP Frag Needed");
+        assert_eq!(&ptb4[12..16], &[10, 0, 0, 2]);
         assert_eq!(ptb4[20], crate::icmp::ICMPV4_TYPE_DEST_UNREACHABLE);
         assert_eq!(ptb4[21], crate::icmp::ICMPV4_CODE_FRAG_NEEDED);
         assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1280);
 
-        // Oversized valid IPv6 packet -> ICMPv6 PTB.
+        // Oversized valid IPv6 packet -> ICMPv6 PTB using leased client IP as outer src.
         let oversized_v6 = build_v6_udp(
             "2001:db8::10".parse().unwrap(),
             "fd00::2".parse().unwrap(),
@@ -724,7 +721,6 @@ mod tests {
             0,
             1280,
             1280,
-            gateways,
             IpCapsuleMode::Standard,
             &mut pool,
             &mut response_capsules,
@@ -734,6 +730,10 @@ mod tests {
             &shard_metrics,
         )
         .expect("IPv6 oversized ingress must emit ICMPv6 PTB");
+        assert_eq!(
+            &ptb6[8..24],
+            &"fd00::2".parse::<Ipv6Addr>().unwrap().octets()
+        );
         assert_eq!(ptb6[40], crate::icmp::ICMPV6_TYPE_PACKET_TOO_BIG);
         assert_eq!(
             u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
@@ -751,7 +751,6 @@ mod tests {
                     0,
                     1280,
                     1280,
-                    gateways,
                     IpCapsuleMode::Standard,
                     &mut pool,
                     &mut response_capsules,
@@ -772,7 +771,6 @@ mod tests {
                 0,
                 1280,
                 1280,
-                gateways,
                 IpCapsuleMode::Standard,
                 &mut pool,
                 &mut response_capsules,

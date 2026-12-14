@@ -133,9 +133,17 @@ outgoing TUN MTU or the peer's negotiated HTTP/2 or native QUIC `DATAGRAM` paylo
 ceiling (`dgram_max_writable_len` minus framing), it is dropped without tearing
 down the tunnel and—subject to RFC 791/1812/4443 eligibility (IPv4 `DF=1` and
 Next-Hop MTU `>= 68`, IPv6 Next-Hop MTU `>= 1280`, non-fragmented initial
-packet, non-error ICMP types) and a per-tunnel per-direction burst-capped token
-bucket—the server returns an ICMPv4 Fragmentation Needed (`Type 3, Code 4`) or
-ICMPv6 Packet Too Big (`Type 2, Code 0`) packet to the originating endpoint.
+packet, non-error ICMP types and exclusion of ICMPv6 Redirect type 137 per RFC
+4443 §2.4(e.2)) and a per-tunnel per-direction burst-capped token bucket—the
+server returns an ICMPv4 Fragmentation Needed (`Type 3, Code 4`) or ICMPv6
+Packet Too Big (`Type 2, Code 0`) packet to the originating endpoint. Forward
+client-bound PTBs originate from the TUN gateway address; reverse TUN-bound PTBs
+originate from the validated leased client address (`orig_dst`) so Linux delivers
+them under default `accept_local = 0` and strict `rp_filter` without host sysctl
+changes or `CAP_NET_RAW`. For native HTTP/3 `DATAGRAM` tunnels carrying IPv6, if
+effective inner IP MTU is below `1280` bytes on setup, migration, PMTU updates,
+or forwarding (RFC 9484 §7.2), the server aborts the affected request stream with
+`H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels intact.
 
 The configured `cf-connect-ip` compatibility dialect retains its deployed URI
 behavior. See [URI template configuration](configuration.md#connect-ip) for the

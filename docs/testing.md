@@ -159,6 +159,14 @@ For native HTTP/3 DATAGRAM input after request FIN, use the same compiled
 sudo MASQUE_TEST_BIN_DIR=/absolute/path/to/test-executables tests/connect-ip-fin.sh
 ```
 
+For real Linux TUN reverse ICMP Packet Too Big delivery under default
+`accept_local = 0` (covering HTTP/2, HTTP/3 capsules, HTTP/3 native DATAGRAMs
+over Tokio, and HTTP/3 native DATAGRAMs over `io_uring`), run:
+
+```sh
+sudo MASQUE_TEST_BIN_DIR=/absolute/path/to/test-executables tests/connect-ip-ptb.sh
+```
+
 This verifies actual CONNECT-IP and `cf-connect-ip` TUN forwarding before FIN,
 then silent late-packet discard while a control reply is flow-control blocked,
 with TUN offload on and off. It also requires the complete control reply and

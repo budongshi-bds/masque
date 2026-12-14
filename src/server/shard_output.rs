@@ -123,8 +123,16 @@ impl Shard {
             {
                 client.deferred_send.discard();
                 client.pending_error_responses.clear();
-            } else if let Some(h3) = client.h3.as_mut() {
-                client.pending_error_responses.retry(h3, &mut client.quic);
+            } else {
+                let _ = Self::handle_path_events(
+                    Some(&self.shared),
+                    metrics,
+                    client,
+                    self.config.quic.discover_pmtu,
+                );
+                if let Some(h3) = client.h3.as_mut() {
+                    client.pending_error_responses.retry(h3, &mut client.quic);
+                }
             }
             client.flush_capsule_output();
             let pacing_horizon = client.pacing_horizon(pacing_timer);
@@ -372,8 +380,16 @@ impl Shard {
             {
                 client.deferred_send.discard();
                 client.pending_error_responses.clear();
-            } else if let Some(h3) = client.h3.as_mut() {
-                client.pending_error_responses.retry(h3, &mut client.quic);
+            } else {
+                let _ = Self::handle_path_events(
+                    Some(&self.shared),
+                    metrics,
+                    client,
+                    self.config.quic.discover_pmtu,
+                );
+                if let Some(h3) = client.h3.as_mut() {
+                    client.pending_error_responses.retry(h3, &mut client.quic);
+                }
             }
             client.flush_capsule_output();
             let pacing_horizon = client.pacing_horizon(crate::connection::PacingTimer::Precise);

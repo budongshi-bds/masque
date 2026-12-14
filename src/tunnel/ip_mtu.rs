@@ -16,6 +16,8 @@ pub const DEFAULT_PMTUD_MAX_PROBES: u8 = 3;
 pub const PTB_BURST_TOKENS: u32 = 8;
 /// Token refill interval in milliseconds (10 tokens/sec sustained per direction).
 pub const PTB_REFILL_INTERVAL_MS: u64 = 100;
+/// Minimum IPv6 path MTU required by RFC 9484 §7.2 for QUIC DATAGRAM carriage.
+pub const IPV6_MIN_TUNNEL_MTU: usize = 1280;
 
 /// Return whether `value` is within the allowed `quic.pmtud_max_probes` range.
 #[inline]
@@ -44,6 +46,70 @@ pub const fn effective_h3_ip_mtu(
         return None;
     };
     Some(writable.saturating_sub(datagram_header_len))
+}
+
+/// Decide whether RFC 9484 §7.2 requires aborting an IPv6-capable CONNECT-IP
+/// tunnel over native QUIC DATAGRAMs because the effective inner IP MTU is below 1280.
+#[inline]
+pub const fn should_abort_h3_ipv6_tunnel(
+    native_datagrams: bool,
+    has_ipv6: bool,
+    effective_mtu: Option<usize>,
+) -> bool {
+    if !native_datagrams || !has_ipv6 {
+        return false;
+    }
+    match effective_mtu {
+        Some(mtu) => mtu < IPV6_MIN_TUNNEL_MTU,
+        None => true,
+    }
+}
+
+/// Open-channel tracking for HTTP/2 CONNECT-IP response draining after request FIN.
+///
+/// Ensures both the control-reply queue and the accepted PTB queue drain to
+/// completion before emitting response `END_STREAM`, while refusing to pull new
+/// TUN return packets once `control_open` closes on client FIN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2IpDrainState {
+    pub control_open: bool,
+    pub ptb_open: bool,
+}
+
+impl H2IpDrainState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            control_open: true,
+            ptb_open: true,
+        }
+    }
+
+    #[inline]
+    pub const fn is_finished(self) -> bool {
+        !self.control_open && !self.ptb_open
+    }
+
+    #[inline]
+    pub const fn accepts_tun_returns(self) -> bool {
+        self.control_open
+    }
+
+    #[inline]
+    pub const fn close_control(&mut self) {
+        self.control_open = false;
+    }
+
+    #[inline]
+    pub const fn close_ptb(&mut self) {
+        self.ptb_open = false;
+    }
+}
+
+impl Default for H2IpDrainState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Advance a pure token-bucket rate limiter by `elapsed_millis` and consume one
@@ -142,6 +208,28 @@ mod tests {
         assert_eq!(effective_h3_ip_mtu(None, 2), None);
         assert_eq!(effective_h3_ip_mtu(Some(1), 2), Some(0));
         assert_eq!(effective_h3_ip_mtu(Some(1300), 2), Some(1298));
+
+        assert!(!should_abort_h3_ipv6_tunnel(false, true, None));
+        assert!(!should_abort_h3_ipv6_tunnel(false, true, Some(1200)));
+        assert!(!should_abort_h3_ipv6_tunnel(true, false, None));
+        assert!(!should_abort_h3_ipv6_tunnel(true, false, Some(1200)));
+        assert!(should_abort_h3_ipv6_tunnel(true, true, None));
+        assert!(should_abort_h3_ipv6_tunnel(true, true, Some(1279)));
+        assert!(!should_abort_h3_ipv6_tunnel(true, true, Some(1280)));
+        assert!(!should_abort_h3_ipv6_tunnel(true, true, Some(1350)));
+
+        let mut drain_a = H2IpDrainState::new();
+        assert!(!drain_a.is_finished() && drain_a.accepts_tun_returns());
+        drain_a.close_control();
+        assert!(!drain_a.is_finished() && !drain_a.accepts_tun_returns());
+        drain_a.close_ptb();
+        assert!(drain_a.is_finished() && !drain_a.accepts_tun_returns());
+
+        let mut drain_b = H2IpDrainState::default();
+        drain_b.close_ptb();
+        assert!(!drain_b.is_finished() && drain_b.accepts_tun_returns());
+        drain_b.close_control();
+        assert!(drain_b.is_finished() && !drain_b.accepts_tun_returns());
     }
 
     #[test]

@@ -18,12 +18,45 @@ pub const ICMPV4_TYPE_DEST_UNREACHABLE: u8 = 3;
 pub const ICMPV4_CODE_FRAG_NEEDED: u8 = 4;
 pub const ICMPV6_TYPE_PACKET_TOO_BIG: u8 = 2;
 pub const ICMPV6_CODE_PACKET_TOO_BIG: u8 = 0;
+/// ICMPv6 Redirect message type (RFC 4861 §4.5, excluded from ICMP errors by RFC 4443 §2.4(e.2)).
+pub const ICMPV6_TYPE_REDIRECT: u8 = 137;
 
-/// TUN gateway addresses used as the source IP for proxy-generated ICMP errors.
+/// Source addresses used for proxy-generated ICMP errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GatewayAddresses {
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
+}
+
+impl GatewayAddresses {
+    /// Construct single-family source addresses for a TUN-bound reverse PTB.
+    pub const fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self {
+                ipv4: Some(v4),
+                ipv6: None,
+            },
+            IpAddr::V6(v6) => Self {
+                ipv4: None,
+                ipv6: Some(v6),
+            },
+        }
+    }
+}
+
+/// Select the outer source IP for a TUN-bound reverse ICMP Packet Too Big.
+///
+/// Linux drops ingress IPv4 packets on an interface when their source address is
+/// local to that interface (`accept_local = 0` by default). For a validated TUN
+/// return packet (`orig_src -> orig_dst`), `orig_dst` is the tunnel's leased
+/// non-local client address routed back out through the TUN device, so using
+/// `orig_dst` satisfies default `accept_local = 0` and strict `rp_filter = 1`
+/// without host sysctl changes or `CAP_NET_RAW`.
+pub fn reverse_ptb_source(packet: &[u8]) -> GatewayAddresses {
+    let Ok(info) = ip_packet::parse(packet) else {
+        return GatewayAddresses::default();
+    };
+    GatewayAddresses::from_ip(info.dst)
 }
 
 /// Reasons an oversized inner IP packet did not produce a Packet Too Big message.
@@ -42,7 +75,10 @@ pub enum PacketTooBigSkip {
 
 /// Validated synthesis parameters for an ICMPv4/ICMPv6 Packet Too Big response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PacketTooBigPlan {
+pub struct PacketTooBigPlan(PacketTooBigPlanInner);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketTooBigPlanInner {
     V4 {
         gateway: Ipv4Addr,
         dst: Ipv4Addr,
@@ -62,16 +98,52 @@ pub enum PacketTooBigPlan {
 impl PacketTooBigPlan {
     /// Number of bytes from the triggering packet to quote inside the ICMP payload.
     pub const fn quote_len(self) -> usize {
-        match self {
-            Self::V4 { quote_len, .. } | Self::V6 { quote_len, .. } => quote_len,
+        match self.0 {
+            PacketTooBigPlanInner::V4 { quote_len, .. }
+            | PacketTooBigPlanInner::V6 { quote_len, .. } => quote_len,
         }
     }
 
     /// Total length of the synthesized IP + ICMP error packet.
     pub const fn total_len(self) -> usize {
-        match self {
-            Self::V4 { total_len, .. } | Self::V6 { total_len, .. } => total_len,
+        match self.0 {
+            PacketTooBigPlanInner::V4 { total_len, .. }
+            | PacketTooBigPlanInner::V6 { total_len, .. } => total_len,
         }
+    }
+
+    /// Advertised Next-Hop MTU written into the ICMP header.
+    pub const fn next_hop_mtu(self) -> u32 {
+        match self.0 {
+            PacketTooBigPlanInner::V4 { next_hop_mtu, .. } => next_hop_mtu as u32,
+            PacketTooBigPlanInner::V6 { next_hop_mtu, .. } => next_hop_mtu,
+        }
+    }
+
+    /// Outer IP source address selected for the ICMP error packet.
+    pub const fn source(self) -> IpAddr {
+        match self.0 {
+            PacketTooBigPlanInner::V4 { gateway, .. } => IpAddr::V4(gateway),
+            PacketTooBigPlanInner::V6 { gateway, .. } => IpAddr::V6(gateway),
+        }
+    }
+
+    /// Outer IP destination address (the triggering packet's source IP).
+    pub const fn destination(self) -> IpAddr {
+        match self.0 {
+            PacketTooBigPlanInner::V4 { dst, .. } => IpAddr::V4(dst),
+            PacketTooBigPlanInner::V6 { dst, .. } => IpAddr::V6(dst),
+        }
+    }
+
+    /// Whether this plan encodes an ICMPv4 Fragmentation Needed message.
+    pub const fn is_ipv4(self) -> bool {
+        matches!(self.0, PacketTooBigPlanInner::V4 { .. })
+    }
+
+    /// Whether this plan encodes an ICMPv6 Packet Too Big message.
+    pub const fn is_ipv6(self) -> bool {
+        matches!(self.0, PacketTooBigPlanInner::V6 { .. })
     }
 }
 
@@ -248,13 +320,13 @@ fn plan_v4_ptb(
         return Err(PacketTooBigSkip::OutputBudgetTooSmall);
     }
     let quote_len = ip_len.min(max_total - 28);
-    Ok(PacketTooBigPlan::V4 {
+    Ok(PacketTooBigPlan(PacketTooBigPlanInner::V4 {
         gateway,
         dst: orig_src,
         next_hop_mtu: mtu_u16,
         quote_len,
         total_len: 28 + quote_len,
-    })
+    }))
 }
 
 fn plan_v6_ptb(
@@ -299,8 +371,9 @@ fn plan_v6_ptb(
         let Some(&icmp_type) = packet_prefix.get(upper_offset) else {
             return Err(PacketTooBigSkip::MalformedPacket);
         };
-        // RFC 4443 §2.1 & §2.4(e.1): types 0..=127 are ICMPv6 error messages.
-        if icmp_type < 128 {
+        // RFC 4443 §2.1 & §2.4(e.1)-(e.2): never send ICMPv6 errors in response
+        // to ICMPv6 error messages (types 0..=127) or Redirect messages (type 137).
+        if icmp_type < 128 || icmp_type == ICMPV6_TYPE_REDIRECT {
             return Err(PacketTooBigSkip::IcmpErrorLoop);
         }
     }
@@ -318,13 +391,13 @@ fn plan_v6_ptb(
         return Err(PacketTooBigSkip::OutputBudgetTooSmall);
     }
     let quote_len = ip_len.min(max_total - 48);
-    Ok(PacketTooBigPlan::V6 {
+    Ok(PacketTooBigPlan(PacketTooBigPlanInner::V6 {
         gateway,
         dst: orig_src,
         next_hop_mtu: mtu_u32,
         quote_len,
         total_len: 48 + quote_len,
-    })
+    }))
 }
 
 /// Encode a planned ICMP Packet Too Big packet into `out`, returning its length.
@@ -333,20 +406,27 @@ pub fn encode_packet_too_big(
     quoted: &[u8],
     out: &mut [u8],
 ) -> Result<usize, PacketTooBigSkip> {
-    let quote_len = plan.quote_len();
-    let total_len = plan.total_len();
-    if quoted.len() < quote_len || out.len() < total_len {
-        return Err(PacketTooBigSkip::OutputBudgetTooSmall);
-    }
-
-    match plan {
-        PacketTooBigPlan::V4 {
+    match plan.0 {
+        PacketTooBigPlanInner::V4 {
             gateway,
             dst,
             next_hop_mtu,
             quote_len,
             total_len,
         } => {
+            let Some(expected_total) = 28usize.checked_add(quote_len) else {
+                return Err(PacketTooBigSkip::MalformedPacket);
+            };
+            if quote_len == 0
+                || total_len != expected_total
+                || total_len > IPV4_ICMP_MAX_PACKET_LEN
+                || next_hop_mtu < IPV4_MIN_MTU
+            {
+                return Err(PacketTooBigSkip::MalformedPacket);
+            }
+            if quoted.len() < quote_len || out.len() < total_len {
+                return Err(PacketTooBigSkip::OutputBudgetTooSmall);
+            }
             out[28..total_len].copy_from_slice(&quoted[..quote_len]);
             out[..20].fill(0);
             out[0] = 0x45;
@@ -367,13 +447,26 @@ pub fn encode_packet_too_big(
             out[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
             Ok(total_len)
         }
-        PacketTooBigPlan::V6 {
+        PacketTooBigPlanInner::V6 {
             gateway,
             dst,
             next_hop_mtu,
             quote_len,
             total_len,
         } => {
+            let Some(expected_total) = 48usize.checked_add(quote_len) else {
+                return Err(PacketTooBigSkip::MalformedPacket);
+            };
+            if quote_len < 40
+                || total_len != expected_total
+                || total_len > IPV6_ICMP_MAX_PACKET_LEN
+                || next_hop_mtu < IPV6_MIN_MTU
+            {
+                return Err(PacketTooBigSkip::MalformedPacket);
+            }
+            if quoted.len() < quote_len || out.len() < total_len {
+                return Err(PacketTooBigSkip::OutputBudgetTooSmall);
+            }
             let icmp_len = 8 + quote_len;
             out[48..total_len].copy_from_slice(&quoted[..quote_len]);
             out[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
@@ -684,6 +777,135 @@ mod tests {
             build_packet_too_big(&pkt, 1280, 87, gateways),
             Err(PacketTooBigSkip::OutputBudgetTooSmall)
         );
+
+        // RFC 4443 §2.4(e.2): ICMPv6 Redirect (type 137) must not generate PTB
+        // whether directly under IPv6 or after extension headers, whereas
+        // informational NDP types 135/136 still generate PTB.
+        let mut redirect = vec![0u8; 1310];
+        redirect[0] = ICMPV6_TYPE_REDIRECT;
+        assert_eq!(
+            build_packet_too_big(
+                &make_v6_packet(client, target, 58, &redirect),
+                1280,
+                1280,
+                gateways
+            ),
+            Err(PacketTooBigSkip::IcmpErrorLoop)
+        );
+        let mut hbh_dest_redirect = vec![0u8; 1310];
+        hbh_dest_redirect[0] = 60; // Hop-by-Hop -> Destination Options
+        hbh_dest_redirect[8] = 58; // Destination Options -> ICMPv6
+        hbh_dest_redirect[16] = ICMPV6_TYPE_REDIRECT;
+        assert_eq!(
+            build_packet_too_big(
+                &make_v6_packet(client, target, 0, &hbh_dest_redirect),
+                1280,
+                1280,
+                gateways
+            ),
+            Err(PacketTooBigSkip::IcmpErrorLoop)
+        );
+        for allowed_type in [135u8, 136] {
+            let mut ndp = vec![0u8; 1310];
+            ndp[0] = 60;
+            ndp[8] = 58;
+            ndp[16] = allowed_type;
+            assert!(
+                build_packet_too_big(
+                    &make_v6_packet(client, target, 0, &ndp),
+                    1280,
+                    1280,
+                    gateways
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_ptb_source_and_malformed_plan_encoding_are_safe() {
+        let client4 = Ipv4Addr::new(10, 0, 0, 2);
+        let remote4 = Ipv4Addr::new(198, 51, 100, 10);
+        let v4 = make_v4_packet(remote4, client4, 17, 5, 0x4000, &[0; 1300]);
+        assert_eq!(
+            reverse_ptb_source(&v4),
+            GatewayAddresses::from_ip(IpAddr::V4(client4))
+        );
+
+        let client6: Ipv6Addr = "fd00::2".parse().unwrap();
+        let remote6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let v6 = make_v6_packet(remote6, client6, 17, &[0; 1300]);
+        assert_eq!(
+            reverse_ptb_source(&v6),
+            GatewayAddresses::from_ip(IpAddr::V6(client6))
+        );
+        assert_eq!(reverse_ptb_source(&[0xff]), GatewayAddresses::default());
+
+        let quoted = [0x45u8; 64];
+        let mut out = [0u8; 128];
+        for bad_v4 in [
+            PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+                gateway: client4,
+                dst: remote4,
+                next_hop_mtu: 1280,
+                quote_len: 0,
+                total_len: 28,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+                gateway: client4,
+                dst: remote4,
+                next_hop_mtu: 1280,
+                quote_len: 20,
+                total_len: 10,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+                gateway: client4,
+                dst: remote4,
+                next_hop_mtu: 1280,
+                quote_len: usize::MAX - 1,
+                total_len: usize::MAX,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+                gateway: client4,
+                dst: remote4,
+                next_hop_mtu: 67,
+                quote_len: 28,
+                total_len: 56,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+                gateway: client4,
+                dst: remote4,
+                next_hop_mtu: 1280,
+                quote_len: IPV4_ICMP_MAX_PACKET_LEN,
+                total_len: 28 + IPV4_ICMP_MAX_PACKET_LEN,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V6 {
+                gateway: client6,
+                dst: remote6,
+                next_hop_mtu: 1280,
+                quote_len: 39,
+                total_len: 87,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V6 {
+                gateway: client6,
+                dst: remote6,
+                next_hop_mtu: 1279,
+                quote_len: 40,
+                total_len: 88,
+            }),
+            PacketTooBigPlan(PacketTooBigPlanInner::V6 {
+                gateway: client6,
+                dst: remote6,
+                next_hop_mtu: 1280,
+                quote_len: usize::MAX,
+                total_len: usize::MAX,
+            }),
+        ] {
+            assert_eq!(
+                encode_packet_too_big(bad_v4, &quoted, &mut out),
+                Err(PacketTooBigSkip::MalformedPacket)
+            );
+        }
     }
 }
 
@@ -736,14 +958,16 @@ fn production_icmp_ptb_plan_safety() {
         assert!(packet_len > next_hop_mtu);
         assert!(plan.total_len() <= max_output_len);
         assert!(plan.quote_len() > 0);
-        match plan {
-            PacketTooBigPlan::V4 {
+        match plan.0 {
+            PacketTooBigPlanInner::V4 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len,
                 total_len,
             } => {
+                assert!(plan.is_ipv4() && !plan.is_ipv6());
+                assert!(plan.next_hop_mtu() == u32::from(mtu));
                 assert!(mtu >= IPV4_MIN_MTU);
                 assert!(usize::from(mtu) == next_hop_mtu);
                 assert!(total_len == 28 + quote_len);
@@ -751,13 +975,15 @@ fn production_icmp_ptb_plan_safety() {
                 assert!(is_valid_ipv4_gateway(gateway));
                 assert_ne!(u32::from(gateway), u32::from(dst));
             }
-            PacketTooBigPlan::V6 {
+            PacketTooBigPlanInner::V6 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len,
                 total_len,
             } => {
+                assert!(plan.is_ipv6() && !plan.is_ipv4());
+                assert!(plan.next_hop_mtu() == mtu);
                 assert!(mtu >= IPV6_MIN_MTU);
                 assert!(mtu as usize == next_hop_mtu);
                 assert!(total_len == 48 + quote_len);
@@ -806,25 +1032,25 @@ fn production_icmp_ptb_encode_and_no_loop() {
         prefix[20..28].copy_from_slice(&payload);
 
         if let Ok(plan) = plan_packet_too_big(&prefix, packet_len, next_hop_mtu, 56, gateways) {
-            let PacketTooBigPlan::V4 {
+            let PacketTooBigPlanInner::V4 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len,
                 total_len,
-            } = plan
+            } = plan.0
             else {
                 panic!("expected IPv4 PTB plan");
             };
             assert_eq!(quote_len, 28);
             assert_eq!(total_len, 56);
-            let plan = PacketTooBigPlan::V4 {
+            let plan = PacketTooBigPlan(PacketTooBigPlanInner::V4 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len: 28,
                 total_len: 56,
-            };
+            });
             let mut out = [0u8; 56];
             let written = encode_packet_too_big(plan, &prefix, &mut out).unwrap();
             assert_eq!(written, 56);
@@ -902,25 +1128,25 @@ fn production_icmp_ptb_encode_and_no_loop() {
         prefix[40..48].copy_from_slice(&payload);
 
         if let Ok(plan) = plan_packet_too_big(&prefix, packet_len, next_hop_mtu, 96, gateways) {
-            let PacketTooBigPlan::V6 {
+            let PacketTooBigPlanInner::V6 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len,
                 total_len,
-            } = plan
+            } = plan.0
             else {
                 panic!("expected IPv6 PTB plan");
             };
             assert_eq!(quote_len, 48);
             assert_eq!(total_len, 96);
-            let plan = PacketTooBigPlan::V6 {
+            let plan = PacketTooBigPlan(PacketTooBigPlanInner::V6 {
                 gateway,
                 dst,
                 next_hop_mtu: mtu,
                 quote_len: 48,
                 total_len: 96,
-            };
+            });
             let mut out = [0u8; 96];
             let written = encode_packet_too_big(plan, &prefix, &mut out).unwrap();
             assert_eq!(written, 96);
@@ -976,6 +1202,107 @@ fn production_icmp_ptb_encode_and_no_loop() {
                 plan_packet_too_big(&inflated, 1400, 1280, 1280, gateways),
                 Err(PacketTooBigSkip::IcmpErrorLoop)
             );
+        }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn production_icmp_v6_error_and_redirect_suppression() {
+    let ext_case: u8 = kani::any();
+    let icmp_type: u8 = kani::any();
+    let mut prefix = [0u8; 64];
+    prefix[0] = 0x60;
+    prefix[4..6].copy_from_slice(&1300u16.to_be_bytes());
+    prefix[7] = 64;
+    prefix[8..24].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).octets());
+    prefix[24..40].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+
+    let upper_offset = match ext_case % 4 {
+        0 => {
+            prefix[6] = 58;
+            40
+        }
+        1 => {
+            prefix[6] = 0;
+            prefix[40] = 58;
+            prefix[41] = 0;
+            48
+        }
+        2 => {
+            prefix[6] = 44;
+            prefix[40] = 58;
+            48
+        }
+        _ => {
+            prefix[6] = 0;
+            prefix[40] = 60;
+            prefix[41] = 0;
+            prefix[48] = 58;
+            prefix[49] = 0;
+            56
+        }
+    };
+    prefix[upper_offset] = icmp_type;
+
+    let gateways = GatewayAddresses {
+        ipv4: None,
+        ipv6: Some(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+    };
+    let result = plan_packet_too_big(&prefix, 1340, 1280, 1280, gateways);
+    if icmp_type < 128 || icmp_type == ICMPV6_TYPE_REDIRECT {
+        assert_eq!(result, Err(PacketTooBigSkip::IcmpErrorLoop));
+    } else {
+        assert!(result.is_ok());
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn production_icmp_ptb_encode_never_panics() {
+    let is_v4: bool = kani::any();
+    let next_hop_mtu_u16: u16 = kani::any();
+    let next_hop_mtu_u32: u32 = kani::any();
+    let quote_len: usize = kani::any();
+    let total_len: usize = kani::any();
+    let quoted_len: usize = kani::any();
+    let out_len: usize = kani::any();
+    kani::assume(quoted_len <= 48);
+    kani::assume(out_len <= 96);
+
+    let quoted: [u8; 48] = kani::any();
+    let mut out: [u8; 96] = kani::any();
+
+    let plan = if is_v4 {
+        PacketTooBigPlan(PacketTooBigPlanInner::V4 {
+            gateway: Ipv4Addr::from(kani::any::<u32>()),
+            dst: Ipv4Addr::from(kani::any::<u32>()),
+            next_hop_mtu: next_hop_mtu_u16,
+            quote_len,
+            total_len,
+        })
+    } else {
+        PacketTooBigPlan(PacketTooBigPlanInner::V6 {
+            gateway: Ipv6Addr::from(kani::any::<u128>()),
+            dst: Ipv6Addr::from(kani::any::<u128>()),
+            next_hop_mtu: next_hop_mtu_u32,
+            quote_len,
+            total_len,
+        })
+    };
+
+    if let Ok(written) = encode_packet_too_big(plan, &quoted[..quoted_len], &mut out[..out_len]) {
+        assert_eq!(written, plan.total_len());
+        assert!(written <= out_len);
+        assert!(plan.quote_len() <= quoted_len);
+        if is_v4 {
+            assert!(plan.next_hop_mtu() >= u32::from(IPV4_MIN_MTU));
+            assert!(written <= IPV4_ICMP_MAX_PACKET_LEN);
+        } else {
+            assert!(plan.next_hop_mtu() >= IPV6_MIN_MTU);
+            assert!(written <= IPV6_ICMP_MAX_PACKET_LEN);
         }
     }
 }

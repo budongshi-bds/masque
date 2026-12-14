@@ -1,5 +1,7 @@
 //! HTTP/3 shard tunnels operations.
 
+use std::net::IpAddr;
+
 use super::*;
 use crate::connection::streams::PendingIpResponse;
 use crate::server::tun_dispatch::{
@@ -427,6 +429,40 @@ impl Shard {
             tunnel.assigned_addrs.push(*ip);
         }
 
+        // RFC 9484 §7.2: if a CONNECT-IP tunnel using native QUIC DATAGRAMs carries
+        // IPv6 and cannot carry the 1280-byte IPv6 minimum MTU, abort the request
+        // stream without admitting or leaking leases.
+        let effective_mtu = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+            client.quic.dgram_max_writable_len(),
+            tunnel.header.len(),
+        );
+        if crate::tunnel::ip_mtu::should_abort_h3_ipv6_tunnel(
+            client.native_datagrams(),
+            addresses.iter().any(IpAddr::is_ipv6),
+            effective_mtu,
+        ) {
+            shared
+                .address_pool
+                .lock()
+                .expect("address pool poisoned")
+                .release_all(&addresses);
+            client.streams.remove::<PendingIpResponse>(&stream_id);
+            client.request_datagrams.remove(&stream_id);
+            warn!(
+                stream_id,
+                effective_mtu = ?effective_mtu,
+                "aborting CONNECT-IP setup: native QUIC DATAGRAM MTU below IPv6 minimum 1280"
+            );
+            let error = quiche::h3::WireErrorCode::ConnectError as u64;
+            let _ = client
+                .quic
+                .stream_shutdown(stream_id, quiche::Shutdown::Read, error);
+            let _ = client
+                .quic
+                .stream_shutdown(stream_id, quiche::Shutdown::Write, error);
+            return;
+        }
+
         // Validate family intersection and bounded route advertisement before
         // acknowledging with 200 or publishing return routes.
         let capsules = match prepare_ip_setup_capsules(&addresses, &scope, &effective_ip_policy) {
@@ -582,6 +618,71 @@ impl Shard {
                 }
             }
         }
+    }
+
+    pub(super) fn abort_ip_tunnel(
+        shared: &Shared,
+        client: &mut ClientConnection,
+        stream_id: u64,
+        conn_idx: u64,
+        error: quiche::h3::WireErrorCode,
+    ) {
+        Self::teardown_ip_tunnel(shared, client, stream_id, conn_idx);
+        client.streams.remove::<PendingIpResponse>(&stream_id);
+        client.request_datagrams.remove(&stream_id);
+        let code = error as u64;
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Read, code);
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Write, code);
+    }
+
+    /// Enforce RFC 9484 §7.2 on established CONNECT-IP tunnels when native QUIC
+    /// DATAGRAMs are active: terminate any tunnel carrying IPv6 whose effective
+    /// inner IP MTU has fallen below 1280 bytes.
+    pub(super) fn enforce_ipv6_min_datagram_mtu(
+        shared: &Shared,
+        client: &mut ClientConnection,
+    ) -> bool {
+        if !client.native_datagrams() {
+            return false;
+        }
+        let dgram_max_writable = client.quic.dgram_max_writable_len();
+        let doomed: Vec<(u64, Option<usize>)> = client
+            .streams
+            .rows::<IpTunnel>()
+            .iter()
+            .filter_map(|(stream_id, tunnel)| {
+                let effective = crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+                    dgram_max_writable,
+                    tunnel.header.len(),
+                );
+                crate::tunnel::ip_mtu::should_abort_h3_ipv6_tunnel(
+                    true,
+                    tunnel.assigned_addrs.iter().any(IpAddr::is_ipv6),
+                    effective,
+                )
+                .then_some((*stream_id, effective))
+            })
+            .collect();
+        let conn_idx = client.index;
+        for (stream_id, effective_mtu) in &doomed {
+            warn!(
+                stream_id = *stream_id,
+                effective_mtu = ?effective_mtu,
+                "closing IPv6 CONNECT-IP tunnel: native QUIC DATAGRAM MTU below 1280"
+            );
+            Self::abort_ip_tunnel(
+                shared,
+                client,
+                *stream_id,
+                conn_idx,
+                quiche::h3::WireErrorCode::ConnectError,
+            );
+        }
+        !doomed.is_empty()
     }
 
     /// Release addresses and remove routes for a closing IP tunnel.

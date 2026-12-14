@@ -92,6 +92,7 @@ KANI_GROUPS = {
         "production_dns_header_validation", "production_dns_query_and_answer_roundtrip", "production_dns_name_pointer_bounds",
         "production_dns_snapshot_completeness", "production_dns_cname_chain_bounds",
         "production_internet_checksum_chunk_invariance", "production_icmp_ptb_plan_safety",
+        "production_icmp_v6_error_and_redirect_suppression", "production_icmp_ptb_encode_never_panics",
         "production_icmp_ptb_encode_and_no_loop",
     }),
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),

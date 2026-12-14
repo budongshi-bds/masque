@@ -55,6 +55,10 @@ mod ipv6_fragments;
 #[path = "client_cert_connect_ip/ip_fragments.rs"]
 mod ip_fragments;
 
+#[cfg(target_os = "linux")]
+#[path = "client_cert_connect_ip/ip_ptb.rs"]
+mod ip_ptb;
+
 #[path = "client_cert_connect_ip/tcp_backpressure.rs"]
 mod tcp_backpressure;
 

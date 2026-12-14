@@ -1042,23 +1042,41 @@
         "ptb_limiter_enforces_burst_sub_ms_preservation_and_saturation",
         "validates_pmtud_max_probes_range_and_applies_to_quic_config",
         "handle_path_events_revalidates_pmtu_only_when_discover_pmtu_and_admission_allow",
+        "enforce_ipv6_min_datagram_mtu_closes_ipv6_tunnel_while_preserving_ipv4",
         "relay_tun_packet_native_datagram_emits_icmp_ptb_respecting_min_v6_mtu_and_rate_limit",
         "tun_return_packet_emits_rate_limited_icmp_ptb_only_for_allowed_traffic",
         "connect_ip_oversized_egress_returns_rate_limited_icmp_ptb_on_both_capsule_modes",
+        "connect_ip_final_oversized_frame_with_end_stream_delivers_ptb_before_response_fin",
         "connect_ip_oversized_native_datagram_returns_rate_limited_icmp_ptb_over_http3",
+        "connect_ip_oversized_h3_capsule_returns_rate_limited_icmp_ptb_without_resetting_stream",
+        "connect_ip_ipv6_native_datagram_aborts_below_min_mtu_while_ipv4_and_capsules_survive",
         "dplpmtud_configuration_and_migration_revalidation_over_http3"
       ],
       "evidence": [
         "production_internet_checksum_chunk_invariance",
         "production_icmp_ptb_plan_safety",
+        "production_icmp_v6_error_and_redirect_suppression",
+        "production_icmp_ptb_encode_never_panics",
         "production_icmp_ptb_encode_and_no_loop",
         "connect_ip_mtu_and_ptb_limiter",
+        "h2_ip_fin_drains_ptb_control_closed_first",
+        "h2_ip_fin_drains_ptb_ptb_closed_first",
         "verification/models/limits.smt2"
       ],
-      "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains) and full symbolic addresses/gateways, compositional IPv4 (56-byte, proto 6/17/1) / IPv6 (96-byte, proto 6/17/58) PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop over full symbolic addresses, lengths, MTU, and 8-byte payload, and saturating/burst-bounded ptb_limiter_step + effective_h3_ip_mtu + validate_pmtud_max_probes + should_revalidate_pmtu_on_migration helpers; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests verify native QUIC DATAGRAM and capsule PTB responses, policy-first suppression, rate limiting, and PMTU migration revalidation."
+      "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains including explicit RFC 4443 §2.4(e.2) Redirect type 137 suppression) and full symbolic addresses/gateways, total panic-freedom of encode_packet_too_big over arbitrary raw PacketTooBigPlan fields and slice bounds, compositional IPv4/IPv6 PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop, plus saturating/burst-bounded ptb_limiter_step, effective_h3_ip_mtu, RFC 9484 §7.2 should_abort_h3_ipv6_tunnel, H2IpDrainState, validate_pmtud_max_probes, and should_revalidate_pmtu_on_migration helpers; Loom checks H2 FIN + control/PTB draining orderings; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests (plus isolated Linux real-TUN E2E with default accept_local=0) verify native QUIC DATAGRAM and capsule PTB responses, non-local reverse PTB source selection, H3 IP capsule oversize separation, IPv6 min-MTU stream termination, H2 FIN PTB draining, and PMTU migration revalidation."
     }
   ],
   "concurrency": [
+    {
+      "source": "src/tunnel/ip_mtu.rs",
+      "component": "H2IpDrainState",
+      "contract": "Drain all queued control replies and accepted PTB frames across both closure orderings before finishing response stream, without pulling new TUN returns after request FIN.",
+      "tests": [
+        "h2_ip_fin_drains_ptb_control_closed_first",
+        "h2_ip_fin_drains_ptb_ptb_closed_first"
+      ],
+      "scope": "bounded Loom"
+    },
     {
       "source": "src/auth.rs",
       "component": "CachedSuccess",

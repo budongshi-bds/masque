@@ -1643,7 +1643,8 @@ fn account_shared_cap_consistency() {
 #[kani::unwind(10)]
 fn connect_ip_mtu_and_ptb_limiter() {
     use ip_mtu::{
-        MAX_PMTUD_MAX_PROBES, MIN_PMTUD_MAX_PROBES, effective_h3_ip_mtu, ptb_limiter_step,
+        H2IpDrainState, IPV6_MIN_TUNNEL_MTU, MAX_PMTUD_MAX_PROBES, MIN_PMTUD_MAX_PROBES,
+        effective_h3_ip_mtu, ptb_limiter_step, should_abort_h3_ipv6_tunnel,
         should_revalidate_pmtu_on_migration, validate_pmtud_max_probes,
     };
 
@@ -1667,6 +1668,30 @@ fn connect_ip_mtu_and_ptb_limiter() {
         (Some(w), Some(m)) => assert_eq!(m, w.saturating_sub(hdr_len)),
         _ => panic!("effective_h3_ip_mtu diverged from Option::map"),
     }
+
+    let native_datagrams: bool = kani::any();
+    let has_ipv6: bool = kani::any();
+    let effective_mtu: Option<usize> = kani::any();
+    assert_eq!(
+        should_abort_h3_ipv6_tunnel(native_datagrams, has_ipv6, effective_mtu),
+        native_datagrams && has_ipv6 && effective_mtu.is_none_or(|mtu| mtu < IPV6_MIN_TUNNEL_MTU)
+    );
+
+    let close_control_first: bool = kani::any();
+    let mut drain = H2IpDrainState::new();
+    assert!(!drain.is_finished() && drain.accepts_tun_returns());
+    if close_control_first {
+        drain.close_control();
+        assert!(!drain.is_finished());
+        assert!(!drain.accepts_tun_returns());
+        drain.close_ptb();
+    } else {
+        drain.close_ptb();
+        assert!(!drain.is_finished());
+        assert!(drain.accepts_tun_returns());
+        drain.close_control();
+    }
+    assert!(drain.is_finished() && !drain.accepts_tun_returns());
 
     let tokens: u32 = kani::any();
     let carry: u64 = kani::any();
