@@ -2251,10 +2251,15 @@ fn sighup_back_to_back_disable_or_remove_then_restore_permanently_revokes_sessio
                 let (r, _) = c
                     .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), true)
                     .unwrap();
-                let status = r.await.unwrap().status();
+                let res = r.await;
                 d.abort();
-                if status == StatusCode::NOT_FOUND {
-                    break;
+                match res {
+                    Ok(resp) if resp.status() == StatusCode::NOT_FOUND => break,
+                    Ok(_) => {}
+                    Err(error) if error.reason() == Some(h2::Reason::CANCEL) => {}
+                    Err(error) => {
+                        panic!("{label}: unexpected HTTP/2 poll error after reload 1: {error}")
+                    }
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,

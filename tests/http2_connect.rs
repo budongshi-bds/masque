@@ -163,12 +163,12 @@ fn raise_sighup() {
     assert!(status.success(), "kill -HUP failed");
 }
 
-async fn basic_connect_status(
+async fn try_basic_connect_status(
     client: &h2::client::SendRequest<Bytes>,
     username: &str,
     password: &str,
-) -> StatusCode {
-    let mut client = client.clone().ready().await.unwrap();
+) -> Result<StatusCode, h2::Error> {
+    let mut client = client.clone().ready().await?;
     let mut request = connect_request("127.0.0.1:9".parse().unwrap());
     request.headers_mut().insert(
         "proxy-authorization",
@@ -179,8 +179,18 @@ async fn basic_connect_status(
         .parse()
         .unwrap(),
     );
-    let (response, _) = client.send_request(request, true).unwrap();
-    response.await.unwrap().status()
+    let (response, _) = client.send_request(request, true)?;
+    response.await.map(|resp| resp.status())
+}
+
+async fn basic_connect_status(
+    client: &h2::client::SendRequest<Bytes>,
+    username: &str,
+    password: &str,
+) -> StatusCode {
+    try_basic_connect_status(client, username, password)
+        .await
+        .unwrap()
 }
 
 async fn connect_h2(
@@ -1059,8 +1069,11 @@ async fn basic_users_reload_on_an_established_http2_connection() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if basic_connect_status(&client, "alice", "old-secret").await == StatusCode::NOT_FOUND {
-            break;
+        match try_basic_connect_status(&client, "alice", "old-secret").await {
+            Ok(StatusCode::NOT_FOUND) => break,
+            Ok(_) => {}
+            Err(error) if error.reason() == Some(h2::Reason::CANCEL) => {}
+            Err(error) => panic!("unexpected HTTP/2 poll error after SIGHUP: {error}"),
         }
         assert!(
             tokio::time::Instant::now() < deadline,
