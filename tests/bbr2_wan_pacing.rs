@@ -248,198 +248,194 @@ struct DelayedPacket {
 }
 
 /// Symmetric loopback UDP delay relay introducing a fixed one-way latency in
-/// each direction while coalescing sub-millisecond burst gaps to avoid OS sleep
-/// slack throttling on virtualized runners.
+/// each direction via a single-thread Tokio reactor (`kqueue`/`epoll`) while
+/// coalescing sub-millisecond burst gaps.
+///
+/// Driving timers through `tokio::time` on a current-thread runtime avoids
+/// per-call `std::thread::sleep` / `nanosleep` coalescing slack under macOS
+/// non-interactive QoS tiers without spinning.
 struct UdpDelayRelay {
     client_entry: SocketAddr,
-    stop: Arc<AtomicBool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     stats: Arc<RelayStats>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+async fn flush_due_packets(
+    sock: &tokio::net::UdpSocket,
+    target: SocketAddr,
+    queue: &mut VecDeque<DelayedPacket>,
+    spare_bufs: &mut Vec<Vec<u8>>,
+    stats: &RelayStats,
+) {
+    const MAX_SPARE_BUFFERS: usize = 512;
+    const MAX_RECYCLED_CAPACITY: usize = 2048;
+
+    let cutoff = Instant::now() + RELAY_COALESCE_TOLERANCE;
+    while queue.front().is_some_and(|pkt| pkt.release_at <= cutoff) {
+        let mut pkt = queue.pop_front().expect("checked non-empty queue front");
+        let sent_at = match sock.try_send_to(&pkt.payload, target) {
+            Ok(_) => Some(Instant::now()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => sock
+                .send_to(&pkt.payload, target)
+                .await
+                .ok()
+                .map(|_| Instant::now()),
+            Err(_) => None,
+        };
+        if let Some(sent_at) = sent_at {
+            stats.record(pkt.enqueued_at, pkt.release_at, sent_at);
+        }
+        pkt.payload.clear();
+        if pkt.payload.capacity() <= MAX_RECYCLED_CAPACITY && spare_bufs.len() < MAX_SPARE_BUFFERS {
+            spare_bufs.push(pkt.payload);
+        }
+    }
+}
+
+fn push_delayed_packet(
+    queue: &mut VecDeque<DelayedPacket>,
+    spare_bufs: &mut Vec<Vec<u8>>,
+    data: &[u8],
+    one_way_delay: Duration,
+) {
+    let enqueued_at = Instant::now();
+    let release_at = enqueued_at + one_way_delay;
+    let mut payload = spare_bufs.pop().unwrap_or_default();
+    payload.extend_from_slice(data);
+    queue.push_back(DelayedPacket {
+        enqueued_at,
+        release_at,
+        payload,
+    });
 }
 
 impl UdpDelayRelay {
     fn start(server_addr: SocketAddr, one_way_delay: Duration) -> Self {
-        let client_sock = Arc::new(UdpSocket::bind(ephemeral_addr()).unwrap());
-        let server_sock = Arc::new(UdpSocket::bind(ephemeral_addr()).unwrap());
-        enlarge_udp_buffers(&client_sock);
-        enlarge_udp_buffers(&server_sock);
-        client_sock
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        server_sock
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        let client_std = UdpSocket::bind(ephemeral_addr()).unwrap();
+        let server_std = UdpSocket::bind(ephemeral_addr()).unwrap();
+        enlarge_udp_buffers(&client_std);
+        enlarge_udp_buffers(&server_std);
+        client_std.set_nonblocking(true).unwrap();
+        server_std.set_nonblocking(true).unwrap();
 
-        let client_entry = client_sock.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let client_entry = client_std.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let stats = Arc::new(RelayStats::default());
-        let client_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let stats_clone = Arc::clone(&stats);
 
-        let (c2s_tx, c2s_rx) = std::sync::mpsc::channel::<DelayedPacket>();
-        let (s2c_tx, s2c_rx) = std::sync::mpsc::channel::<DelayedPacket>();
+        let thread = std::thread::spawn(move || {
+            const MAX_DRAIN_PER_TICK: usize = 64;
 
-        let t_c_reader = {
-            let sock = Arc::clone(&client_sock);
-            let stop = Arc::clone(&stop);
-            let client_peer = Arc::clone(&client_peer);
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 65_535];
-                while !stop.load(Ordering::Relaxed) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((len, src)) => {
-                            let enqueued_at = Instant::now();
-                            let release_at = enqueued_at + one_way_delay;
-                            {
-                                let mut guard = client_peer.lock().unwrap();
-                                if *guard != Some(src) {
-                                    *guard = Some(src);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let client_sock = tokio::net::UdpSocket::from_std(client_std).unwrap();
+                let server_sock = tokio::net::UdpSocket::from_std(server_std).unwrap();
+                let mut client_peer: Option<SocketAddr> = None;
+                let mut c2s: VecDeque<DelayedPacket> = VecDeque::new();
+                let mut s2c: VecDeque<DelayedPacket> = VecDeque::new();
+                let mut spare_bufs: Vec<Vec<u8>> = Vec::new();
+                let mut recv_buf = [0u8; 65_535];
+
+                let sleep = tokio::time::sleep_until(tokio::time::Instant::now());
+                tokio::pin!(sleep);
+                let mut armed_deadline: Option<Instant> = None;
+
+                loop {
+                    flush_due_packets(&server_sock, server_addr, &mut c2s, &mut spare_bufs, &stats_clone)
+                        .await;
+                    if let Some(target) = client_peer {
+                        flush_due_packets(&client_sock, target, &mut s2c, &mut spare_bufs, &stats_clone)
+                            .await;
+                    }
+
+                    let next_release = match (
+                        c2s.front().map(|pkt| pkt.release_at),
+                        client_peer.and_then(|_| s2c.front().map(|pkt| pkt.release_at)),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+
+                    if let Some(deadline) = next_release {
+                        if deadline <= Instant::now() + RELAY_COALESCE_TOLERANCE {
+                            continue;
+                        }
+                        if armed_deadline != Some(deadline) {
+                            sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::from_std(deadline));
+                            armed_deadline = Some(deadline);
+                        }
+                    } else {
+                        armed_deadline = None;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        _ = &mut sleep, if next_release.is_some() => {
+                            armed_deadline = None;
+                        }
+                        ready = client_sock.readable() => {
+                            if ready.is_err() {
+                                break;
+                            }
+                            for _ in 0..MAX_DRAIN_PER_TICK {
+                                match client_sock.try_recv_from(&mut recv_buf) {
+                                    Ok((len, src)) => {
+                                        if client_peer != Some(src) {
+                                            client_peer = Some(src);
+                                        }
+                                        push_delayed_packet(
+                                            &mut c2s,
+                                            &mut spare_bufs,
+                                            &recv_buf[..len],
+                                            one_way_delay,
+                                        );
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(_) => return,
                                 }
                             }
-                            if c2s_tx
-                                .send(DelayedPacket {
-                                    enqueued_at,
-                                    release_at,
-                                    payload: buf[..len].to_vec(),
-                                })
-                                .is_err()
-                            {
+                        }
+                        ready = server_sock.readable() => {
+                            if ready.is_err() {
                                 break;
                             }
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-
-        let t_c_sender = {
-            let sock = Arc::clone(&server_sock);
-            let stop = Arc::clone(&stop);
-            let stats = Arc::clone(&stats);
-            std::thread::spawn(move || {
-                let mut pending: VecDeque<DelayedPacket> = VecDeque::new();
-                while !stop.load(Ordering::Relaxed) {
-                    let next = match pending.pop_front() {
-                        Some(item) => item,
-                        None => match c2s_rx.recv_timeout(Duration::from_millis(20)) {
-                            Ok(item) => item,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        },
-                    };
-                    let wait = next.release_at.saturating_duration_since(Instant::now());
-                    if wait > RELAY_COALESCE_TOLERANCE {
-                        std::thread::sleep(wait);
-                    }
-                    let sent_at = Instant::now();
-                    if sock.send_to(&next.payload, server_addr).is_ok() {
-                        stats.record(next.enqueued_at, next.release_at, sent_at);
-                    }
-                    let burst_cutoff = sent_at + RELAY_COALESCE_TOLERANCE;
-                    while let Ok(item) = c2s_rx.try_recv() {
-                        if item.release_at <= burst_cutoff {
-                            let sent_at = Instant::now();
-                            if sock.send_to(&item.payload, server_addr).is_ok() {
-                                stats.record(item.enqueued_at, item.release_at, sent_at);
-                            }
-                        } else {
-                            pending.push_back(item);
-                            break;
-                        }
-                    }
-                }
-            })
-        };
-
-        let t_s_reader = {
-            let sock = Arc::clone(&server_sock);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 65_535];
-                while !stop.load(Ordering::Relaxed) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((len, src)) if src == server_addr => {
-                            let enqueued_at = Instant::now();
-                            let release_at = enqueued_at + one_way_delay;
-                            if s2c_tx
-                                .send(DelayedPacket {
-                                    enqueued_at,
-                                    release_at,
-                                    payload: buf[..len].to_vec(),
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-
-        let t_s_sender = {
-            let sock = Arc::clone(&client_sock);
-            let stop = Arc::clone(&stop);
-            let stats = Arc::clone(&stats);
-            let client_peer = Arc::clone(&client_peer);
-            std::thread::spawn(move || {
-                let mut pending: VecDeque<DelayedPacket> = VecDeque::new();
-                while !stop.load(Ordering::Relaxed) {
-                    let next = match pending.pop_front() {
-                        Some(item) => item,
-                        None => match s2c_rx.recv_timeout(Duration::from_millis(20)) {
-                            Ok(item) => item,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        },
-                    };
-                    let wait = next.release_at.saturating_duration_since(Instant::now());
-                    if wait > RELAY_COALESCE_TOLERANCE {
-                        std::thread::sleep(wait);
-                    }
-                    if let Some(target) = *client_peer.lock().unwrap() {
-                        let sent_at = Instant::now();
-                        if sock.send_to(&next.payload, target).is_ok() {
-                            stats.record(next.enqueued_at, next.release_at, sent_at);
-                        }
-                        let burst_cutoff = sent_at + RELAY_COALESCE_TOLERANCE;
-                        while let Ok(item) = s2c_rx.try_recv() {
-                            if item.release_at <= burst_cutoff {
-                                let sent_at = Instant::now();
-                                if sock.send_to(&item.payload, target).is_ok() {
-                                    stats.record(item.enqueued_at, item.release_at, sent_at);
+                            for _ in 0..MAX_DRAIN_PER_TICK {
+                                match server_sock.try_recv_from(&mut recv_buf) {
+                                    Ok((len, src)) if src == server_addr => {
+                                        push_delayed_packet(
+                                            &mut s2c,
+                                            &mut spare_bufs,
+                                            &recv_buf[..len],
+                                            one_way_delay,
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(_) => return,
                                 }
-                            } else {
-                                pending.push_back(item);
-                                break;
                             }
                         }
                     }
                 }
-            })
-        };
+            });
+        });
 
         Self {
             client_entry,
-            stop,
+            stop: Some(stop_tx),
             stats,
-            threads: vec![t_c_reader, t_c_sender, t_s_reader, t_s_sender],
+            thread: Some(thread),
         }
     }
 
@@ -450,8 +446,10 @@ impl UdpDelayRelay {
 
 impl Drop for UdpDelayRelay {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        for handle in self.threads.drain(..) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
@@ -506,10 +504,12 @@ fn recv_drain(client: &mut Client) -> usize {
                     Ok(_) | Err(quiche::Error::Done) => {}
                     Err(err) => panic!("client QUIC recv failed: {err}"),
                 }
-                client
-                    .socket
-                    .set_nonblocking(true)
-                    .expect("switch to nonblocking drain");
+                if packets == 1 {
+                    client
+                        .socket
+                        .set_nonblocking(true)
+                        .expect("switch to nonblocking drain");
+                }
             }
             Err(err)
                 if matches!(
@@ -933,6 +933,7 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
     let mut max_stall_gap = Duration::ZERO;
     let mut downloaded = 0usize;
     let mut tcp_finished = false;
+    static EXPECTED_BODY_CHUNK: [u8; 64 * 1024] = [0x5A; 64 * 1024];
     let mut body_buf = [0u8; 64 * 1024];
     let mut dgram_buf = [0u8; 2048];
     let mut udp_echo_rtts_ms = Vec::new();
@@ -986,7 +987,7 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
                         tcp_stream,
                         &mut body_buf,
                     ) {
-                        assert!(body_buf[..len].iter().all(|b| *b == 0x5A));
+                        assert_eq!(body_buf[..len], EXPECTED_BODY_CHUNK[..len]);
                         if len > 0 {
                             let now = Instant::now();
                             if first_data_at.is_some() {
@@ -1125,6 +1126,53 @@ fn run_download(options: DownloadOptions) -> WanRunStats {
         io_uring_shards,
         udp_echo_rtts_ms,
     }
+}
+
+#[test]
+fn udp_delay_relay_forwards_bidirectionally_in_order_and_stops_cleanly() {
+    let echo = UdpSocket::bind(ephemeral_addr()).unwrap();
+    echo.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_echo = Arc::clone(&stop);
+    let echo_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while !stop_echo.load(Ordering::Relaxed) {
+            if let Ok((len, src)) = echo.recv_from(&mut buf) {
+                let _ = echo.send_to(&buf[..len], src);
+            }
+        }
+    });
+
+    let relay = UdpDelayRelay::start(echo_addr, Duration::from_millis(20));
+    let client = UdpSocket::bind(ephemeral_addr()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    for seq in 0u64..8 {
+        client
+            .send_to(&seq.to_le_bytes(), relay.client_entry)
+            .unwrap();
+    }
+
+    let mut buf = [0u8; 64];
+    for expected in 0u64..8 {
+        let (len, _) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(u64::from_le_bytes(buf[..8].try_into().unwrap()), expected);
+    }
+
+    let (avg_delay_ms, max_delay_ms, _, _) = relay.snapshot();
+    assert!(
+        avg_delay_ms >= 15.0,
+        "expected relayed packets to observe at least ~20ms one-way delay (got {avg_delay_ms:.2}ms)"
+    );
+    assert!(max_delay_ms >= avg_delay_ms);
+
+    drop(relay);
+    stop.store(true, Ordering::Release);
+    echo_thread.join().unwrap();
 }
 
 #[test]
