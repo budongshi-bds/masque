@@ -1739,7 +1739,8 @@ fn connect_ip_mtu_and_ptb_limiter() {
 fn connect_ip_ipv6_pmtud_state_machine() {
     use ip_mtu::{
         IPV6_MIN_TUNNEL_MTU, Ipv6MtuStatus, MIN_QUIC_DGRAM_FRAME_OVERHEAD,
-        MIN_QUIC_PACKET_OVERHEAD, classify_h3_ipv6_mtu, max_probable_h3_ip_mtu,
+        MIN_QUIC_PACKET_OVERHEAD, QUIC_DGRAM_FRAME_OVERHEAD, classify_h3_ipv6_mtu,
+        max_probable_h3_ip_mtu, validated_h3_ip_mtu,
     };
 
     let local_max: usize = kani::any();
@@ -1772,13 +1773,34 @@ fn connect_ip_ipv6_pmtud_state_machine() {
     }
 
     let native_datagrams: bool = kani::any();
+    let has_writable: bool = kani::any();
+    let writable_raw: usize = kani::any();
+    let dgram_writable = has_writable.then_some(writable_raw);
+    let has_active_pmtu: bool = kani::any();
+    let active_pmtu_raw: usize = kani::any();
+    let active_path_pmtu = has_active_pmtu.then_some(active_pmtu_raw);
+    let dcid_len: usize = kani::any();
     let has_ipv6: bool = kani::any();
-    let has_effective: bool = kani::any();
-    let effective_raw: usize = kani::any();
-    let effective_mtu = has_effective.then_some(effective_raw);
     let discover_pmtu: bool = kani::any();
     let pmtu_confirmed: bool = kani::any();
     let probe_deadline_expired: bool = kani::any();
+
+    let effective_mtu = validated_h3_ip_mtu(dgram_writable, active_path_pmtu, dcid_len, hdr_len);
+    let path_overhead = MIN_QUIC_PACKET_OVERHEAD
+        .saturating_add(dcid_len)
+        .saturating_add(QUIC_DGRAM_FRAME_OVERHEAD)
+        .saturating_add(hdr_len);
+    match (dgram_writable, active_path_pmtu, effective_mtu) {
+        (None, _, None) | (_, None, None) => {}
+        (Some(writable), Some(path_pmtu), Some(mtu)) => {
+            let writable_inner = writable.saturating_sub(hdr_len);
+            let path_inner = path_pmtu.saturating_sub(path_overhead);
+            assert_eq!(mtu, writable_inner.min(path_inner));
+            assert!(mtu <= writable_inner);
+            assert!(mtu <= path_inner);
+        }
+        _ => panic!("validated_h3_ip_mtu Some/None mismatch"),
+    }
 
     let status = classify_h3_ipv6_mtu(
         native_datagrams,
@@ -1792,43 +1814,66 @@ fn connect_ip_ipv6_pmtud_state_machine() {
 
     if !native_datagrams || !has_ipv6 {
         assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
-    } else if effective_mtu.is_some_and(|m| m >= IPV6_MIN_TUNNEL_MTU) {
-        // Server-created migrated paths can have pmtu_confirmed == false while
-        // effective_mtu >= 1280; those must always remain ConfirmedSufficient.
-        assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
-    } else if discover_pmtu
-        && !pmtu_confirmed
-        && !probe_deadline_expired
-        && ceiling.is_some_and(|c| c >= IPV6_MIN_TUNNEL_MTU)
-    {
-        // Active probing on a capable path must NEVER prematurely abort.
-        assert_eq!(status, Ipv6MtuStatus::Probing);
-
-        // Model every valid next transition out of Probing:
-        // 1) A probe succeeds and raises effective_mtu >= 1280.
-        let raised: usize = kani::any();
-        kani::assume(raised >= IPV6_MIN_TUNNEL_MTU);
-        assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(raised), true, true, ceiling, false),
-            Ipv6MtuStatus::ConfirmedSufficient
-        );
-        // 2) PMTUD finishes below 1280.
-        assert_eq!(
-            classify_h3_ipv6_mtu(true, true, effective_mtu, true, true, ceiling, false),
-            Ipv6MtuStatus::ConfirmedInsufficient
-        );
-        // 3) Probe timer expires while still below 1280.
-        assert_eq!(
-            classify_h3_ipv6_mtu(true, true, effective_mtu, true, false, ceiling, true),
-            Ipv6MtuStatus::ConfirmedInsufficient
-        );
     } else {
-        assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+        // Anti-candidate-inflation invariant: an unvalidated active path below 1280
+        // (or unknown active path PMTU) can never reach ConfirmedSufficient, regardless
+        // of how high dgram_max_writable_len is temporarily bumped during probing.
+        if active_path_pmtu.is_none_or(|p| p.saturating_sub(path_overhead) < IPV6_MIN_TUNNEL_MTU) {
+            assert_ne!(status, Ipv6MtuStatus::ConfirmedSufficient);
+        }
+        // Symmetric peer-DATAGRAM limit invariant: if dgram_writable minus header is
+        // below 1280, no validated active_path_pmtu can promote to ConfirmedSufficient.
+        if dgram_writable.is_none_or(|w| w.saturating_sub(hdr_len) < IPV6_MIN_TUNNEL_MTU) {
+            assert_ne!(status, Ipv6MtuStatus::ConfirmedSufficient);
+        }
+
+        if effective_mtu.is_some_and(|m| m >= IPV6_MIN_TUNNEL_MTU) {
+            // Both dgram_writable and active_path_pmtu satisfy >= 1280 (including
+            // server-created migrated paths whose active_path.pmtu reflects the
+            // initial path ceiling even when quic.pmtu() is None).
+            assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+        } else if discover_pmtu
+            && !pmtu_confirmed
+            && !probe_deadline_expired
+            && ceiling.is_some_and(|c| c >= IPV6_MIN_TUNNEL_MTU)
+        {
+            // Active probing on a capable path must NEVER prematurely abort.
+            assert_eq!(status, Ipv6MtuStatus::Probing);
+
+            // Model every valid next transition out of Probing:
+            // 1) A probe succeeds so validated active_path_pmtu & writable raise validated MTU >= 1280.
+            let raised_writable: usize = kani::any();
+            let raised_path_pmtu: usize = kani::any();
+            kani::assume(raised_writable.saturating_sub(hdr_len) >= IPV6_MIN_TUNNEL_MTU);
+            kani::assume(raised_path_pmtu.saturating_sub(path_overhead) >= IPV6_MIN_TUNNEL_MTU);
+            let raised_effective = validated_h3_ip_mtu(
+                Some(raised_writable),
+                Some(raised_path_pmtu),
+                dcid_len,
+                hdr_len,
+            );
+            assert_eq!(
+                classify_h3_ipv6_mtu(true, true, raised_effective, true, true, ceiling, false),
+                Ipv6MtuStatus::ConfirmedSufficient
+            );
+            // 2) PMTUD finishes below 1280.
+            assert_eq!(
+                classify_h3_ipv6_mtu(true, true, effective_mtu, true, true, ceiling, false),
+                Ipv6MtuStatus::ConfirmedInsufficient
+            );
+            // 3) Probe timer expires while still below 1280.
+            assert_eq!(
+                classify_h3_ipv6_mtu(true, true, effective_mtu, true, false, ceiling, true),
+                Ipv6MtuStatus::ConfirmedInsufficient
+            );
+        } else {
+            assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+        }
     }
 
     // Revalidating PMTU after migration (pmtu_confirmed resets to false with a fresh
-    // timer and temporarily lowered effective_mtu) enters Probing iff discover_pmtu
-    // is enabled and ceiling >= 1280.
+    // timer and temporarily lowered validated effective_mtu) enters Probing iff
+    // discover_pmtu is enabled and ceiling >= 1280.
     if native_datagrams
         && has_ipv6
         && discover_pmtu

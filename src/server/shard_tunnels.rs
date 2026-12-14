@@ -31,6 +31,8 @@ pub(super) struct Ipv6MtuPolicy {
 pub(super) struct QuicIpv6MtuSnapshot {
     pub(super) native_datagrams: bool,
     pub(super) dgram_max_writable_len: Option<usize>,
+    pub(super) active_path_pmtu: Option<usize>,
+    pub(super) dcid_len: usize,
     pub(super) pmtu_confirmed: bool,
     pub(super) peer_max_udp_payload_size: Option<u64>,
     pub(super) peer_max_datagram_frame_size: Option<u64>,
@@ -42,6 +44,8 @@ impl QuicIpv6MtuSnapshot {
         Self {
             native_datagrams: client.native_datagrams(),
             dgram_max_writable_len: client.quic.dgram_max_writable_len(),
+            active_path_pmtu: client.quic.path_stats().find(|p| p.active).map(|p| p.pmtu),
+            dcid_len: client.quic.destination_id().len(),
             pmtu_confirmed: client.quic.pmtu().is_some(),
             peer_max_udp_payload_size: peer_params.map(|p| p.max_udp_payload_size),
             peer_max_datagram_frame_size: peer_params.and_then(|p| p.max_datagram_frame_size),
@@ -56,8 +60,10 @@ impl QuicIpv6MtuSnapshot {
         probe_deadline_expired: bool,
     ) -> (Option<usize>, crate::tunnel::ip_mtu::Ipv6MtuStatus) {
         let effective_mtu = if self.native_datagrams {
-            crate::tunnel::ip_mtu::effective_h3_ip_mtu(
+            crate::tunnel::ip_mtu::validated_h3_ip_mtu(
                 self.dgram_max_writable_len,
+                self.active_path_pmtu,
+                self.dcid_len,
                 datagram_header_len,
             )
         } else {

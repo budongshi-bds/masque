@@ -144,11 +144,13 @@ changes or `CAP_NET_RAW`. For native HTTP/3 `DATAGRAM` tunnels carrying IPv6, if
 effective inner IP MTU is below `1280` bytes on setup, migration, PMTU updates,
 or forwarding (RFC 9484 §7.2): while `quic.discover_pmtu = true`, DPLPMTUD probing
 or migration revalidation is still in progress (`pmtu()` unset), and the
-negotiated ceiling permits >= `1280` bytes, setup is boundedly deferred (without
-retaining address leases) and live tunnels remain open for up to 5 seconds; if
-the ceiling is below `1280`, confirmed PMTU converges below `1280`, or the
-5-second deadline expires, the server aborts the affected request stream with
-`H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels intact.
+negotiated ceiling permits >= `1280` bytes, effective inner MTU is clamped by the
+active path's validated `PathStats::pmtu` (so unvalidated in-flight probe
+candidates never admit an IPv6 tunnel prematurely), setup is boundedly deferred
+(without retaining address leases), and live tunnels remain open for up to 5
+seconds; if the ceiling is below `1280`, confirmed PMTU converges below `1280`,
+or the 5-second deadline expires, the server aborts the affected request stream
+with `H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels intact.
 
 The configured `cf-connect-ip` compatibility dialect retains its deployed URI
 behavior. See [URI template configuration](configuration.md#connect-ip) for the

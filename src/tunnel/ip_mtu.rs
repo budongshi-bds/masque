@@ -24,6 +24,9 @@ pub const IPV6_MIN_TUNNEL_MTU: usize = 1280;
 pub const MIN_QUIC_PACKET_OVERHEAD: usize = 21;
 /// Minimum RFC 9221 DATAGRAM frame overhead (1-byte frame type without length).
 pub const MIN_QUIC_DGRAM_FRAME_OVERHEAD: usize = 1;
+/// QUIC DATAGRAM framing overhead subtracted by quiche's `dgram_max_writable_len`
+/// (1-byte frame type + 2-byte `MAX_DGRAM_OVERHEAD`).
+pub const QUIC_DGRAM_FRAME_OVERHEAD: usize = 3;
 /// Maximum seconds to wait for DPLPMTUD probing or migration revalidation
 /// before aborting an IPv6 CONNECT-IP tunnel whose effective MTU stays below 1280.
 pub const IPV6_PMTUD_PROBE_WAIT_SECS: u64 = 5;
@@ -151,6 +154,40 @@ pub const fn effective_h3_ip_mtu(
         return None;
     };
     Some(writable.saturating_sub(datagram_header_len))
+}
+
+/// Compute the validated maximum inner IP packet size writable as one native
+/// HTTP/3 CONNECT-IP DATAGRAM frame.
+///
+/// Constrains `quiche`'s `dgram_max_writable_len` (peer `max_datagram_frame_size`,
+/// AEAD overhead, and current send limit — which may temporarily reflect an
+/// unvalidated in-flight DPLPMTUD probe candidate) by the active path's
+/// validated `PathStats::pmtu` minus short-header, DCID, AEAD, and DATAGRAM
+/// framing overhead. Fails closed (`None`) if either bound is unavailable.
+#[inline]
+pub const fn validated_h3_ip_mtu(
+    dgram_max_writable_len: Option<usize>,
+    active_path_pmtu: Option<usize>,
+    dcid_len: usize,
+    datagram_header_len: usize,
+) -> Option<usize> {
+    let Some(writable) = dgram_max_writable_len else {
+        return None;
+    };
+    let Some(path_pmtu) = active_path_pmtu else {
+        return None;
+    };
+    let writable_inner = writable.saturating_sub(datagram_header_len);
+    let path_overhead = MIN_QUIC_PACKET_OVERHEAD
+        .saturating_add(dcid_len)
+        .saturating_add(QUIC_DGRAM_FRAME_OVERHEAD)
+        .saturating_add(datagram_header_len);
+    let path_inner = path_pmtu.saturating_sub(path_overhead);
+    if path_inner < writable_inner {
+        Some(path_inner)
+    } else {
+        Some(writable_inner)
+    }
 }
 
 /// Decide whether RFC 9484 §7.2 requires aborting an IPv6-capable CONNECT-IP
@@ -446,5 +483,66 @@ mod tests {
             classify_h3_ipv6_mtu(true, true, Some(1154), true, false, None, false),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
+
+        // Unvalidated in-flight probe candidate (e.g. dgram_writable=1406) must be clamped by
+        // active_path_pmtu=1200 (yields 1154) and stay Probing or abort when confirmed/expired.
+        let candidate_clamped = validated_h3_ip_mtu(Some(1406), Some(1200), 20, 2);
+        assert_eq!(candidate_clamped, Some(1154));
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                candidate_clamped,
+                true,
+                false,
+                high_ceiling,
+                false
+            ),
+            Ipv6MtuStatus::Probing
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                candidate_clamped,
+                true,
+                true,
+                high_ceiling,
+                false
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                candidate_clamped,
+                true,
+                false,
+                high_ceiling,
+                true
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+
+        // Once active_path_pmtu confirms 1450, validated_h3_ip_mtu yields 1404 -> ConfirmedSufficient.
+        let validated_1450 = validated_h3_ip_mtu(Some(1406), Some(1450), 20, 2);
+        assert_eq!(validated_1450, Some(1404));
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, validated_1450, true, false, high_ceiling, true),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+
+        // Peer DATAGRAM limit still constrains the result even when active_path_pmtu is large.
+        let peer_limited = validated_h3_ip_mtu(Some(1200), Some(1450), 20, 2);
+        assert_eq!(peer_limited, Some(1198));
+        assert_eq!(
+            classify_h3_ipv6_mtu(true, true, peer_limited, true, true, high_ceiling, false),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+
+        // Missing active_path_pmtu or dgram_max_writable_len fails closed (None).
+        assert_eq!(validated_h3_ip_mtu(Some(1406), None, 20, 2), None);
+        assert_eq!(validated_h3_ip_mtu(None, Some(1450), 20, 2), None);
     }
 }
