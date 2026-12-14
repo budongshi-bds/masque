@@ -2,6 +2,7 @@
 
 mod budget;
 pub mod ip;
+pub mod ip_scope;
 pub(crate) mod resolver;
 pub(crate) mod target;
 pub mod tcp;

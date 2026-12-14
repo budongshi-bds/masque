@@ -6,6 +6,8 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{AuthPrecheck, BasicCredential, SharedBasicAuthenticator};
 use crate::config::ServerConfig;
+use crate::policy::TargetPolicy;
+use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::uri;
 
 use super::{Shard, request_headers::RequestHeaders};
@@ -41,7 +43,7 @@ pub(super) struct PendingAuth {
 pub(super) struct PendingConnectSetups {
     pub(super) tcp: Vec<(u64, uri::TcpTarget)>,
     pub(super) udp: Vec<(u64, uri::UdpTarget, crate::datagram::DatagramHeader)>,
-    pub(super) ip: Vec<u64>,
+    pub(super) ip: Vec<(u64, ConnectIpScope)>,
 }
 
 impl PendingConnectSetups {
@@ -104,26 +106,26 @@ pub(super) fn classify_connect_request(
 }
 
 /// Validate only after authentication, before address allocation or a 2xx.
-/// No current data path enforces per-request destination/protocol scope, so
-/// accepting a scoped URI would incorrectly establish an unrestricted tunnel.
 pub(super) fn prepare_connect_ip(
     path: &str,
     standard: bool,
     valid_pseudo_headers: bool,
     template: Option<&uri::ConnectIpTemplate>,
-) -> Result<(), u16> {
+    ip_policy: &TargetPolicy,
+) -> Result<ConnectIpScope, u16> {
     if !standard {
         // Preserve deployed cf-connect-ip and explicitly configured aliases.
-        return Ok(());
+        return Ok(ConnectIpScope::unscoped());
     }
     if !valid_pseudo_headers {
         return Err(400);
     }
-    let scope = template.ok_or(400u16)?.capture(path).map_err(|_| 400u16)?;
-    if scope.target.is_some() || scope.ipproto.is_some() {
-        return Err(501);
+    let uri_target = template.ok_or(400u16)?.capture(path).map_err(|_| 400u16)?;
+    let scope = ConnectIpScope::from_uri_target(&uri_target).map_err(|_| 501u16)?;
+    if scope.is_scoped() && !scope.has_allowed_routes(ip_policy) {
+        return Err(403);
     }
-    Ok(())
+    Ok(scope)
 }
 
 /// Shared request dependencies passed together to keep dispatch APIs focused.
@@ -282,21 +284,25 @@ impl Shard {
                 standard,
                 valid_pseudo_headers,
             } => {
-                if let Err(status) = prepare_connect_ip(
+                let scope = match prepare_connect_ip(
                     path,
                     *standard,
                     *valid_pseudo_headers,
                     context.shared.ip_template.as_ref(),
+                    &context.shared.ip_policy,
                 ) {
-                    Self::send_error_response(h3, quic, pending_errors, stream_id, status);
-                    return;
-                }
+                    Ok(scope) => scope,
+                    Err(status) => {
+                        Self::send_error_response(h3, quic, pending_errors, stream_id, status);
+                        return;
+                    }
+                };
                 // Address allocation can fail (pool exhaustion, bad fixed
                 // lease), so defer the response with the setup. Sending 200
                 // here would make a later 503 both illegal and invisible to
                 // the client.
                 info!(stream_id, "CONNECT-IP request accepted for setup");
-                pending.ip.push(stream_id);
+                pending.ip.push((stream_id, scope));
             }
         }
     }

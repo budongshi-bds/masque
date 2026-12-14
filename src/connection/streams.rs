@@ -3,7 +3,14 @@
 
 use super::{AwaitingAuth, IpTunnel, PendingTcpTunnel, PendingUdpTunnel, TcpTunnel, UdpTunnel};
 use crate::fxhash::FxHashMap;
+use crate::tunnel::ip_scope::ConnectIpScope;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingIpResponse {
+    pub(crate) started: Instant,
+    pub(crate) scope: ConnectIpScope,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -47,7 +54,7 @@ phases! {
     auth: AwaitingAuth => Authorizing,
     pending_tcp: PendingTcpTunnel => ConnectingTcp,
     pending_udp: PendingUdpTunnel => ConnectingUdp,
-    pending_ip: Instant => AwaitingIpResponse,
+    pending_ip: PendingIpResponse => AwaitingIpResponse,
     tcp: TcpTunnel => Tcp,
     udp: UdpTunnel => Udp,
     ip: IpTunnel => Ip,
@@ -156,11 +163,20 @@ mod tests {
     #[test]
     fn conflicting_insert_keeps_original_owner() {
         let mut streams = Streams::default();
-        let now = Instant::now();
-        streams.insert(0, now);
-        streams.insert(0, now + std::time::Duration::from_secs(1));
+        let pending = PendingIpResponse {
+            started: Instant::now(),
+            scope: ConnectIpScope::unscoped(),
+        };
+        streams.insert(0, pending);
+        streams.insert(
+            0,
+            PendingIpResponse {
+                started: pending.started + std::time::Duration::from_secs(1),
+                scope: ConnectIpScope::unscoped(),
+            },
+        );
         streams.insert(0, AwaitingAuth::new(false, EarlyUdpBudget::default()));
-        assert_eq!(streams.get::<Instant>(&0), Some(&now));
+        assert_eq!(streams.get::<PendingIpResponse>(&0), Some(&pending));
         assert!(streams.get::<AwaitingAuth>(&0).is_none());
     }
 
@@ -168,29 +184,32 @@ mod tests {
     fn typed_owners_match_an_independent_map_after_swaps_and_transitions() {
         let mut table = Streams::default();
         let mut oracle = std::collections::BTreeMap::new();
-        let now = Instant::now();
+        let pending = PendingIpResponse {
+            started: Instant::now(),
+            scope: ConnectIpScope::unscoped(),
+        };
         let mut bits = 1_u64;
         for _ in 0..4096 {
             bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
             let id = (bits >> 32) % 32 * 4;
             match bits % 4 {
                 0 => {
-                    table.remove::<Instant>(&id);
+                    table.remove::<PendingIpResponse>(&id);
                     table.insert(id, AwaitingAuth::new(true, EarlyUdpBudget::default()));
                     oracle.insert(id, Phase::Authorizing);
                 }
                 1 => {
                     table.remove::<AwaitingAuth>(&id);
-                    table.insert(id, now);
+                    table.insert(id, pending);
                     oracle.insert(id, Phase::AwaitingIpResponse);
                 }
                 2 => {
                     table.remove::<AwaitingAuth>(&id);
-                    table.remove::<Instant>(&id);
+                    table.remove::<PendingIpResponse>(&id);
                     oracle.remove(&id);
                 }
                 _ => {
-                    table.retain::<Instant>(|candidate, _| *candidate < id);
+                    table.retain::<PendingIpResponse>(|candidate, _| *candidate < id);
                     oracle.retain(|candidate, phase| {
                         *phase != Phase::AwaitingIpResponse || *candidate < id
                     });
@@ -200,7 +219,7 @@ mod tests {
             for (&key, &phase) in &oracle {
                 assert_eq!(table.phase(&key), Some(phase));
                 assert_eq!(
-                    table.get::<Instant>(&key).is_some(),
+                    table.get::<PendingIpResponse>(&key).is_some(),
                     phase == Phase::AwaitingIpResponse
                 );
                 assert_eq!(
@@ -209,7 +228,7 @@ mod tests {
                 );
             }
             for (position, (key, _)) in table.pending_ip.iter().enumerate() {
-                assert_eq!(table.position::<Instant>(key), Some(position));
+                assert_eq!(table.position::<PendingIpResponse>(key), Some(position));
             }
             for (position, (key, _)) in table.auth.iter().enumerate() {
                 assert_eq!(table.position::<AwaitingAuth>(key), Some(position));

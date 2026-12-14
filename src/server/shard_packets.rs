@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::connection::PublishedCids;
+use crate::connection::streams::PendingIpResponse;
 use crate::server::request::{ConnectRequest, RequestContext};
 use crate::tunnel::tcp::PendingTcpTunnel;
 use crate::tunnel::udp::PendingUdpTunnel;
@@ -685,8 +686,8 @@ impl Shard {
                                 client.tcp_read_resumes.remove(&stream_id);
                                 client.streams.remove::<PendingUdpTunnel>(&stream_id);
                                 client.streams.remove::<UdpTunnel>(&stream_id);
-                                client.streams.remove::<Instant>(&stream_id);
-                                pending_setups.ip.retain(|id| *id != stream_id);
+                                client.streams.remove::<PendingIpResponse>(&stream_id);
+                                pending_setups.ip.retain(|(id, _)| *id != stream_id);
                                 closed_capsule_streams.push(stream_id);
                                 if client.streams.get::<IpTunnel>(&stream_id).is_some() {
                                     closed_ip_streams.push(stream_id);
@@ -848,8 +849,11 @@ impl Shard {
                         // schedules a body read even if no DATA event remains,
                         // and QUIC retains EOF until that read can run.
                         if client.streams.get::<PendingUdpTunnel>(&stream_id).is_some()
-                            || client.streams.get::<Instant>(&stream_id).is_some()
-                            || pending_setups.ip.contains(&stream_id)
+                            || client
+                                .streams
+                                .get::<PendingIpResponse>(&stream_id)
+                                .is_some()
+                            || pending_setups.ip.iter().any(|(id, _)| *id == stream_id)
                         {
                             continue;
                         }
@@ -872,7 +876,7 @@ impl Shard {
                     }
                     Ok((stream_id, quiche::h3::Event::Reset { .. })) => {
                         client.request_datagrams.remove(&stream_id);
-                        pending_setups.ip.retain(|id| *id != stream_id);
+                        pending_setups.ip.retain(|(id, _)| *id != stream_id);
                         client.pending_error_responses.remove(stream_id);
                         // A TCP response FIN already queued for transmission must
                         // still be delivered, including retransmissions after loss.
@@ -888,7 +892,7 @@ impl Shard {
                             );
                         }
                         client.tcp_read_resumes.remove(&stream_id);
-                        client.streams.remove::<Instant>(&stream_id);
+                        client.streams.remove::<PendingIpResponse>(&stream_id);
                         closed_capsule_streams.push(stream_id);
                         // A late verification result for this stream is moot.
                         client.streams.remove::<AwaitingAuth>(&stream_id);

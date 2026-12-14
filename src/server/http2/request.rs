@@ -7,6 +7,7 @@ use super::super::request::{ConnectRequest, classify_connect_request, prepare_co
 use super::super::request_headers::accepts_resource_authorization;
 use super::ip::IpCapsuleMode;
 use crate::config::ServerConfig;
+use crate::tunnel::ip_scope::ConnectIpScope;
 use crate::uri::{self, TcpTarget, UdpTarget};
 
 pub(super) const CAPSULE_PROTOCOL: HeaderName = HeaderName::from_static("capsule-protocol");
@@ -15,7 +16,7 @@ const LEGACY_CONNECT_PROTOCOL_HEADER: HeaderName = HeaderName::from_static("cf-c
 pub(super) enum RequestKind {
     Tcp(TcpTarget),
     Udp(UdpTarget),
-    Ip(IpCapsuleMode),
+    Ip(IpCapsuleMode, ConnectIpScope),
 }
 
 /// The protocol-independent CONNECT classification plus the HTTP/2 wire shape
@@ -119,19 +120,23 @@ pub(super) fn prepare(
                 if recognized.duplicate_legacy_protocol {
                     return Err(StatusCode::BAD_REQUEST);
                 }
-                return Ok(RequestKind::Ip(IpCapsuleMode::ContextFree));
+                return Ok(RequestKind::Ip(
+                    IpCapsuleMode::ContextFree,
+                    ConnectIpScope::unscoped(),
+                ));
             }
             if !uses_capsule_protocol(request) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            prepare_connect_ip(
+            let scope = prepare_connect_ip(
                 &path,
                 standard,
                 valid_pseudo_headers,
                 shared.ip_template.as_ref(),
+                &shared.ip_policy,
             )
             .map_err(|status| StatusCode::from_u16(status).expect("valid IP request status"))?;
-            Ok(RequestKind::Ip(IpCapsuleMode::Standard))
+            Ok(RequestKind::Ip(IpCapsuleMode::Standard, scope))
         }
     }
 }

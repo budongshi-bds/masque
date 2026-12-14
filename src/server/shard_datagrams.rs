@@ -55,6 +55,7 @@ fn stage_validated_ip_to_tun(
         payload,
         &tunnel.assigned_addrs,
         &shared.ip_policy,
+        &tunnel.scope,
         stream_id,
         "http3",
     ) {
@@ -715,12 +716,22 @@ impl Shard {
 
         if !client.native_datagrams() {
             if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
+                let Some(payload) = pkt.payload(&tunnel.header) else {
+                    return;
+                };
+                if !super::tun_dispatch::validate_tun_ip_packet(
+                    payload,
+                    &tunnel.assigned_addrs,
+                    &self.shared.ip_policy,
+                    &tunnel.scope,
+                    owner.stream_id,
+                    "http3",
+                ) {
+                    return;
+                }
                 tunnel.last_activity = now;
                 self.dirty.mark(owner.conn_id);
-                if !pkt
-                    .payload(&tunnel.header)
-                    .is_some_and(|payload| client.queue_datagram_capsule(owner.stream_id, payload))
-                {
+                if !client.queue_datagram_capsule(owner.stream_id, payload) {
                     self.metrics.record_datagram_queue_drop(1);
                 }
             }
@@ -729,6 +740,18 @@ impl Shard {
 
         // Update tunnel activity and send DATAGRAM to client.
         if let Some(tunnel) = client.streams.get_mut::<IpTunnel>(&owner.stream_id) {
+            if let Some(payload) = pkt.payload(&tunnel.header)
+                && !super::tun_dispatch::validate_tun_ip_packet(
+                    payload,
+                    &tunnel.assigned_addrs,
+                    &self.shared.ip_policy,
+                    &tunnel.scope,
+                    owner.stream_id,
+                    "http3",
+                )
+            {
+                return;
+            }
             // Local packets still need framing. Check capacity before allocating.
             if client.quic.is_dgram_send_queue_full() {
                 self.metrics.record_datagram_queue_drop(1);

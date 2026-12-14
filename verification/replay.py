@@ -87,12 +87,14 @@ CORE_KANI = ["--manifest-path", "verification/rust/Cargo.toml"]
 KANI_GROUPS = {
     "wire": (WIRE_KANI, {
         "production_varint_roundtrip", "production_stream_association", "production_capsule_split",
-        "production_forwarded_ip_frame", "production_ip_header_projection", "production_ip_control_limits", "production_uri_hex_digit",
+        "production_forwarded_ip_frame", "production_ip_header_projection", "production_ip_extension_protocol",
+        "production_icmp_error_embedded", "production_ip_control_limits", "production_uri_hex_digit",
         "production_dns_header_validation", "production_dns_query_and_answer_roundtrip", "production_dns_name_pointer_bounds",
         "production_dns_snapshot_completeness", "production_dns_cname_chain_bounds",
     }),
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
-    "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "reservation_and_release",
+    "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "ipv4_subtract_intervals", "ipv6_subtract_intervals",
+                          "policy_mapped_v6_equivalence", "connect_ip_scope_narrowing", "reservation_and_release",
                           "ipv6_pool_cursor", "production_percent_triplet",
                           "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
                           "dns_dual_stack_snapshot_completeness", "dns_udp_tcp_fallback_preserves_truncation",

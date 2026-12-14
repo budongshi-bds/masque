@@ -11,13 +11,14 @@ use tracing::{debug, error, warn};
 use super::request::{self, ConnectRequest};
 use super::{MAX_TUN_RECV_BATCH, Shared, WakeSender};
 use crate::address_pool::PoolError;
-use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress, IpAddressRange};
+use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress};
 use crate::client_identity::ClientIdentity;
 use crate::config::ServerConfig;
 use crate::ip_packet;
 use crate::policy::TargetPolicy;
 use crate::routing::{Http2TunRoute, RouteTarget, RoutingSnapshot, TunnelOwner};
 use crate::tun::{self, TunManager, TunRecvBatch};
+use crate::tunnel::ip_scope::{ConnectIpScope, RouteAdvertisementError};
 
 pub(super) struct ForwardedTunBatch {
     pub(super) packets: std::vec::IntoIter<(TunnelOwner, Bytes)>,
@@ -57,18 +58,27 @@ impl Shared {
     }
 }
 
-/// Claim either every pinned address for `identity` or one dynamic address per
-/// configured pool family.
-pub(super) fn lease_ip_addresses(
+/// Claim either matching pinned addresses for `identity` or dynamic addresses
+/// matching the intersection of `scope` and `ip_policy`.
+pub(super) fn lease_ip_addresses_for_scope(
     shared: &Shared,
     identity: Option<&ClientIdentity>,
+    scope: ConnectIpScope,
+    ip_policy: &TargetPolicy,
 ) -> Result<(Vec<IpAddr>, bool), IpLeaseError> {
+    let (want_v4, want_v6) = scope.leased_families(ip_policy);
+    if !want_v4 && !want_v6 {
+        return Err(IpLeaseError::PoolExhausted);
+    }
     if let Some(pinned) = identity.filter(|identity| identity.has_static_addresses()) {
-        let addresses =
-            claim_static_addresses(shared, pinned).map_err(IpLeaseError::PinnedConflict)?;
+        let addresses = claim_static_addresses_for_families(shared, pinned, want_v4, want_v6)
+            .map_err(IpLeaseError::PinnedConflict)?;
+        if addresses.is_empty() {
+            return Err(IpLeaseError::PoolExhausted);
+        }
         return Ok((addresses, true));
     }
-    let addresses = allocate_pool_addresses(shared);
+    let addresses = allocate_pool_addresses_for_families(shared, want_v4, want_v6);
     if addresses.is_empty() {
         return Err(IpLeaseError::PoolExhausted);
     }
@@ -80,14 +90,25 @@ pub(super) fn validate_client_ip_packet(
     packet: &[u8],
     assigned_addrs: &[IpAddr],
     ip_policy: &TargetPolicy,
+    scope: &ConnectIpScope,
     stream_id: u64,
     transport: &'static str,
 ) -> bool {
-    let header = match ip_packet::parse_and_check_egress(packet) {
-        Ok(header) => header,
-        Err(error) => {
-            debug!(stream_id, transport, %error, "invalid IP header in client packet");
-            return false;
+    let (header, upper_proto) = if scope.is_scoped() {
+        match ip_packet::parse_egress_with_upper_protocol(packet) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                debug!(stream_id, transport, %error, "invalid IP header in client packet");
+                return false;
+            }
+        }
+    } else {
+        match ip_packet::parse_and_check_egress(packet) {
+            Ok(header) => (header, None),
+            Err(error) => {
+                debug!(stream_id, transport, %error, "invalid IP header in client packet");
+                return false;
+            }
         }
     };
     if !assigned_addrs.contains(&header.src) {
@@ -106,18 +127,84 @@ pub(super) fn validate_client_ip_packet(
         );
         return false;
     }
+    if scope.is_scoped() && !scope.allows_egress(header.dst, upper_proto) {
+        debug!(
+            stream_id,
+            transport,
+            dst = %header.dst,
+            ?upper_proto,
+            "CONNECT-IP scope denied egress packet"
+        );
+        return false;
+    }
     true
 }
 
-/// Take every address pinned to `identity`, or none of them.
-fn claim_static_addresses(
+#[inline]
+pub(super) fn validate_tun_ip_packet(
+    packet: &[u8],
+    assigned_addrs: &[IpAddr],
+    ip_policy: &TargetPolicy,
+    scope: &ConnectIpScope,
+    stream_id: u64,
+    transport: &'static str,
+) -> bool {
+    if !scope.is_scoped() {
+        return true;
+    }
+    let (header, upper_proto) = match ip_packet::parse_ingress_with_upper_protocol(packet) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            debug!(stream_id, transport, %error, "invalid IP header in TUN packet");
+            return false;
+        }
+    };
+    if scope.allows_ingress(header.src, upper_proto) {
+        return true;
+    }
+    // RFC 9484 §6: ICMP errors from out-of-scope routers may traverse the
+    // tunnel when the quoted invoking packet matches an in-scope destination
+    // and protocol originating from this client's leased source address.
+    let is_icmp = (header.version == 4 && upper_proto == Some(1))
+        || (header.version == 6 && upper_proto == Some(58));
+    if is_icmp
+        && assigned_addrs.contains(&header.dst)
+        && let Some(embedded) = ip_packet::parse_icmp_error_embedded(packet)
+        && embedded.info.version == header.version
+        && embedded.info.src == header.dst
+        && ip_policy.is_allowed(embedded.info.dst)
+        && scope.allows_egress(embedded.info.dst, embedded.upper_protocol)
+    {
+        return true;
+    }
+    debug!(
+        stream_id,
+        transport,
+        src = %header.src,
+        ?upper_proto,
+        "CONNECT-IP scope denied ingress packet"
+    );
+    false
+}
+
+/// Take every matching address pinned to `identity`, or none of them.
+fn claim_static_addresses_for_families(
     shared: &Shared,
     identity: &ClientIdentity,
+    want_v4: bool,
+    want_v6: bool,
 ) -> Result<Vec<IpAddr>, PoolError> {
+    let selected: Vec<IpAddr> = identity
+        .static_addresses()
+        .filter(|addr| (addr.is_ipv4() && want_v4) || (addr.is_ipv6() && want_v6))
+        .collect();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut pool = shared.address_pool.lock().expect("address pool poisoned");
-    let mut claimed = Vec::new();
+    let mut claimed = Vec::with_capacity(selected.len());
 
-    for addr in identity.static_addresses() {
+    for addr in selected {
         if let Err(e) = pool.claim(addr, &identity.key) {
             pool.release_all(&claimed);
             return Err(e);
@@ -128,24 +215,33 @@ fn claim_static_addresses(
     Ok(claimed)
 }
 
-/// Take one address per configured family from the dynamic pool.
-fn allocate_pool_addresses(shared: &Shared) -> Vec<IpAddr> {
+/// Take one address per configured & permitted family from the dynamic pool.
+fn allocate_pool_addresses_for_families(
+    shared: &Shared,
+    want_v4: bool,
+    want_v6: bool,
+) -> Vec<IpAddr> {
     let mut pool = shared.address_pool.lock().expect("address pool poisoned");
     let mut addresses = Vec::with_capacity(2);
 
-    if let Ok(v4) = pool.allocate_v4() {
+    if want_v4 && let Ok(v4) = pool.allocate_v4() {
         addresses.push(IpAddr::V4(v4));
     }
-    if let Ok(v6) = pool.allocate_v6() {
+    if want_v6 && let Ok(v6) = pool.allocate_v6() {
         addresses.push(IpAddr::V6(v6));
     }
 
     addresses
 }
 
-/// Encode the address and default-route capsules shared by HTTP/2 and HTTP/3
-/// CONNECT-IP setup.
-pub(super) fn encode_ip_setup_capsules(addresses: &[IpAddr]) -> Vec<u8> {
+/// Validate route capacity and family intersection, then encode the address
+/// and route capsules shared by HTTP/2 and HTTP/3 CONNECT-IP setup.
+pub(super) fn prepare_ip_setup_capsules(
+    addresses: &[IpAddr],
+    scope: &ConnectIpScope,
+    ip_policy: &TargetPolicy,
+) -> Result<Vec<u8>, RouteAdvertisementError> {
+    let routes = scope.advertised_routes_for_lease(ip_policy, addresses)?;
     let assigned = addresses
         .iter()
         .map(|ip| match *ip {
@@ -164,24 +260,8 @@ pub(super) fn encode_ip_setup_capsules(addresses: &[IpAddr]) -> Vec<u8> {
 
     let mut capsules = Vec::new();
     crate::capsule::encoder::encode(&CapsuleFrame::AddressAssign(assigned), &mut capsules);
-    crate::capsule::encoder::encode(
-        &CapsuleFrame::RouteAdvertisement(vec![
-            IpAddressRange {
-                start: IpAddress::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                end: IpAddress::V4(std::net::Ipv4Addr::BROADCAST),
-                ip_protocol: 0,
-            },
-            IpAddressRange {
-                start: IpAddress::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                end: IpAddress::V6(std::net::Ipv6Addr::new(
-                    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
-                )),
-                ip_protocol: 0,
-            },
-        ]),
-        &mut capsules,
-    );
-    capsules
+    crate::capsule::encoder::encode(&CapsuleFrame::RouteAdvertisement(routes), &mut capsules);
+    Ok(capsules)
 }
 
 /// A startup capability snapshot, not a host-egress or runtime I/O probe.
@@ -560,5 +640,212 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         // Drop `uring` before `socket` so the registered QUIC fd stays live during ring teardown.
         drop(uring);
+    }
+
+    fn v4_packet(
+        src: std::net::Ipv4Addr,
+        dst: std::net::Ipv4Addr,
+        proto: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 20 + body.len()];
+        pkt[0] = 0x45;
+        let len = u16::try_from(pkt.len()).unwrap();
+        pkt[2..4].copy_from_slice(&len.to_be_bytes());
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..].copy_from_slice(body);
+        pkt
+    }
+
+    fn v6_packet(
+        src: std::net::Ipv6Addr,
+        dst: std::net::Ipv6Addr,
+        next: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + body.len()];
+        pkt[0] = 0x60;
+        let plen = u16::try_from(body.len()).unwrap();
+        pkt[4..6].copy_from_slice(&plen.to_be_bytes());
+        pkt[6] = next;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..].copy_from_slice(body);
+        pkt
+    }
+
+    #[test]
+    fn scoped_tunnel_allows_icmp_and_quoted_out_of_scope_router_icmp_errors() {
+        let client_v6: std::net::Ipv6Addr = "fd00::10".parse().unwrap();
+        let allowed_v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let router_v6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let blocked_v6: std::net::Ipv6Addr = "2001:db8:dead::99".parse().unwrap();
+
+        let client_v4: std::net::Ipv4Addr = "100.64.0.10".parse().unwrap();
+        let allowed_v4: std::net::Ipv4Addr = "198.51.100.1".parse().unwrap();
+        let router_v4: std::net::Ipv4Addr = "192.0.2.254".parse().unwrap();
+        let blocked_v4: std::net::Ipv4Addr = "203.0.113.99".parse().unwrap();
+
+        let ip_policy = TargetPolicy::new(
+            &["198.51.100.0/24".into(), "2001:db8::/48".into()],
+            &["2001:db8::bad/128".into()],
+        )
+        .unwrap();
+
+        let scope_v6 = ConnectIpScope::from_uri_target(&crate::uri::IpTarget {
+            target: Some("2001:db8::1".into()),
+            ipproto: Some(17),
+        })
+        .unwrap();
+        let assigned_v6 = [IpAddr::V6(client_v6)];
+
+        // Egress permits scoped UDP and RFC 9484 ICMPv6, denies TCP and cross-family proto 1.
+        assert!(validate_client_ip_packet(
+            &v6_packet(client_v6, allowed_v6, 17, &[0; 8]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+        assert!(validate_client_ip_packet(
+            &v6_packet(client_v6, allowed_v6, 58, &[128, 0, 0, 0, 0, 0, 0, 1]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+        assert!(!validate_client_ip_packet(
+            &v6_packet(client_v6, allowed_v6, 6, &[0; 20]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+        assert!(!validate_client_ip_packet(
+            &v6_packet(client_v6, allowed_v6, 1, &[8, 0, 0, 0, 0, 0, 0, 1]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+
+        // Ingress from in-scope peer: UDP + ICMPv6 allowed, TCP denied.
+        assert!(validate_tun_ip_packet(
+            &v6_packet(allowed_v6, client_v6, 58, &[129, 0, 0, 0, 0, 0, 0, 1]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(allowed_v6, client_v6, 6, &[0; 20]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http2",
+        ));
+
+        // Ingress ICMPv6 Packet Too Big from out-of-scope router quoting in-scope UDP/ICMPv6.
+        let mut ptb_udp = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_udp.extend_from_slice(&v6_packet(client_v6, allowed_v6, 17, &[0; 8]));
+        assert!(validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_udp),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+        let mut ptb_icmp = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_icmp.extend_from_slice(&v6_packet(
+            client_v6,
+            allowed_v6,
+            58,
+            &[128, 0, 0, 0, 0, 0, 0, 1],
+        ));
+        assert!(validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_icmp),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+
+        // Rejects quoted TCP, out-of-scope quoted dst, wrong quoted src, and non-error ICMPv6.
+        let mut ptb_tcp = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_tcp.extend_from_slice(&v6_packet(client_v6, allowed_v6, 6, &[0; 20]));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_tcp),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+        let mut ptb_bad_dst = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_bad_dst.extend_from_slice(&v6_packet(client_v6, blocked_v6, 17, &[0; 8]));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_bad_dst),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+        let mut ptb_bad_src = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_bad_src.extend_from_slice(&v6_packet(router_v6, allowed_v6, 17, &[0; 8]));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_bad_src),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &[128, 0, 0, 0, 0, 0, 0, 1]),
+            &assigned_v6,
+            &ip_policy,
+            &scope_v6,
+            1,
+            "http3",
+        ));
+
+        // IPv4 Frag Needed from out-of-scope router quoting in-scope UDP vs denied target.
+        let scope_v4 = ConnectIpScope::from_uri_target(&crate::uri::IpTarget {
+            target: Some("198.51.100.1".into()),
+            ipproto: Some(17),
+        })
+        .unwrap();
+        let assigned_v4 = [IpAddr::V4(client_v4)];
+        let mut frag_needed = vec![3, 4, 0, 0, 0, 0, 5, 0];
+        frag_needed.extend_from_slice(&v4_packet(client_v4, allowed_v4, 17, &[0; 8]));
+        assert!(validate_tun_ip_packet(
+            &v4_packet(router_v4, client_v4, 1, &frag_needed),
+            &assigned_v4,
+            &ip_policy,
+            &scope_v4,
+            1,
+            "http2",
+        ));
+        let mut frag_bad = vec![3, 4, 0, 0, 0, 0, 5, 0];
+        frag_bad.extend_from_slice(&v4_packet(client_v4, blocked_v4, 17, &[0; 8]));
+        assert!(!validate_tun_ip_packet(
+            &v4_packet(router_v4, client_v4, 1, &frag_bad),
+            &assigned_v4,
+            &ip_policy,
+            &scope_v4,
+            1,
+            "http2",
+        ));
     }
 }

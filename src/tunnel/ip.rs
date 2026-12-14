@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use crate::datagram::DatagramHeader;
+use crate::tunnel::ip_scope::ConnectIpScope;
 
 /// State for a single CONNECT-IP tunnel.
 pub struct IpTunnel {
@@ -14,6 +15,8 @@ pub struct IpTunnel {
     pub stream_id: u64,
     /// IP addresses assigned to this client.
     pub assigned_addrs: Vec<IpAddr>,
+    /// Negotiated target/protocol scope from the CONNECT-IP request URI.
+    pub scope: ConnectIpScope,
     /// Timestamp of last packet relayed (either direction).
     pub last_activity: Instant,
     /// Precomputed datagram framing prefix for this stream.
@@ -24,9 +27,15 @@ impl IpTunnel {
     /// Create a tunnel for `stream_id`, which must be a client-initiated
     /// bidirectional stream (divisible by 4).
     pub fn new(stream_id: u64) -> Self {
+        Self::new_scoped(stream_id, ConnectIpScope::unscoped())
+    }
+
+    /// Create a scoped CONNECT-IP tunnel for `stream_id`.
+    pub fn new_scoped(stream_id: u64, scope: ConnectIpScope) -> Self {
         Self {
             stream_id,
             assigned_addrs: Vec::new(),
+            scope,
             last_activity: Instant::now(),
             // Stream IDs come from quiche's request streams, which are always
             // client-initiated bidi; fall back to stream 0's framing rather

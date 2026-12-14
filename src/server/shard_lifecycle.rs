@@ -1,6 +1,7 @@
 //! HTTP/3 shard lifecycle operations.
 
 use super::*;
+use crate::connection::streams::PendingIpResponse;
 use crate::tunnel::ip::IpTunnel;
 use crate::tunnel::tcp::PendingTcpTunnel;
 use crate::tunnel::tcp::TcpTunnel;
@@ -85,14 +86,14 @@ impl Shard {
             }
             let expired_ip: Vec<u64> = client
                 .streams
-                .rows::<Instant>()
+                .rows::<PendingIpResponse>()
                 .iter()
-                .filter_map(|(stream, started)| {
-                    (now.saturating_duration_since(*started) > timeout).then_some(*stream)
+                .filter_map(|(stream, pending)| {
+                    (now.saturating_duration_since(pending.started) > timeout).then_some(*stream)
                 })
                 .collect();
             for stream in expired_ip {
-                client.streams.remove::<Instant>(&stream);
+                client.streams.remove::<PendingIpResponse>(&stream);
                 let code = quiche::h3::WireErrorCode::RequestCancelled as u64;
                 let _ = client
                     .quic

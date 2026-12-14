@@ -526,7 +526,7 @@ impl ClientConnection {
         !self.streams.rows::<UdpTunnel>().is_empty()
             || !self.streams.rows::<PendingUdpTunnel>().is_empty()
             || !self.streams.rows::<IpTunnel>().is_empty()
-            || !self.streams.rows::<std::time::Instant>().is_empty()
+            || !self.streams.rows::<streams::PendingIpResponse>().is_empty()
     }
 
     /// Allow multi-packet prefetching across a pacing deadline only when no
