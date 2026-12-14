@@ -20,7 +20,7 @@ use boring::ssl::{Ssl, SslAlert, SslContextBuilder, SslRef, SslVerifyError, SslV
 use boring::x509::{X509, X509Ref};
 use tracing::{debug, warn};
 
-use crate::account::rules::account_still_authorized;
+use crate::account::rules::{account_still_authorized, next_revocation_epoch};
 use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput};
 use crate::config::ClientEntry;
 
@@ -42,9 +42,27 @@ pub struct ClientIdentity {
     pub enabled: bool,
     /// Per-account governance policy snapshot active at handshake time.
     pub policy: AccountPolicy,
+    /// Monotonic reload epoch bound when this identity snapshot was admitted.
+    pub(crate) revocation_epoch: u64,
 }
 
 impl ClientIdentity {
+    #[inline]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    fn matches_binding(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.key == other.key
+            && self.ipv4 == other.ipv4
+            && self.ipv6 == other.ipv6
+    }
+
+    fn matches_binding_and_policy(&self, other: &Self) -> bool {
+        self.matches_binding(other) && self.policy == other.policy
+    }
+
     pub(crate) fn account_key(&self) -> AccountKey {
         AccountKey::ClientCert {
             spki: self.key.clone(),
@@ -134,6 +152,7 @@ impl ClientRegistry {
                 ipv6,
                 enabled: entry.enabled,
                 policy,
+                revocation_epoch: 0,
             });
 
             // Two entries sharing a key means one of them can never be
@@ -185,13 +204,27 @@ impl ClientRegistry {
         self.lookup_key(&identity.key).is_some_and(|current| {
             account_still_authorized(
                 current.enabled,
-                current.name == identity.name
-                    && current.key == identity.key
-                    && current.ipv4 == identity.ipv4
-                    && current.ipv6 == identity.ipv6,
+                current.matches_binding(identity),
                 current.policy == identity.policy,
+                identity.revocation_epoch,
+                current.revocation_epoch,
             )
         })
+    }
+
+    fn rebind_epochs(&mut self, previous: &Self, reload_epoch: u64) {
+        for (spki, id_arc) in &mut self.by_spki {
+            let incoming = Arc::make_mut(id_arc);
+            let prev = previous.by_spki.get(spki).map(Arc::as_ref);
+            let unchanged = prev.is_some_and(|prev| prev.matches_binding_and_policy(incoming));
+            incoming.revocation_epoch = next_revocation_epoch(
+                prev.map(ClientIdentity::revocation_epoch),
+                prev.is_some_and(|prev| prev.enabled),
+                incoming.enabled,
+                unchanged,
+                reload_epoch,
+            );
+        }
     }
 
     /// Every fixed address across the roster.
@@ -270,10 +303,17 @@ impl SharedRoster {
     }
 
     /// Install a new roster, returning its generation.
-    pub fn replace(&self, registry: ClientRegistry) -> u64 {
+    pub fn replace(&self, mut registry: ClientRegistry) -> u64 {
         let mut current = self.current.write().expect("roster poisoned");
+        let generation = self
+            .generation
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .expect("roster reload generation overflow");
+        registry.rebind_epochs(&current, generation);
         *current = Arc::new(registry);
-        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
+        self.generation.store(generation, Ordering::Release);
+        drop(current);
         self.changes.send_replace(());
         generation
     }
@@ -292,10 +332,10 @@ impl SharedRoster {
         let identity = if let Some((cached, verified_generation)) =
             identity_index().ok().and_then(|index| ssl.ex_data(index))
         {
-            if generation == *verified_generation {
+            if generation == *verified_generation || current.still_authorizes(cached) {
                 Arc::clone(cached)
             } else {
-                Arc::clone(current.lookup_key(&cached.key)?)
+                return None;
             }
         } else {
             let cert = ssl.peer_certificate()?;
@@ -728,5 +768,74 @@ mod tests {
             .unwrap()
             .still_authorizes(&snapshot)
         );
+    }
+
+    #[test]
+    fn continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_identity() {
+        let key_a = p256_key();
+        let key_b = p256_key();
+        let cert_a = self_signed_der(&key_a);
+        let entry_a = ClientEntry {
+            name: "alice".into(),
+            public_key: public_key_b64(&key_a),
+            max_tunnels: Some(2),
+            ..ClientEntry::default()
+        };
+        let entry_b = ClientEntry {
+            name: "bob".into(),
+            public_key: public_key_b64(&key_b),
+            ..ClientEntry::default()
+        };
+
+        let shared = SharedRoster::new(
+            ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap(),
+        );
+        let a_initial = shared.load().identify(&cert_a).unwrap();
+        let b_initial = shared.load().identify(&self_signed_der(&key_b)).unwrap();
+
+        // Reload 1: disable alice -> Reload 2: re-enable identical alice.
+        shared.replace(
+            ClientRegistry::from_config(&[
+                ClientEntry {
+                    enabled: false,
+                    ..entry_a.clone()
+                },
+                entry_b.clone(),
+            ])
+            .unwrap(),
+        );
+        shared.replace(ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_initial));
+        assert!(reg.still_authorizes(&b_initial));
+
+        let a_restored = reg.identify(&cert_a).unwrap();
+        assert_ne!(a_restored.revocation_epoch(), a_initial.revocation_epoch());
+        assert!(reg.still_authorizes(&a_restored));
+
+        // Reload 3: remove alice -> Reload 4: re-add identical alice.
+        shared.replace(ClientRegistry::from_config(std::slice::from_ref(&entry_b)).unwrap());
+        shared.replace(ClientRegistry::from_config(&[entry_a.clone(), entry_b.clone()]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_initial));
+        assert!(!reg.still_authorizes(&a_restored));
+        assert!(reg.still_authorizes(&b_initial));
+
+        // Reload 5: change alice policy -> Reload 6: revert alice policy.
+        let a_readded = reg.identify(&cert_a).unwrap();
+        shared.replace(
+            ClientRegistry::from_config(&[
+                ClientEntry {
+                    max_tunnels: Some(1),
+                    ..entry_a.clone()
+                },
+                entry_b.clone(),
+            ])
+            .unwrap(),
+        );
+        shared.replace(ClientRegistry::from_config(&[entry_a, entry_b]).unwrap());
+        let reg = shared.load();
+        assert!(!reg.still_authorizes(&a_readded));
+        assert!(reg.still_authorizes(&b_initial));
     }
 }

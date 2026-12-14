@@ -970,11 +970,12 @@
         "HTTP/2",
         "HTTP/3"
       ],
-      "precondition": "An account is disabled, restricted per-protocol or per-target, capped by max_tunnels, or modified/removed across SIGHUP reload.",
-      "outcome": "Disabled accounts fail before password hashing or at TLS handshake while keeping pinned IPs reserved; per-account protocol gates and CIDR/port target policies only narrow global and listener rules; active sessions terminate across both transports when disabled, rotated, removed, or repriced on SIGHUP; process-wide per-account tunnel counts never exceed max_tunnels and reclaim cleanly.",
+      "precondition": "An account is disabled, restricted per-protocol or per-target, capped by max_tunnels (per-listener or explicitly shared via account_id), or modified/removed across single or back-to-back SIGHUP reloads.",
+      "outcome": "Disabled accounts fail before password hashing or at TLS handshake while keeping pinned IPs reserved; per-account protocol gates and CIDR/port target policies monotonically narrow global and listener rules across both egress and ingress packets (while preserving RFC 9484 §6 quoted router ICMP errors and narrowing unscoped CONNECT-IP leases/routes when ip_targets is set); monotonic per-account revocation epochs ensure active sessions terminate across both transports on disable/remove/rotate/edit even under back-to-back restore reloads; Basic max_tunnels defaults to per-listener isolation and shares cross-listener/cross-transport quotas when account_id matches.",
       "owner": "account governance",
       "implementation": "src/account.rs",
       "tests": [
+        "validate_account_id_rejects_empty_oversized_and_whitespace",
         "disabled_account_validates_all_policy_fields",
         "protocol_gate_never_widens_global_disabled",
         "account_tunnel_limiter_tracks_and_reclaims_slots",
@@ -982,28 +983,38 @@
         "account_governance_fields_omit_defaults_when_serialized_and_round_trip",
         "disabled_basic_user_is_rejected_before_hashing",
         "still_authorizes_detects_disabled_rotated_removed_and_policy_edits",
+        "continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_session",
         "disabled_client_cert_is_rejected_while_retaining_static_reservations",
         "still_authorizes_detects_disabled_renamed_and_policy_edits",
+        "continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_identity",
+        "wait_for_basic_revocation_detects_coalesced_disable_or_remove_and_restore",
+        "unscoped_with_narrowed_account_policy_leases_and_advertises_narrowed_routes",
+        "unscoped_and_scoped_tunnels_enforce_bidirectional_account_ip_policy_with_icmp_exception",
         "per_account_policy_changes_mark_sections_reload_required",
         "disabled_basic_and_client_cert_accounts_are_rejected_and_keep_reservations",
         "per_account_protocol_gates_reject_with_403_and_never_widen_global",
         "three_layer_tcp_and_udp_narrowing_blocks_widening_on_both_transports",
         "per_account_ip_targets_narrow_routes_and_scoped_connect_ip",
         "account_tunnel_quotas_enforce_cross_transport_caps_reclaim_and_survive_sighup",
+        "basic_account_id_controls_cross_listener_quota_sharing_and_isolation",
         "sighup_tears_down_revoked_and_policy_edited_basic_tunnels_while_sparing_siblings",
         "sighup_tears_down_disabled_and_policy_edited_client_cert_tunnels",
+        "sighup_back_to_back_disable_or_remove_then_restore_permanently_revokes_sessions",
         "mid_argon2_sighup_toctou_and_transactional_invalid_disabled_reload",
         "account_tunnel_quota_concurrency_cap_1",
-        "account_tunnel_quota_concurrency_cap_2"
+        "account_tunnel_quota_concurrency_cap_2",
+        "account_tunnel_quota_shared_account_id_concurrency"
       ],
       "evidence": [
         "account_protocol_and_revocation_monotonicity",
+        "account_revocation_epoch_monotonicity",
         "account_port_and_cidr_narrowing",
+        "account_connect_ip_bidirectional_policy_monotonicity",
         "account_tunnel_quota_accounting",
         "verification/rust/tests/concurrency.rs",
         "verification/models/limits.smt2"
       ],
-      "scope": "Kani exhausts production protocol_allowed and account_still_authorized booleans, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, and quota_admit_step/quota_release_step bounds; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (caps 1 and 2); Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
+      "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), and quota_admit_step/quota_release_step bounds; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners); Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
     }
   ],
   "concurrency": [
@@ -1178,10 +1189,11 @@
     {
       "source": "src/account/quota.rs",
       "component": "AccountTunnelLimiter / AccountTunnelGuard",
-      "contract": "Shard-bucketed mutex accounting and RAII slot reclamation keyed by stable AccountKey.",
+      "contract": "Shard-bucketed mutex accounting and RAII slot reclamation keyed by stable AccountKey (Basic per-listener, explicit SharedBasic account_id, and ClientCert).",
       "tests": [
         "account_tunnel_quota_concurrency_cap_1",
-        "account_tunnel_quota_concurrency_cap_2"
+        "account_tunnel_quota_concurrency_cap_2",
+        "account_tunnel_quota_shared_account_id_concurrency"
       ],
       "scope": "bounded Loom"
     }

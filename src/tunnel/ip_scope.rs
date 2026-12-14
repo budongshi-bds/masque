@@ -114,7 +114,7 @@ impl ConnectIpScope {
         };
         rules::select_leased_families(
             self.required_family(),
-            self.is_scoped(),
+            self.is_scoped() || policy.is_narrowed(),
             policy_has_v4,
             policy_has_v6,
         )
@@ -128,7 +128,7 @@ impl ConnectIpScope {
         policy: &TargetPolicy,
         leased_addrs: &[IpAddr],
     ) -> Result<Vec<IpAddressRange>, RouteAdvertisementError> {
-        if !self.is_scoped() {
+        if !self.is_scoped() && !policy.is_narrowed() {
             return Ok(vec![
                 IpAddressRange {
                     start: IpAddress::V4(Ipv4Addr::UNSPECIFIED),
@@ -371,5 +371,94 @@ mod tests {
                 .len(),
             256
         );
+    }
+
+    #[test]
+    fn unscoped_with_narrowed_account_policy_leases_and_advertises_narrowed_routes() {
+        use crate::config::IpTargetRestrictionSection;
+        use crate::policy::TargetRestrictions;
+
+        let global =
+            TargetPolicy::new(&["192.0.2.0/24".into(), "2001:db8::/32".into()], &[]).unwrap();
+        let account_rules = TargetRestrictions::from_ip_section(&IpTargetRestrictionSection {
+            allow_targets: Some(vec!["192.0.2.0/25".into()]),
+            deny_targets: vec!["192.0.2.64/32".into()],
+        })
+        .unwrap();
+        let narrowed = global.narrow(&account_rules);
+        assert!(narrowed.is_narrowed());
+
+        let unscoped = ConnectIpScope::unscoped();
+        // Global unrestricted still advertises dual default routes.
+        assert_eq!(unscoped.leased_families(&global), (true, true));
+        assert_eq!(
+            unscoped
+                .advertised_routes_for_lease(
+                    &global,
+                    &["100.64.0.1".parse().unwrap(), "fd00::1".parse().unwrap()],
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Unscoped request for a policy-narrowed account advertises the exact narrowed
+        // ranges (including mapped IPv4-in-IPv6 rules) instead of 0.0.0.0/0 + ::/0.
+        assert_eq!(unscoped.leased_families(&narrowed), (true, true));
+        let v4_lease = ["100.64.0.1".parse().unwrap()];
+        let v6_lease = ["fd00::1".parse().unwrap()];
+        assert_eq!(
+            unscoped.advertised_routes_for_lease(&narrowed, &v4_lease),
+            Ok(vec![
+                IpAddressRange {
+                    start: IpAddress::V4(Ipv4Addr::new(192, 0, 2, 0)),
+                    end: IpAddress::V4(Ipv4Addr::new(192, 0, 2, 63)),
+                    ip_protocol: 0,
+                },
+                IpAddressRange {
+                    start: IpAddress::V4(Ipv4Addr::new(192, 0, 2, 65)),
+                    end: IpAddress::V4(Ipv4Addr::new(192, 0, 2, 127)),
+                    ip_protocol: 0,
+                },
+            ])
+        );
+        assert_eq!(
+            unscoped.advertised_routes_for_lease(&narrowed, &v6_lease),
+            Ok(vec![
+                IpAddressRange {
+                    start: IpAddress::V6("::ffff:192.0.2.0".parse().unwrap()),
+                    end: IpAddress::V6("::ffff:192.0.2.63".parse().unwrap()),
+                    ip_protocol: 0,
+                },
+                IpAddressRange {
+                    start: IpAddress::V6("::ffff:192.0.2.65".parse().unwrap()),
+                    end: IpAddress::V6("::ffff:192.0.2.127".parse().unwrap()),
+                    ip_protocol: 0,
+                },
+            ])
+        );
+
+        // Unscoped request for an IPv6-only narrowed account drops the IPv4 lease family.
+        let v6_only_rules = TargetRestrictions::from_ip_section(&IpTargetRestrictionSection {
+            allow_targets: Some(vec!["2001:db8::/48".into()]),
+            deny_targets: Vec::new(),
+        })
+        .unwrap();
+        let v6_only_narrowed = global.narrow(&v6_only_rules);
+        assert_eq!(unscoped.leased_families(&v6_only_narrowed), (false, true));
+        assert_eq!(
+            unscoped.advertised_routes_for_lease(&v6_only_narrowed, &v4_lease),
+            Err(RouteAdvertisementError::NoUsableFamily)
+        );
+
+        // Disjoint narrowed policy fails closed with NoUsableFamily.
+        let disjoint_rules = TargetRestrictions::from_ip_section(&IpTargetRestrictionSection {
+            allow_targets: Some(vec!["198.51.100.0/24".into()]),
+            deny_targets: Vec::new(),
+        })
+        .unwrap();
+        let disjoint = global.narrow(&disjoint_rules);
+        assert_eq!(unscoped.leased_families(&disjoint), (false, false));
+        assert!(!unscoped.has_allowed_routes(&disjoint));
     }
 }

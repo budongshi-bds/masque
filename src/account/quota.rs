@@ -20,6 +20,9 @@ pub enum AccountKey {
         listener_index: usize,
         username: String,
     },
+    SharedBasic {
+        account_id: String,
+    },
     ClientCert {
         spki: Vec<u8>,
     },

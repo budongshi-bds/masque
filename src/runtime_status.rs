@@ -366,6 +366,7 @@ mod multi_account_status_tests {
         let snapshot = loaded.0.lock().unwrap().clone();
 
         let mut edited = config.clone();
+        edited.listeners[0].auth.users[0].account_id = Some("shared-alice".into());
         edited.listeners[0].auth.users[0].max_tunnels = Some(2);
         edited.clients[0].enabled = false;
         let diff = snapshot

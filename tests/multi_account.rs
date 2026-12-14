@@ -1215,10 +1215,14 @@ fn three_layer_tcp_and_udp_narrowing_blocks_widening_on_both_transports() {
 
 #[test]
 fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
-    let files = IdentityFiles::new(1);
+    let files = IdentityFiles::new(2);
     let ip_restricted = IpTargetRestrictionSection {
         allow_targets: Some(vec!["192.0.2.0/25".into(), "203.0.113.0/24".into()]),
         deny_targets: vec!["192.0.2.64/32".into()],
+    };
+    let ip_disjoint = IpTargetRestrictionSection {
+        allow_targets: Some(vec!["203.0.113.0/24".into()]),
+        deny_targets: Vec::new(),
     };
     let alice = BasicUser {
         username: "alice".into(),
@@ -1231,33 +1235,82 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
         password_hash: BOB_HASH.clone(),
         ..BasicUser::default()
     };
+    let disjoint = BasicUser {
+        username: "disjoint".into(),
+        password_hash: ALT_HASH.clone(),
+        ip_targets: Some(ip_disjoint.clone()),
+        ..BasicUser::default()
+    };
     let mut cfg = base_config(
         &files,
         vec![
             listener(
                 ListenerTransport::Http2,
-                basic_auth(vec![alice.clone(), bob.clone()]),
+                basic_auth(vec![alice.clone(), bob.clone(), disjoint.clone()]),
             ),
-            listener(ListenerTransport::Http3, basic_auth(vec![alice, bob])),
+            listener(
+                ListenerTransport::Http3,
+                basic_auth(vec![alice, bob, disjoint]),
+            ),
             listener(ListenerTransport::Http2, cert_auth()),
             listener(ListenerTransport::Http3, cert_auth()),
         ],
     );
-    cfg.clients = vec![ClientEntry {
-        name: "cert-alice".into(),
-        public_key: files.certs[0].2.clone(),
-        ip_targets: Some(ip_restricted),
-        ..ClientEntry::default()
-    }];
+    cfg.ip_proxy.ipv4_pool = "192.0.2.0/28".into();
+    cfg.ip_proxy.ipv6_pool = "fd00:1234::/64".into();
+    cfg.ip_proxy.allow_targets = vec![
+        "192.0.2.0/24".into(),
+        "198.51.100.0/24".into(),
+        "2001:db8::/32".into(),
+    ];
+    cfg.clients = vec![
+        ClientEntry {
+            name: "cert-alice".into(),
+            public_key: files.certs[0].2.clone(),
+            ip_targets: Some(ip_restricted),
+            ..ClientEntry::default()
+        },
+        ClientEntry {
+            name: "cert-disjoint".into(),
+            public_key: files.certs[1].2.clone(),
+            ip_targets: Some(ip_disjoint),
+            ..ClientEntry::default()
+        },
+    ];
     let srv = spawn_server(cfg, None);
     let alice_auth = basic_header("alice", "alice-secret");
     let bob_auth = basic_header("bob", "bob-secret");
+    let disjoint_auth = basic_header("disjoint", "new-secret");
     let expected_alice_routes = CapsuleFrame::RouteAdvertisement(vec![
         ipv4_range("192.0.2.0", "192.0.2.63"),
         ipv4_range("192.0.2.65", "192.0.2.127"),
     ]);
+    let expected_alice_unscoped_routes = CapsuleFrame::RouteAdvertisement(vec![
+        ipv4_range("192.0.2.0", "192.0.2.63"),
+        ipv4_range("192.0.2.65", "192.0.2.127"),
+        IpAddressRange {
+            start: IpAddress::V6("::ffff:192.0.2.0".parse().unwrap()),
+            end: IpAddress::V6("::ffff:192.0.2.63".parse().unwrap()),
+            ip_protocol: 0,
+        },
+        IpAddressRange {
+            start: IpAddress::V6("::ffff:192.0.2.65".parse().unwrap()),
+            end: IpAddress::V6("::ffff:192.0.2.127".parse().unwrap()),
+            ip_protocol: 0,
+        },
+    ]);
     let expected_bob_routes =
         CapsuleFrame::RouteAdvertisement(vec![ipv4_range("192.0.2.0", "192.0.2.255")]);
+    let expected_default_routes = CapsuleFrame::RouteAdvertisement(vec![
+        ipv4_range("0.0.0.0", "255.255.255.255"),
+        IpAddressRange {
+            start: IpAddress::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            end: IpAddress::V6(std::net::Ipv6Addr::new(
+                0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            )),
+            ip_protocol: 0,
+        },
+    ]);
 
     // HTTP/2 Basic + ClientCert
     srv.runtime.block_on(async {
@@ -1287,7 +1340,7 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
         assert_eq!(frames_a.get(1), Some(&expected_alice_routes));
 
         c = c.ready().await.unwrap();
-        let (r, _b2) = c
+        let (r, mut _b2) = c
             .send_request(
                 h2_ip_req("/.well-known/masque/ip/192.0.2.0%2F24/*/", Some(&bob_auth)),
                 false,
@@ -1295,6 +1348,43 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
             .unwrap();
         let (frames_b, _) = h2_read_ip_setup(r.await.unwrap()).await;
         assert_eq!(frames_b.get(1), Some(&expected_bob_routes));
+
+        // Unscoped */* checks on HTTP/2 Basic: alice gets narrowed routes (not 0.0.0.0/0 + ::/0),
+        // bob gets dual-stack default routes, disjoint gets 403.
+        c = c.ready().await.unwrap();
+        let (r_unscoped_a, _ua) = c
+            .send_request(
+                h2_ip_req("/.well-known/masque/ip/*/*/", Some(&alice_auth)),
+                false,
+            )
+            .unwrap();
+        let (frames_ua, _) = h2_read_ip_setup(r_unscoped_a.await.unwrap()).await;
+        assert_eq!(frames_ua.get(1), Some(&expected_alice_unscoped_routes));
+
+        c = c.ready().await.unwrap();
+        let (r_unscoped_b, _ub) = c
+            .send_request(
+                h2_ip_req("/.well-known/masque/ip/*/*/", Some(&bob_auth)),
+                false,
+            )
+            .unwrap();
+        let (frames_ub, _) = h2_read_ip_setup(r_unscoped_b.await.unwrap()).await;
+        assert!(matches!(
+            frames_ub.first(),
+            Some(CapsuleFrame::AddressAssign(addrs))
+                if addrs.iter().any(|a| matches!(a.ip, IpAddress::V4(_)))
+                    && addrs.iter().any(|a| matches!(a.ip, IpAddress::V6(_)))
+        ));
+        assert_eq!(frames_ub.get(1), Some(&expected_default_routes));
+
+        c = c.ready().await.unwrap();
+        let (r_disjoint, _) = c
+            .send_request(
+                h2_ip_req("/.well-known/masque/ip/*/*/", Some(&disjoint_auth)),
+                true,
+            )
+            .unwrap();
+        assert_eq!(r_disjoint.await.unwrap().status(), StatusCode::FORBIDDEN);
         d.abort();
 
         let (mut cc, cd) =
@@ -1315,7 +1405,21 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
             .unwrap();
         let (frames_c, _) = h2_read_ip_setup(r.await.unwrap()).await;
         assert_eq!(frames_c.get(1), Some(&expected_alice_routes));
+        cc = cc.ready().await.unwrap();
+        let (r_unscoped_c, _uc) = cc
+            .send_request(h2_ip_req("/.well-known/masque/ip/*/*/", None), false)
+            .unwrap();
+        let (frames_uc, _) = h2_read_ip_setup(r_unscoped_c.await.unwrap()).await;
+        assert_eq!(frames_uc.get(1), Some(&expected_alice_unscoped_routes));
         cd.abort();
+
+        let (mut cdj, cdj_drv) =
+            h2_connect(srv.addrs[2], Some((&files.certs[1].0, &files.certs[1].1))).await;
+        let (r_cdj, _) = cdj
+            .send_request(h2_ip_req("/.well-known/masque/ip/*/*/", None), true)
+            .unwrap();
+        assert_eq!(r_cdj.await.unwrap().status(), StatusCode::FORBIDDEN);
+        cdj_drv.abort();
     });
 
     // HTTP/3 Basic + ClientCert
@@ -1341,6 +1445,20 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
         h3.read_ip_capsules(s_bob, 2).get(1),
         Some(&expected_bob_routes)
     );
+    let s_unscoped_alice = h3.send_connect_ip("/.well-known/masque/ip/*/*/", Some(&alice_auth));
+    assert_eq!(h3.wait_status(s_unscoped_alice).unwrap(), 200);
+    assert_eq!(
+        h3.read_ip_capsules(s_unscoped_alice, 2).get(1),
+        Some(&expected_alice_unscoped_routes)
+    );
+    let s_unscoped_bob = h3.send_connect_ip("/.well-known/masque/ip/*/*/", Some(&bob_auth));
+    assert_eq!(h3.wait_status(s_unscoped_bob).unwrap(), 200);
+    assert_eq!(
+        h3.read_ip_capsules(s_unscoped_bob, 2).get(1),
+        Some(&expected_default_routes)
+    );
+    let s_disjoint = h3.send_connect_ip("/.well-known/masque/ip/*/*/", Some(&disjoint_auth));
+    assert_eq!(h3.wait_status(s_disjoint).unwrap(), 403);
 
     let mut h3c =
         H3Client::connect(srv.addrs[3], Some((&files.certs[0].0, &files.certs[0].1))).unwrap();
@@ -1353,6 +1471,17 @@ fn per_account_ip_targets_narrow_routes_and_scoped_connect_ip() {
         h3c.read_ip_capsules(sc_ok, 2).get(1),
         Some(&expected_alice_routes)
     );
+    let sc_unscoped = h3c.send_connect_ip("/.well-known/masque/ip/*/*/", None);
+    assert_eq!(h3c.wait_status(sc_unscoped).unwrap(), 200);
+    assert_eq!(
+        h3c.read_ip_capsules(sc_unscoped, 2).get(1),
+        Some(&expected_alice_unscoped_routes)
+    );
+    let mut h3_disjoint =
+        H3Client::connect(srv.addrs[3], Some((&files.certs[1].0, &files.certs[1].1))).unwrap();
+    h3_disjoint.handshake().unwrap();
+    let sc_disjoint = h3_disjoint.send_connect_ip("/.well-known/masque/ip/*/*/", None);
+    assert_eq!(h3_disjoint.wait_status(sc_disjoint).unwrap(), 403);
 }
 
 #[cfg(unix)]
@@ -1851,4 +1980,360 @@ fn mid_argon2_sighup_toctou_and_transactional_invalid_disabled_reload() {
     });
     let s_ok = h3.send_connect_tcp(tcp_addr, Some(&steady_auth));
     assert_eq!(h3.wait_status(s_ok).unwrap(), 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn basic_account_id_controls_cross_listener_quota_sharing_and_isolation() {
+    let _guard = SIGHUP_TEST_LOCK.blocking_lock();
+    let files = IdentityFiles::new(0);
+    let make_toml = |extra_user: bool| {
+        let extra = if extra_user {
+            format!(
+                "[[listeners.auth.users]]\nusername = \"extra\"\npassword_hash = {:?}\n",
+                ALT_HASH.as_str()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
+             [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
+             [udp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http2\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             [[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {alice_hash:?}\nmax_tunnels = 2\n\
+             [[listeners.auth.users]]\nusername = \"shared\"\naccount_id = \"shared-basic\"\npassword_hash = {bob_hash:?}\nmax_tunnels = 2\n\
+             {extra}\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             [[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {alice_hash:?}\nmax_tunnels = 2\n\
+             [[listeners.auth.users]]\nusername = \"shared\"\naccount_id = \"shared-basic\"\npassword_hash = {bob_hash:?}\nmax_tunnels = 2\n",
+            cert = files.server_cert,
+            key = files.server_key,
+            alice_hash = ALICE_HASH.as_str(),
+            bob_hash = BOB_HASH.as_str(),
+        )
+    };
+
+    let init = make_toml(false);
+    std::fs::write(&files.config_path, &init).unwrap();
+    let srv = spawn_server(
+        toml::from_str(&init).unwrap(),
+        Some(files.config_path.clone()),
+    );
+    let tcp_addr = spawn_tcp_echo(&srv.runtime);
+    let udp_addr = spawn_udp_echo(&srv.runtime);
+    let alice_auth = basic_header("alice", "alice-secret");
+    let shared_auth = basic_header("shared", "bob-secret");
+
+    // 1. Without account_id: identical Basic username on H2 and H3 keeps independent per-listener caps.
+    let (_h2_c, h2_drv, _iso1, _iso2, mut sh_s1, mut sh_r1) = srv.runtime.block_on(async {
+        let (mut c, d) = h2_connect(srv.addrs[0], None).await;
+        let (ra1, sa1) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), false)
+            .unwrap();
+        assert_eq!(ra1.await.unwrap().status(), StatusCode::OK);
+        c = c.ready().await.unwrap();
+        let (ra2, sa2) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), false)
+            .unwrap();
+        assert_eq!(ra2.await.unwrap().status(), StatusCode::OK);
+        c = c.ready().await.unwrap();
+        let (ra3, _) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), true)
+            .unwrap();
+        assert_eq!(ra3.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Shared user takes 1st slot on H2.
+        c = c.ready().await.unwrap();
+        let (rs1, ss1) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&shared_auth)), false)
+            .unwrap();
+        let rs1_resp = rs1.await.unwrap();
+        assert_eq!(rs1_resp.status(), StatusCode::OK);
+
+        (c, d, sa1, sa2, ss1, rs1_resp.into_body())
+    });
+
+    // H3 isolated `alice` STILL succeeds despite H2 `alice` being at cap 2.
+    let mut h3 = H3Client::connect(srv.addrs[1], None).unwrap();
+    h3.handshake().unwrap();
+    let h3_iso = h3.send_connect_udp(udp_addr, Some(&alice_auth));
+    assert_eq!(h3.wait_status(h3_iso).unwrap(), 200);
+
+    // 2. With shared account_id: 2nd slot on H3 hits combined cap 2 across H2 + H3.
+    let h3_sh2 = h3.send_connect_udp(udp_addr, Some(&shared_auth));
+    assert_eq!(h3.wait_status(h3_sh2).unwrap(), 200);
+    let h3_sh3 = h3.send_connect_tcp(tcp_addr, Some(&shared_auth));
+    assert_eq!(h3.wait_status(h3_sh3).unwrap(), 503);
+    srv.runtime.block_on(async {
+        let mut c = _h2_c.clone().ready().await.unwrap();
+        let (r_h2_cap, _) = c
+            .send_request(h2_tcp_req(tcp_addr, Some(&shared_auth)), true)
+            .unwrap();
+        assert_eq!(
+            r_h2_cap.await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    });
+
+    // 3. SIGHUP adds unrelated user: unchanged shared account keeps live tunnels & combined quota.
+    std::fs::write(&files.config_path, make_toml(true)).unwrap();
+    raise_sighup();
+    std::thread::sleep(Duration::from_millis(1200));
+
+    srv.runtime.block_on(async {
+        sh_s1
+            .send_data(Bytes::from_static(b"shared-alive"), false)
+            .unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(2), sh_r1.data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&d[..], b"shared-alive");
+    });
+    assert_eq!(h3.udp_echo(h3_sh2, b"h3-shared").unwrap(), b"h3-shared");
+    let h3_still_full = h3.send_connect_tcp(tcp_addr, Some(&shared_auth));
+    assert_eq!(h3.wait_status(h3_still_full).unwrap(), 503);
+
+    // 4. Closing H2 shared tunnel frees slot for H3.
+    drop(sh_s1);
+    drop(sh_r1);
+    srv.runtime.block_on(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+    let h3_reclaimed = h3.send_connect_tcp(tcp_addr, Some(&shared_auth));
+    assert_eq!(h3.wait_status(h3_reclaimed).unwrap(), 200);
+
+    drop(_h2_c);
+    h2_drv.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_back_to_back_disable_or_remove_then_restore_permanently_revokes_sessions() {
+    let _guard = SIGHUP_TEST_LOCK.blocking_lock();
+    let files = IdentityFiles::new(2);
+
+    #[derive(Clone, Copy)]
+    enum TargetState {
+        Enabled,
+        Disabled,
+        Removed,
+    }
+
+    let make_toml = |state: TargetState| {
+        let basic_alice = match state {
+            TargetState::Enabled => format!(
+                "[[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {:?}\n",
+                ALICE_HASH.as_str()
+            ),
+            TargetState::Disabled => format!(
+                "[[listeners.auth.users]]\nusername = \"alice\"\npassword_hash = {:?}\nenabled = false\n",
+                ALICE_HASH.as_str()
+            ),
+            TargetState::Removed => String::new(),
+        };
+        let cert_alice = match state {
+            TargetState::Enabled => format!(
+                "[[clients]]\nname = \"client-a\"\npublic_key = {:?}\n",
+                files.certs[0].2
+            ),
+            TargetState::Disabled => format!(
+                "[[clients]]\nname = \"client-a\"\npublic_key = {:?}\nenabled = false\n",
+                files.certs[0].2
+            ),
+            TargetState::Removed => String::new(),
+        };
+        format!(
+            "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
+             [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http2\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             {basic_alice}\
+             [[listeners.auth.users]]\nusername = \"bob\"\npassword_hash = {bob_hash:?}\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
+             {basic_alice}\
+             [[listeners.auth.users]]\nusername = \"bob\"\npassword_hash = {bob_hash:?}\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http2\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"client_cert\"\n\n\
+             [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
+             [listeners.auth]\nenabled = true\nmode = \"client_cert\"\n\n\
+             {cert_alice}\
+             [[clients]]\nname = \"client-b\"\npublic_key = {pk1:?}\n",
+            cert = files.server_cert,
+            key = files.server_key,
+            bob_hash = BOB_HASH.as_str(),
+            pk1 = files.certs[1].2,
+        )
+    };
+
+    let init = make_toml(TargetState::Enabled);
+    std::fs::write(&files.config_path, &init).unwrap();
+    let srv = spawn_server(
+        toml::from_str(&init).unwrap(),
+        Some(files.config_path.clone()),
+    );
+    let tcp_addr = spawn_tcp_echo(&srv.runtime);
+    let alice_auth = basic_header("alice", "alice-secret");
+    let bob_auth = basic_header("bob", "bob-secret");
+
+    for (label, mid_state) in [
+        ("disable_then_restore", TargetState::Disabled),
+        ("remove_then_restore", TargetState::Removed),
+    ] {
+        // Open Basic H2 (alice + bob) and Basic H3 (alice + bob).
+        let (h2_basic, h2_basic_drv, a_h2_s, mut a_h2_r, mut b_h2_s, mut b_h2_r) =
+            srv.runtime.block_on(async {
+                let (mut c, d) = h2_connect(srv.addrs[0], None).await;
+                let (ra, sa) = c
+                    .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), false)
+                    .unwrap();
+                let ra = ra.await.unwrap();
+                assert_eq!(ra.status(), StatusCode::OK);
+                c = c.ready().await.unwrap();
+                let (rb, sb) = c
+                    .send_request(h2_tcp_req(tcp_addr, Some(&bob_auth)), false)
+                    .unwrap();
+                let rb = rb.await.unwrap();
+                assert_eq!(rb.status(), StatusCode::OK);
+                (c, d, sa, ra.into_body(), sb, rb.into_body())
+            });
+
+        let mut h3_basic = H3Client::connect(srv.addrs[1], None).unwrap();
+        h3_basic.handshake().unwrap();
+        let h3_a = h3_basic.send_connect_tcp(tcp_addr, Some(&alice_auth));
+        assert_eq!(h3_basic.wait_status(h3_a).unwrap(), 200);
+        let h3_b = h3_basic.send_connect_tcp(tcp_addr, Some(&bob_auth));
+        assert_eq!(h3_basic.wait_status(h3_b).unwrap(), 200);
+
+        // Open ClientCert H2 & H3 (client-a + client-b).
+        let (h2_ca, h2_ca_drv, ca_s, mut ca_r, h2_cb, h2_cb_drv, mut cb_s, mut cb_r) =
+            srv.runtime.block_on(async {
+                let (mut ca, da) =
+                    h2_connect(srv.addrs[2], Some((&files.certs[0].0, &files.certs[0].1))).await;
+                let (ra, sa) = ca.send_request(h2_tcp_req(tcp_addr, None), false).unwrap();
+                let ra = ra.await.unwrap();
+                assert_eq!(ra.status(), StatusCode::OK);
+
+                let (mut cb, db) =
+                    h2_connect(srv.addrs[2], Some((&files.certs[1].0, &files.certs[1].1))).await;
+                let (rb, sb) = cb.send_request(h2_tcp_req(tcp_addr, None), false).unwrap();
+                let rb = rb.await.unwrap();
+                assert_eq!(rb.status(), StatusCode::OK);
+
+                (ca, da, sa, ra.into_body(), cb, db, sb, rb.into_body())
+            });
+
+        let mut h3_ca =
+            H3Client::connect(srv.addrs[3], Some((&files.certs[0].0, &files.certs[0].1))).unwrap();
+        h3_ca.handshake().unwrap();
+        let h3_ca_s = h3_ca.send_connect_tcp(tcp_addr, None);
+        assert_eq!(h3_ca.wait_status(h3_ca_s).unwrap(), 200);
+
+        let mut h3_cb =
+            H3Client::connect(srv.addrs[3], Some((&files.certs[1].0, &files.certs[1].1))).unwrap();
+        h3_cb.handshake().unwrap();
+        let h3_cb_s = h3_cb.send_connect_tcp(tcp_addr, None);
+        assert_eq!(h3_cb.wait_status(h3_cb_s).unwrap(), 200);
+
+        // Reload 1: disable/remove alice & client-a and confirm the intermediate snapshot is active
+        // before the 1s H3 sweep catches up, then immediately issue Reload 2 restoring identical configs.
+        std::fs::write(&files.config_path, make_toml(mid_state)).unwrap();
+        raise_sighup();
+        srv.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let (mut c, d) = h2_connect(srv.addrs[0], None).await;
+                let (r, _) = c
+                    .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), true)
+                    .unwrap();
+                let status = r.await.unwrap().status();
+                d.abort();
+                if status == StatusCode::NOT_FOUND {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: reload 1 did not reject alice"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Reload 2: restore identical enabled config right away.
+        std::fs::write(&files.config_path, &init).unwrap();
+        raise_sighup();
+        srv.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let (mut c, d) = h2_connect(srv.addrs[0], None).await;
+                let (r, _) = c
+                    .send_request(h2_tcp_req(tcp_addr, Some(&alice_auth)), true)
+                    .unwrap();
+                let status = r.await.unwrap().status();
+                d.abort();
+                if status == StatusCode::OK {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: reload 2 did not restore alice"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Every pre-revocation alice & client-a tunnel must terminate permanently, while siblings survive.
+        srv.runtime.block_on(async {
+            let a_res = tokio::time::timeout(Duration::from_secs(3), a_h2_r.data())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: H2 Basic alice stayed open"));
+            assert!(!matches!(a_res, Some(Ok(ref b)) if !b.is_empty()));
+
+            let ca_res = tokio::time::timeout(Duration::from_secs(3), ca_r.data())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: H2 ClientCert client-a stayed open"));
+            assert!(!matches!(ca_res, Some(Ok(ref b)) if !b.is_empty()));
+
+            b_h2_s
+                .send_data(Bytes::from_static(b"bob-ok"), false)
+                .unwrap();
+            let b_echo = tokio::time::timeout(Duration::from_secs(2), b_h2_r.data())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&b_echo[..], b"bob-ok");
+
+            cb_s.send_data(Bytes::from_static(b"cb-ok"), false).unwrap();
+            let cb_echo = tokio::time::timeout(Duration::from_secs(2), cb_r.data())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&cb_echo[..], b"cb-ok");
+
+            drop((
+                a_h2_s, a_h2_r, b_h2_s, b_h2_r, h2_basic, ca_s, ca_r, h2_ca, cb_s, cb_r, h2_cb,
+            ));
+            h2_basic_drv.abort();
+            h2_ca_drv.abort();
+            h2_cb_drv.abort();
+        });
+
+        assert!(
+            h3_basic.wait_streams_terminated(&[h3_a], Duration::from_secs(4)),
+            "{label}: H3 Basic alice stayed open"
+        );
+        assert_eq!(h3_basic.tcp_echo(h3_b, b"h3-bob-ok").unwrap(), b"h3-bob-ok");
+        assert!(
+            h3_ca.wait_for_close(Duration::from_secs(4)),
+            "{label}: H3 ClientCert client-a stayed open"
+        );
+        assert_eq!(h3_cb.tcp_echo(h3_cb_s, b"h3-cb-ok").unwrap(), b"h3-cb-ok");
+    }
 }

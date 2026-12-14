@@ -122,14 +122,18 @@ pub(super) fn prepare_connect_ip(
 ) -> Result<ConnectIpScope, u16> {
     if !standard {
         // Preserve deployed cf-connect-ip and explicitly configured aliases.
-        return Ok(ConnectIpScope::unscoped());
+        let scope = ConnectIpScope::unscoped();
+        if ip_policy.is_narrowed() && !scope.has_allowed_routes(ip_policy) {
+            return Err(403);
+        }
+        return Ok(scope);
     }
     if !valid_pseudo_headers {
         return Err(400);
     }
     let uri_target = template.ok_or(400u16)?.capture(path).map_err(|_| 400u16)?;
     let scope = ConnectIpScope::from_uri_target(&uri_target).map_err(|_| 501u16)?;
-    if scope.is_scoped() && !scope.has_allowed_routes(ip_policy) {
+    if (scope.is_scoped() || ip_policy.is_narrowed()) && !scope.has_allowed_routes(ip_policy) {
         return Err(403);
     }
     Ok(scope)

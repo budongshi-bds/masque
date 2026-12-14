@@ -17,6 +17,24 @@ use crate::policy::{TargetPolicy, TargetRestrictions};
 /// sanity validation on account-level concurrent tunnel caps.
 pub const MAX_ACCOUNT_TUNNELS: usize = 1_000_000;
 
+/// Maximum byte length of an explicit Basic `account_id` used to share quotas
+/// across listeners.
+pub const MAX_ACCOUNT_ID_LEN: usize = 128;
+
+/// Validate an optional explicit cross-listener `account_id`.
+pub fn validate_account_id(account_id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !account_id.is_empty() && account_id.len() <= MAX_ACCOUNT_ID_LEN,
+        "account_id must be 1..={MAX_ACCOUNT_ID_LEN} bytes (got {})",
+        account_id.len()
+    );
+    anyhow::ensure!(
+        account_id.bytes().all(|byte| byte.is_ascii_graphic()),
+        "account_id must contain only printable non-whitespace ASCII characters"
+    );
+    Ok(())
+}
+
 /// Validated governance policy bound to a single configured Basic user or
 /// enrolled client certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +153,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_account_id_rejects_empty_oversized_and_whitespace() {
+        assert!(validate_account_id("shared-ops_1").is_ok());
+        assert!(validate_account_id(&"a".repeat(MAX_ACCOUNT_ID_LEN)).is_ok());
+        assert!(validate_account_id("").is_err());
+        assert!(validate_account_id(&"a".repeat(MAX_ACCOUNT_ID_LEN + 1)).is_err());
+        assert!(validate_account_id("shared ops").is_err());
+        assert!(validate_account_id("shared\nops").is_err());
+        assert!(validate_account_id("shared-ü").is_err());
+    }
+
+    #[test]
     fn disabled_account_validates_all_policy_fields() {
         let bad_cidr = IpTargetRestrictionSection {
             allow_targets: Some(vec!["not-a-cidr".into()]),
@@ -215,6 +244,23 @@ mod tests {
         drop(g1);
         assert_eq!(limiter.active_count(&alice), 1);
         assert!(limiter.try_acquire(alice.clone(), Some(1)).is_none());
+        let alice_shared = AccountKey::SharedBasic {
+            account_id: "shared-ops".into(),
+        };
+        let alice_l0 = AccountKey::Basic {
+            listener_index: 0,
+            username: "alice".into(),
+        };
+        let alice_l1 = AccountKey::Basic {
+            listener_index: 1,
+            username: "alice".into(),
+        };
+        assert_ne!(alice_l0, alice_l1);
+        assert_ne!(alice_shared, alice_l0);
+        let shared_g = limiter.try_acquire(alice_shared.clone(), Some(1)).unwrap();
+        assert!(limiter.try_acquire(alice_shared.clone(), Some(1)).is_none());
+        drop(shared_g);
+
         let g3 = limiter.try_acquire(alice.clone(), Some(2)).unwrap();
         drop((g2, g3));
         assert_eq!(limiter.active_count(&alice), 0);

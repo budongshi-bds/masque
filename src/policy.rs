@@ -123,6 +123,7 @@ pub struct TargetPolicy {
     base: Arc<CompiledPolicy>,
     effective: Arc<CompiledPolicy>,
     effective_ports: Option<Arc<[u16]>>,
+    narrowed: bool,
 }
 
 impl TargetPolicy {
@@ -139,6 +140,7 @@ impl TargetPolicy {
             effective: Arc::clone(&base),
             base,
             effective_ports: None,
+            narrowed: false,
         })
     }
 
@@ -147,12 +149,14 @@ impl TargetPolicy {
             None => {
                 self.effective = Arc::clone(&self.base);
                 self.effective_ports = None;
+                self.narrowed = false;
                 self
             }
             Some(rules) => Self {
                 effective: Arc::clone(&self.base),
                 base: self.base,
                 effective_ports: None,
+                narrowed: false,
             }
             .narrow(&rules),
         }
@@ -177,7 +181,14 @@ impl TargetPolicy {
             base: Arc::clone(&self.base),
             effective: Arc::new(CompiledPolicy { allow, deny }),
             effective_ports,
+            narrowed: true,
         }
+    }
+
+    /// Whether listener or per-account restrictions have been layered onto this policy.
+    #[inline]
+    pub const fn is_narrowed(&self) -> bool {
+        self.narrowed
     }
 
     pub(crate) fn allows_port(&self, port: u16) -> bool {

@@ -56,9 +56,15 @@ bearer secrets at the HTTP layer. A compromised account can be disabled,
 rotated, removed, or restricted (`allow_tcp`/`allow_udp`/`allow_ip`,
 `max_tunnels`, and per-account target ACLs) without changing every other
 client. Account edits become active on `SIGHUP`; unedited accounts keep their
-tunnels and live `max_tunnels` counts, while disabled, rotated, removed, or
-policy-modified Basic accounts immediately lose active streams on both HTTP/2
-and HTTP/3 (including in-flight Argon2 checks that finish after reload).
+tunnels and live `max_tunnels` counts across `SIGHUP`, while disabled, rotated,
+removed, or policy-modified Basic accounts immediately lose active streams on
+both HTTP/2 and HTTP/3 (including in-flight Argon2 checks that finish after
+reload). Each snapshot carries a monotonic per-account revocation epoch, so a
+subsequent reload that restores an earlier entry cannot re-authorize sessions
+opened before revocation. Basic `max_tunnels` quotas are isolated per listener by
+default and shared across listeners/transports only when entries declare the
+same explicit `account_id`, while `[[clients]]` shares across all `client_cert`
+listeners by public key.
 
 Basic authentication failures always return the same empty 404 as an unsupported
 request. This covers missing, malformed, duplicated, unknown, or incorrect

@@ -184,6 +184,8 @@ fn is_true(value: &bool) -> bool {
 pub struct BasicUser {
     pub username: String,
     pub password_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +209,7 @@ impl Default for BasicUser {
         Self {
             username: String::new(),
             password_hash: String::new(),
+            account_id: None,
             enabled: true,
             allow_tcp: None,
             allow_udp: None,
@@ -223,6 +226,7 @@ impl std::fmt::Debug for BasicUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BasicUser")
             .field("username", &self.username)
+            .field("account_id", &self.account_id)
             .field(
                 "password_hash",
                 &if self.password_hash.is_empty() {
@@ -1874,6 +1878,7 @@ mod target_defaults_tests {
             ..BasicUser::default()
         };
         let encoded_minimal_user = toml::to_string(&minimal_user).unwrap();
+        assert!(!encoded_minimal_user.contains("account_id"));
         assert!(!encoded_minimal_user.contains("enabled"));
         assert!(!encoded_minimal_user.contains("max_tunnels"));
         assert!(!encoded_minimal_user.contains("tcp_targets"));
@@ -1881,6 +1886,7 @@ mod target_defaults_tests {
         let restricted_user = BasicUser {
             username: "bob".into(),
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$hash".into(),
+            account_id: Some("shared-ops".into()),
             enabled: false,
             allow_tcp: Some(true),
             allow_udp: Some(false),

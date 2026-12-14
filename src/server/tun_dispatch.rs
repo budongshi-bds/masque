@@ -111,7 +111,8 @@ pub(super) fn validate_client_ip_packet(
             }
         }
     };
-    if !assigned_addrs.contains(&header.src) {
+    let src_assigned = assigned_addrs.contains(&header.src);
+    if !src_assigned {
         debug!(
             stream_id,
             transport,
@@ -120,20 +121,19 @@ pub(super) fn validate_client_ip_packet(
         );
         return false;
     }
-    if !ip_policy.is_allowed(header.dst) {
-        debug!(
-            stream_id,
-            transport, "CONNECT-IP destination policy denied packet"
-        );
-        return false;
-    }
-    if scope.is_scoped() && !scope.allows_egress(header.dst, upper_proto) {
+    let dst_allowed_by_policy = ip_policy.is_allowed(header.dst);
+    let dst_allowed_by_scope = !scope.is_scoped() || scope.allows_egress(header.dst, upper_proto);
+    if !crate::account::rules::connect_ip_egress_allowed(
+        src_assigned,
+        dst_allowed_by_policy,
+        dst_allowed_by_scope,
+    ) {
         debug!(
             stream_id,
             transport,
             dst = %header.dst,
             ?upper_proto,
-            "CONNECT-IP scope denied egress packet"
+            "CONNECT-IP policy or scope denied egress packet"
         );
         return false;
     }
@@ -149,9 +149,6 @@ pub(super) fn validate_tun_ip_packet(
     stream_id: u64,
     transport: &'static str,
 ) -> bool {
-    if !scope.is_scoped() {
-        return true;
-    }
     let (header, upper_proto) = match ip_packet::parse_ingress_with_upper_protocol(packet) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -159,22 +156,34 @@ pub(super) fn validate_tun_ip_packet(
             return false;
         }
     };
-    if scope.allows_ingress(header.src, upper_proto) {
+    let src_allowed_by_policy = ip_policy.is_allowed(header.src);
+    let src_allowed_by_scope = !scope.is_scoped() || scope.allows_ingress(header.src, upper_proto);
+    if crate::account::rules::connect_ip_ingress_allowed(
+        src_allowed_by_policy,
+        src_allowed_by_scope,
+        false,
+    ) {
         return true;
     }
-    // RFC 9484 §6: ICMP errors from out-of-scope routers may traverse the
-    // tunnel when the quoted invoking packet matches an in-scope destination
-    // and protocol originating from this client's leased source address.
+    // RFC 9484 §6: ICMP errors from out-of-scope or policy-excluded transit
+    // routers may traverse the tunnel when the quoted invoking packet matches an
+    // allowed, in-scope outbound destination from this client's leased source address.
     let is_icmp = (header.version == 4 && upper_proto == Some(1))
         || (header.version == 6 && upper_proto == Some(58));
-    if is_icmp
+    let quoted_icmp_error_allowed = is_icmp
         && assigned_addrs.contains(&header.dst)
-        && let Some(embedded) = ip_packet::parse_icmp_error_embedded(packet)
-        && embedded.info.version == header.version
-        && embedded.info.src == header.dst
-        && ip_policy.is_allowed(embedded.info.dst)
-        && scope.allows_egress(embedded.info.dst, embedded.upper_protocol)
-    {
+        && ip_packet::parse_icmp_error_embedded(packet).is_some_and(|embedded| {
+            embedded.info.version == header.version
+                && embedded.info.src == header.dst
+                && ip_policy.is_allowed(embedded.info.dst)
+                && (!scope.is_scoped()
+                    || scope.allows_egress(embedded.info.dst, embedded.upper_protocol))
+        });
+    if crate::account::rules::connect_ip_ingress_allowed(
+        src_allowed_by_policy,
+        src_allowed_by_scope,
+        quoted_icmp_error_allowed,
+    ) {
         return true;
     }
     debug!(
@@ -182,7 +191,7 @@ pub(super) fn validate_tun_ip_packet(
         transport,
         src = %header.src,
         ?upper_proto,
-        "CONNECT-IP scope denied ingress packet"
+        "CONNECT-IP policy or scope denied ingress packet"
     );
     false
 }
@@ -846,6 +855,147 @@ mod tests {
             &scope_v4,
             1,
             "http2",
+        ));
+    }
+
+    #[test]
+    fn unscoped_and_scoped_tunnels_enforce_bidirectional_account_ip_policy_with_icmp_exception() {
+        use crate::config::IpTargetRestrictionSection;
+        use crate::policy::TargetRestrictions;
+
+        let client_v4: std::net::Ipv4Addr = "100.64.0.10".parse().unwrap();
+        let allowed_v4: std::net::Ipv4Addr = "192.0.2.10".parse().unwrap();
+        let denied_v4: std::net::Ipv4Addr = "192.0.2.64".parse().unwrap();
+        let router_v4: std::net::Ipv4Addr = "198.51.100.254".parse().unwrap();
+
+        let client_v6: std::net::Ipv6Addr = "fd00::10".parse().unwrap();
+        let allowed_v6: std::net::Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let denied_v6: std::net::Ipv6Addr = "2001:db8::bad".parse().unwrap();
+        let router_v6: std::net::Ipv6Addr = "2001:db8:dead::fe".parse().unwrap();
+
+        let base_policy =
+            TargetPolicy::new(&["192.0.2.0/24".into(), "2001:db8::/32".into()], &[]).unwrap();
+        let account_rules = TargetRestrictions::from_ip_section(&IpTargetRestrictionSection {
+            allow_targets: Some(vec!["192.0.2.0/25".into(), "2001:db8::/48".into()]),
+            deny_targets: vec!["192.0.2.64/32".into(), "2001:db8::bad/128".into()],
+        })
+        .unwrap();
+        let account_policy = base_policy.narrow(&account_rules);
+
+        let unscoped = ConnectIpScope::unscoped();
+        let scoped_v4 = ConnectIpScope::from_uri_target(&crate::uri::IpTarget {
+            target: Some("192.0.2.0/24".into()),
+            ipproto: Some(17),
+        })
+        .unwrap();
+
+        let assigned = [IpAddr::V4(client_v4), IpAddr::V6(client_v6)];
+
+        for scope in [unscoped, scoped_v4] {
+            // Egress checks.
+            assert!(validate_client_ip_packet(
+                &v4_packet(client_v4, allowed_v4, 17, &[0; 8]),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http2",
+            ));
+            assert!(!validate_client_ip_packet(
+                &v4_packet(client_v4, denied_v4, 17, &[0; 8]),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http3",
+            ));
+
+            // Ordinary ingress checks: allowed passes, account-denied (even within scope) fails!
+            assert!(validate_tun_ip_packet(
+                &v4_packet(allowed_v4, client_v4, 17, &[0; 8]),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http2",
+            ));
+            assert!(!validate_tun_ip_packet(
+                &v4_packet(denied_v4, client_v4, 17, &[0; 8]),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http3",
+            ));
+            assert!(!validate_tun_ip_packet(
+                &v4_packet(denied_v4, client_v4, 1, &[0, 0, 0, 0, 0, 0, 0, 1]),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http2",
+            ));
+
+            // ICMPv4 error from policy-denied transit router quoting allowed target succeeds,
+            // while quoting account-denied target is rejected.
+            let mut frag_ok = vec![3, 4, 0, 0, 0, 0, 5, 0];
+            frag_ok.extend_from_slice(&v4_packet(client_v4, allowed_v4, 17, &[0; 8]));
+            assert!(validate_tun_ip_packet(
+                &v4_packet(router_v4, client_v4, 1, &frag_ok),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http2",
+            ));
+            let mut frag_denied = vec![3, 4, 0, 0, 0, 0, 5, 0];
+            frag_denied.extend_from_slice(&v4_packet(client_v4, denied_v4, 17, &[0; 8]));
+            assert!(!validate_tun_ip_packet(
+                &v4_packet(router_v4, client_v4, 1, &frag_denied),
+                &assigned,
+                &account_policy,
+                &scope,
+                1,
+                "http3",
+            ));
+        }
+
+        // Unscoped IPv6 ingress checks (including quoted ICMPv6).
+        assert!(validate_tun_ip_packet(
+            &v6_packet(allowed_v6, client_v6, 6, &[0; 20]),
+            &assigned,
+            &account_policy,
+            &unscoped,
+            1,
+            "http2",
+        ));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(denied_v6, client_v6, 6, &[0; 20]),
+            &assigned,
+            &account_policy,
+            &unscoped,
+            1,
+            "http3",
+        ));
+        let mut ptb_v6_ok = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_v6_ok.extend_from_slice(&v6_packet(client_v6, allowed_v6, 6, &[0; 20]));
+        assert!(validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_v6_ok),
+            &assigned,
+            &account_policy,
+            &unscoped,
+            1,
+            "http2",
+        ));
+        let mut ptb_v6_bad = vec![2, 0, 0, 0, 0, 0, 5, 0];
+        ptb_v6_bad.extend_from_slice(&v6_packet(client_v6, denied_v6, 6, &[0; 20]));
+        assert!(!validate_tun_ip_packet(
+            &v6_packet(router_v6, client_v6, 58, &ptb_v6_bad),
+            &assigned,
+            &account_policy,
+            &unscoped,
+            1,
+            "http3",
         ));
     }
 }

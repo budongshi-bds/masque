@@ -513,4 +513,114 @@ mod clock_tests {
             assert_eq!(sleep.is_none(), authenticated);
         }
     }
+
+    #[tokio::test]
+    async fn wait_for_basic_revocation_detects_coalesced_disable_or_remove_and_restore() {
+        use crate::auth::{AuthPrecheck, BasicAuthenticator, hash_password};
+        use crate::config::{AuthMode, AuthSection, BasicUser};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let alice_hash = hash_password(b"alice-pw").unwrap();
+        let bob_hash = hash_password(b"bob-pw").unwrap();
+        let make_auth = |users: Vec<BasicUser>| {
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users,
+                },
+                0,
+            )
+            .unwrap()
+        };
+        let alice = BasicUser {
+            username: "alice".into(),
+            password_hash: alice_hash,
+            ..BasicUser::default()
+        };
+        let bob = BasicUser {
+            username: "bob".into(),
+            password_hash: bob_hash,
+            ..BasicUser::default()
+        };
+
+        let shared = Arc::new(SharedBasicAuthenticator::new(make_auth(vec![
+            alice.clone(),
+            bob.clone(),
+        ])));
+        let creds = |user: &str, pw: &str| {
+            format!("Basic {}", STANDARD.encode(format!("{user}:{pw}"))).into_bytes()
+        };
+        let AuthPrecheck::NeedsVerify {
+            credential: c_alice,
+            ..
+        } = shared.precheck(Some(&creds("alice", "alice-pw")))
+        else {
+            panic!("expected alice credential");
+        };
+        let alice_snap = c_alice.account();
+        let AuthPrecheck::NeedsVerify {
+            credential: c_bob, ..
+        } = shared.precheck(Some(&creds("bob", "bob-pw")))
+        else {
+            panic!("expected bob credential");
+        };
+        let bob_snap = c_bob.account();
+
+        let shared_a = Arc::clone(&shared);
+        let acct_a = Arc::clone(&alice_snap);
+        let mut alice_waiter =
+            tokio::spawn(async move { wait_for_basic_revocation(&shared_a, &acct_a).await });
+
+        let shared_b = Arc::clone(&shared);
+        let acct_b = Arc::clone(&bob_snap);
+        let bob_waiter =
+            tokio::spawn(async move { wait_for_basic_revocation(&shared_b, &acct_b).await });
+
+        tokio::task::yield_now().await;
+
+        // Back-to-back disable + restore without yielding between replaces coalesces watch.
+        shared.replace(make_auth(vec![
+            BasicUser {
+                enabled: false,
+                ..alice.clone()
+            },
+            bob.clone(),
+        ]));
+        shared.replace(make_auth(vec![alice.clone(), bob.clone()]));
+
+        tokio::time::timeout(Duration::from_secs(2), &mut alice_waiter)
+            .await
+            .expect("coalesced disable+restore must revoke alice")
+            .unwrap();
+        assert!(!bob_waiter.is_finished());
+
+        // Repeat with remove + restore for a freshly re-authenticated alice session.
+        let AuthPrecheck::NeedsVerify {
+            credential: c_alice_2,
+            ..
+        } = shared.precheck(Some(&creds("alice", "alice-pw")))
+        else {
+            panic!("expected fresh alice credential");
+        };
+        let alice_snap_2 = c_alice_2.account();
+        let shared_a2 = Arc::clone(&shared);
+        let mut alice_waiter_2 =
+            tokio::spawn(async move { wait_for_basic_revocation(&shared_a2, &alice_snap_2).await });
+        tokio::task::yield_now().await;
+
+        shared.replace(make_auth(vec![bob.clone()]));
+        shared.replace(make_auth(vec![alice, bob]));
+
+        tokio::time::timeout(Duration::from_secs(2), &mut alice_waiter_2)
+            .await
+            .expect("coalesced remove+restore must revoke alice")
+            .unwrap();
+        assert!(!bob_waiter.is_finished());
+        bob_waiter.abort();
+    }
 }

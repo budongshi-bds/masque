@@ -58,18 +58,19 @@ pub const fn allows_protocol(
 
 /// Determine which IP address families should be leased for a CONNECT-IP request.
 ///
-/// For unscoped tunnels, any configured family is leased. For scoped tunnels,
-/// only families allowed by both the scope target and destination policy are leased.
+/// Unscoped unrestricted tunnels lease every configured family. When either a
+/// request scope or a narrowed account policy restricts destinations, only
+/// families with allowed routes are leased.
 #[inline]
 pub const fn select_leased_families(
     required_family: Option<ScopeFamily>,
-    is_scoped: bool,
+    narrow_by_policy: bool,
     policy_has_v4: bool,
     policy_has_v6: bool,
 ) -> (bool, bool) {
     let family_v4 = !matches!(required_family, Some(ScopeFamily::V6));
     let family_v6 = !matches!(required_family, Some(ScopeFamily::V4));
-    if is_scoped {
+    if narrow_by_policy {
         (family_v4 && policy_has_v4, family_v6 && policy_has_v6)
     } else {
         (family_v4, family_v6)

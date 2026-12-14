@@ -99,7 +99,10 @@ KANI_GROUPS = {
                           "dns_ip_strategy_partition", "dns_failover_rejects_truncated",
                           "dns_dual_stack_snapshot_completeness", "dns_udp_tcp_fallback_preserves_truncation",
                           "dns_permit_lifecycle", "account_protocol_and_revocation_monotonicity",
-                          "account_port_and_cidr_narrowing", "account_tunnel_quota_accounting"}),
+                          "account_revocation_epoch_monotonicity",
+                          "account_port_and_cidr_narrowing",
+                          "account_connect_ip_bidirectional_policy_monotonicity",
+                          "account_tunnel_quota_accounting"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {

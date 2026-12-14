@@ -29,3 +29,8 @@ fn account_tunnel_quota_concurrency_cap_1() {
 fn account_tunnel_quota_concurrency_cap_2() {
     concurrency::account_tunnel_quota_concurrency(2);
 }
+
+#[test]
+fn account_tunnel_quota_shared_account_id_concurrency() {
+    concurrency::account_tunnel_quota_shared_account_id_concurrency(2);
+}

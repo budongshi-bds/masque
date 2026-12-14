@@ -102,6 +102,10 @@ mode = "basic"
 [[listeners.auth.users]]
 username = "__MASQUE_AUTH_USERNAME__"
 password_hash = "__MASQUE_AUTH_PASSWORD_HASH__"
+# Optional shared quota identifier across multiple Basic listeners (for example
+# HTTP/2 + HTTP/3 on different sockets). Without account_id, max_tunnels is
+# isolated per listener.
+# account_id = "shared-ops"
 # enabled = true
 # allow_tcp = true
 # allow_udp = true

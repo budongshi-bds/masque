@@ -1288,10 +1288,188 @@ fn account_protocol_and_revocation_monotonicity() {
     let current_enabled: bool = kani::any();
     let credential_matches: bool = kani::any();
     let policy_matches: bool = kani::any();
+    let session_epoch: u64 = kani::any();
+    let current_epoch: u64 = kani::any();
     assert_eq!(
-        account_still_authorized(current_enabled, credential_matches, policy_matches),
-        current_enabled && credential_matches && policy_matches
+        account_still_authorized(
+            current_enabled,
+            credential_matches,
+            policy_matches,
+            session_epoch,
+            current_epoch,
+        ),
+        current_enabled && credential_matches && policy_matches && session_epoch == current_epoch
     );
+}
+
+#[kani::proof]
+fn account_revocation_epoch_monotonicity() {
+    use account_rules::{account_still_authorized, next_revocation_epoch};
+
+    let e0: u64 = kani::any();
+    let e1: u64 = kani::any();
+    let e2: u64 = kani::any();
+    kani::assume(e0 < e1 && e1 < e2);
+
+    let present1: bool = kani::any();
+    let enabled1: bool = kani::any();
+    let unchanged1: bool = kani::any();
+    let present2: bool = kani::any();
+    let enabled2: bool = kani::any();
+    let unchanged2: bool = kani::any();
+
+    let epoch1 = if present1 {
+        Some(next_revocation_epoch(
+            Some(e0),
+            true,
+            enabled1,
+            unchanged1,
+            e1,
+        ))
+    } else {
+        None
+    };
+    let still_auth_t1 = present1
+        && epoch1.is_some_and(|cur| account_still_authorized(enabled1, unchanged1, true, e0, cur));
+    assert_eq!(still_auth_t1, present1 && enabled1 && unchanged1);
+
+    let epoch2 = if present2 {
+        Some(next_revocation_epoch(
+            epoch1,
+            present1 && enabled1,
+            enabled2,
+            unchanged2,
+            e2,
+        ))
+    } else {
+        None
+    };
+
+    // Even when reload 2 restores identical bindings/policy to t0, an intermediate
+    // disable, removal, or edit at t1 permanently revokes any t0 session.
+    let still_auth_old_t2 = present2
+        && epoch2.is_some_and(|cur| account_still_authorized(enabled2, true, true, e0, cur));
+    let continuously_unchanged =
+        present1 && enabled1 && unchanged1 && present2 && enabled2 && unchanged2;
+    assert_eq!(still_auth_old_t2, continuously_unchanged);
+
+    if !present1 || !enabled1 || !unchanged1 {
+        assert!(!still_auth_old_t2);
+    }
+
+    // A fresh session minted under t2's epoch is authorized iff t2 is present & enabled.
+    if let Some(fresh_e2) = epoch2 {
+        assert_eq!(
+            account_still_authorized(enabled2, true, true, fresh_e2, fresh_e2),
+            enabled2
+        );
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn account_connect_ip_bidirectional_policy_monotonicity() {
+    use account_rules::{connect_ip_egress_allowed, connect_ip_ingress_allowed};
+    use ip_scope_rules::{RawTargetBounds, allows_protocol, allows_target_addr};
+
+    // Outer CONNECT-IP policy -> account-narrowed CONNECT-IP policy (IPv4 canonical ranges, zero heap).
+    let (oa1, oa2, od1, od2): (u32, u32, u32, u32) = kani::any();
+    let (aa1, aa2, ad1, ad2): (u32, u32, u32, u32) = kani::any();
+    kani::assume(oa1 <= oa2 && od1 <= od2 && aa1 <= aa2 && ad1 <= ad2);
+    let account_has_allow: bool = kani::any();
+
+    let outer_allow = [(oa1, oa2)];
+    let outer_deny = [(od1, od2)];
+    let mut acct_allow_buf = [(0u32, 0u32); 2];
+    let acct_allow_len = if account_has_allow {
+        intervals::intersect_intervals_into(&outer_allow, &[(aa1, aa2)], &mut acct_allow_buf)
+    } else {
+        acct_allow_buf[0] = outer_allow[0];
+        1
+    };
+    let acct_allow = &acct_allow_buf[..acct_allow_len];
+
+    let mut acct_deny_buf = [(0u32, 0u32); 2];
+    let acct_deny_len =
+        intervals::union_canonical_into(&outer_deny, &[(ad1, ad2)], &mut acct_deny_buf);
+    let acct_deny = &acct_deny_buf[..acct_deny_len];
+
+    let outer_allows = |ip: u32| {
+        intervals::contains_interval(ip, &outer_allow)
+            && !intervals::contains_interval(ip, &outer_deny)
+    };
+    let acct_allows = |ip: u32| {
+        intervals::contains_interval(ip, acct_allow) && !intervals::contains_interval(ip, acct_deny)
+    };
+
+    let has_target_scope: bool = kani::any();
+    let (s_start, s_end): (u32, u32) = kani::any();
+    kani::assume(s_start <= s_end);
+    let bounds = if has_target_scope {
+        RawTargetBounds::V4(s_start, s_end)
+    } else {
+        RawTargetBounds::Any
+    };
+    let scoped_proto: Option<u8> = kani::any();
+    kani::assume(scoped_proto != Some(0));
+
+    let src_assigned: bool = kani::any();
+    let egress_dst: u32 = kani::any();
+    let egress_proto: Option<u8> = kani::any();
+    let ingress_src: u32 = kani::any();
+    let ingress_proto: Option<u8> = kani::any();
+
+    let scope_egress_ok = allows_target_addr(bounds, Some(egress_dst), None)
+        && allows_protocol(scoped_proto, 4, egress_proto);
+    let scope_ingress_ok = allows_target_addr(bounds, Some(ingress_src), None)
+        && allows_protocol(scoped_proto, 4, ingress_proto);
+
+    let outer_egress =
+        connect_ip_egress_allowed(src_assigned, outer_allows(egress_dst), scope_egress_ok);
+    let acct_egress =
+        connect_ip_egress_allowed(src_assigned, acct_allows(egress_dst), scope_egress_ok);
+    assert!(!acct_egress || outer_egress);
+
+    // Ordinary ingress packets (no ICMP error exception) must obey account IP policy on both
+    // scoped and unscoped tunnels and never widen the outer policy.
+    let outer_ordinary_ingress =
+        connect_ip_ingress_allowed(outer_allows(ingress_src), scope_ingress_ok, false);
+    let acct_ordinary_ingress =
+        connect_ip_ingress_allowed(acct_allows(ingress_src), scope_ingress_ok, false);
+    assert!(!acct_ordinary_ingress || outer_ordinary_ingress);
+    if !acct_allows(ingress_src) {
+        assert!(!acct_ordinary_ingress);
+    }
+
+    // RFC 9484 §6 quoted ICMP error exception permits ingress iff the embedded outbound target
+    // passes both the narrowed account IP policy and tunnel scope.
+    let is_icmp = ingress_proto == Some(1);
+    let dst_assigned: bool = kani::any();
+    let quoted_src_matches_dst: bool = kani::any();
+    let quoted_dst: u32 = kani::any();
+    let quoted_proto: Option<u8> = kani::any();
+    let quoted_scope_ok = allows_target_addr(bounds, Some(quoted_dst), None)
+        && allows_protocol(scoped_proto, 4, quoted_proto);
+
+    let outer_quoted_ok = is_icmp
+        && dst_assigned
+        && quoted_src_matches_dst
+        && outer_allows(quoted_dst)
+        && quoted_scope_ok;
+    let acct_quoted_ok = is_icmp
+        && dst_assigned
+        && quoted_src_matches_dst
+        && acct_allows(quoted_dst)
+        && quoted_scope_ok;
+
+    let outer_ingress =
+        connect_ip_ingress_allowed(outer_allows(ingress_src), scope_ingress_ok, outer_quoted_ok);
+    let acct_ingress =
+        connect_ip_ingress_allowed(acct_allows(ingress_src), scope_ingress_ok, acct_quoted_ok);
+    assert!(!acct_ingress || outer_ingress);
+    if !acct_allows(ingress_src) && (!acct_allows(quoted_dst) || !is_icmp || !dst_assigned) {
+        assert!(!acct_ingress);
+    }
 }
 
 #[kani::proof]

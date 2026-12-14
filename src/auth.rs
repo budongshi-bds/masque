@@ -16,8 +16,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use crate::account::rules::account_still_authorized;
-use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput};
+use crate::account::rules::{account_still_authorized, next_revocation_epoch};
+use crate::account::{AccountKey, AccountPolicy, AccountPolicyInput, validate_account_id};
 use crate::config::{AuthSection, BasicUser};
 use crate::crypto::{HmacSha256Key, rand_bytes};
 
@@ -40,15 +40,37 @@ pub(crate) struct BasicAuthenticator {
 pub struct BasicAccount {
     pub listener_index: usize,
     pub username: String,
+    pub account_id: Option<String>,
     pub hash_fingerprint: [u8; 32],
     pub policy: AccountPolicy,
+    pub(crate) revocation_epoch: u64,
 }
 
 impl BasicAccount {
+    #[inline]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    fn matches_binding(&self, other: &Self) -> bool {
+        self.listener_index == other.listener_index
+            && self.account_id == other.account_id
+            && self.hash_fingerprint == other.hash_fingerprint
+    }
+
+    fn matches_binding_and_policy(&self, other: &Self) -> bool {
+        self.matches_binding(other) && self.policy == other.policy
+    }
+
     pub(crate) fn account_key(&self) -> AccountKey {
-        AccountKey::Basic {
-            listener_index: self.listener_index,
-            username: self.username.clone(),
+        match &self.account_id {
+            Some(account_id) => AccountKey::SharedBasic {
+                account_id: account_id.clone(),
+            },
+            None => AccountKey::Basic {
+                listener_index: self.listener_index,
+                username: self.username.clone(),
+            },
         }
     }
 }
@@ -250,6 +272,10 @@ impl BasicAuthenticator {
                     user.username
                 );
             }
+            if let Some(account_id) = user.account_id.as_deref() {
+                validate_account_id(account_id)
+                    .with_context(|| format!("Basic user {:?}", user.username))?;
+            }
             let policy = AccountPolicy::from_input(AccountPolicyInput {
                 enabled: user.enabled,
                 allow_tcp: user.allow_tcp,
@@ -265,8 +291,10 @@ impl BasicAuthenticator {
             let account = Arc::new(BasicAccount {
                 listener_index,
                 username: user.username,
+                account_id: user.account_id,
                 hash_fingerprint,
                 policy,
+                revocation_epoch: 0,
             });
 
             let cache_key = HmacSha256Key::generate()
@@ -303,11 +331,29 @@ impl BasicAuthenticator {
                 let current = &current.account;
                 account_still_authorized(
                     current.policy.enabled,
-                    current.listener_index == account.listener_index
-                        && current.hash_fingerprint == account.hash_fingerprint,
+                    current.matches_binding(account),
                     current.policy == account.policy,
+                    account.revocation_epoch,
+                    current.revocation_epoch,
                 )
             })
+    }
+
+    fn rebind_epochs(&mut self, previous: &Self, reload_epoch: u64) {
+        for (username, cred_arc) in &mut self.users {
+            let credential =
+                Arc::get_mut(cred_arc).expect("fresh BasicCredential snapshot is uniquely owned");
+            let incoming = Arc::make_mut(&mut credential.account);
+            let prev = previous.users.get(username).map(|c| c.account.as_ref());
+            let unchanged = prev.is_some_and(|prev| prev.matches_binding_and_policy(incoming));
+            incoming.revocation_epoch = next_revocation_epoch(
+                prev.map(BasicAccount::revocation_epoch),
+                prev.is_some_and(|prev| prev.policy.enabled),
+                incoming.policy.enabled,
+                unchanged,
+                reload_epoch,
+            );
+        }
     }
 
     /// Validate a complete Basic credential field value, end to end.
@@ -546,10 +592,19 @@ impl SharedBasicAuthenticator {
         self.changes.subscribe()
     }
 
-    pub(crate) fn replace(&self, auth: BasicAuthenticator) -> usize {
+    pub(crate) fn replace(&self, mut auth: BasicAuthenticator) -> usize {
         let count = auth.len();
-        *self.current.write().expect("Basic credential set poisoned") = Arc::new(auth);
-        self.generation.fetch_add(1, atomics::Ordering::Release);
+        let mut current = self.current.write().expect("Basic credential set poisoned");
+        let next_generation = self
+            .generation
+            .load(atomics::Ordering::Relaxed)
+            .checked_add(1)
+            .expect("Basic reload generation overflow");
+        auth.rebind_epochs(&current, next_generation);
+        *current = Arc::new(auth);
+        self.generation
+            .store(next_generation, atomics::Ordering::Release);
+        drop(current);
         self.changes.send_replace(());
         count
     }
@@ -1011,6 +1066,7 @@ mod tests {
         let base_user = BasicUser {
             username: "alice".into(),
             password_hash: hash_password(b"secret-1").unwrap(),
+            account_id: Some("shared-alice".into()),
             max_tunnels: Some(2),
             ..BasicUser::default()
         };
@@ -1049,10 +1105,135 @@ mod tests {
         };
         assert!(!make_auth(0, policy_changed).still_authorizes(&snapshot));
 
+        let account_id_changed = BasicUser {
+            account_id: Some("other-id".into()),
+            ..base_user.clone()
+        };
+        assert!(!make_auth(0, account_id_changed).still_authorizes(&snapshot));
+
+        let bad_disabled_id = BasicUser {
+            enabled: false,
+            account_id: Some("has space".into()),
+            ..base_user.clone()
+        };
+        assert!(
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users: vec![bad_disabled_id],
+                },
+                0,
+            )
+            .is_err()
+        );
+
         let renamed = BasicUser {
             username: "bob".into(),
             ..base_user
         };
         assert!(!make_auth(0, renamed).still_authorizes(&snapshot));
+    }
+
+    #[test]
+    fn continuous_reload_disable_or_remove_then_restore_permanently_revokes_old_session() {
+        let make_auth = |users: Vec<BasicUser>| {
+            BasicAuthenticator::from_section_for_listener(
+                &AuthSection {
+                    enabled: true,
+                    mode: AuthMode::Basic,
+                    stealth: true,
+                    username: String::new(),
+                    password_hash: String::new(),
+                    users,
+                },
+                0,
+            )
+            .unwrap()
+        };
+        let alice = BasicUser {
+            username: "alice".into(),
+            password_hash: hash_password(b"alice-secret").unwrap(),
+            account_id: Some("shared-alice".into()),
+            max_tunnels: Some(2),
+            ..BasicUser::default()
+        };
+        let bob = BasicUser {
+            username: "bob".into(),
+            password_hash: hash_password(b"bob-secret").unwrap(),
+            ..BasicUser::default()
+        };
+
+        let shared = SharedBasicAuthenticator::new(make_auth(vec![alice.clone(), bob.clone()]));
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected alice credential");
+        };
+        let alice_initial = c_a.account();
+        let AuthPrecheck::NeedsVerify {
+            credential: c_b, ..
+        } = shared.precheck(Some(&authorization("bob", "bob-secret")))
+        else {
+            panic!("expected bob credential");
+        };
+        let bob_initial = c_b.account();
+
+        // Reload 1: disable alice -> Reload 2: restore identical alice.
+        shared.replace(make_auth(vec![
+            BasicUser {
+                enabled: false,
+                ..alice.clone()
+            },
+            bob.clone(),
+        ]));
+        shared.replace(make_auth(vec![alice.clone(), bob.clone()]));
+        assert!(!shared.still_authorizes(&alice_initial));
+        assert!(shared.still_authorizes(&bob_initial));
+
+        // Fresh login after restore gets the new epoch and survives an unrelated reload.
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a2, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected restored alice credential");
+        };
+        let alice_restored = c_a2.account();
+        assert_ne!(
+            alice_restored.revocation_epoch(),
+            alice_initial.revocation_epoch()
+        );
+        assert!(shared.still_authorizes(&alice_restored));
+
+        // Reload 3: remove alice -> Reload 4: re-add identical alice.
+        shared.replace(make_auth(vec![bob.clone()]));
+        shared.replace(make_auth(vec![alice.clone(), bob.clone()]));
+        assert!(!shared.still_authorizes(&alice_initial));
+        assert!(!shared.still_authorizes(&alice_restored));
+        assert!(shared.still_authorizes(&bob_initial));
+
+        // Reload 5: tweak alice policy -> Reload 6: revert alice policy.
+        let AuthPrecheck::NeedsVerify {
+            credential: c_a3, ..
+        } = shared.precheck(Some(&authorization("alice", "alice-secret")))
+        else {
+            panic!("expected re-added alice credential");
+        };
+        let alice_readded = c_a3.account();
+        assert!(shared.still_authorizes(&alice_readded));
+        shared.replace(make_auth(vec![
+            BasicUser {
+                max_tunnels: Some(1),
+                ..alice.clone()
+            },
+            bob.clone(),
+        ]));
+        shared.replace(make_auth(vec![alice, bob]));
+        assert!(!shared.still_authorizes(&alice_readded));
+        assert!(shared.still_authorizes(&bob_initial));
     }
 }
