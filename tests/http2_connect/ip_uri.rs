@@ -214,6 +214,120 @@ async fn scoped_connect_ip_advertises_policy_intersected_routes_and_single_famil
     driver.abort();
 }
 
+fn non_adjacent_v4_cidrs(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let ip = std::net::Ipv4Addr::from(0xc612_0000u32 + (i as u32) * 2);
+            format!("{ip}/32")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_connect_ip_rejects_disjoint_lease_family_and_over_256_routes_without_leasing() {
+    // 1. Disjoint lease family (IPv4-only pool) vs IPv6-only allow_targets on /*/17/ -> 503,
+    // without consuming the sole /30 IPv4 lease.
+    {
+        let files = TestFiles::new();
+        let mut config = http2_config(&files);
+        config.ip_proxy.enabled = true;
+        config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+        config.ip_proxy.ipv6_pool.clear();
+        config.ip_proxy.allow_targets = vec!["2001:db8::/48".into()];
+        let (addr, server_task) = spawn_http2_config(config).await;
+        let (mut client, driver) = connect_h2(addr).await;
+
+        let (response, _) = client
+            .send_request(
+                ip_request("/.well-known/masque/ip/*/17/", "connect-ip"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            response.await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // The single-IPv4 lease remained intact and is still usable by an unscoped request.
+        let (ok_resp, mut ok_body) = client
+            .send_request(
+                ip_request("/.well-known/masque/ip/*/*/", "connect-ip"),
+                false,
+            )
+            .unwrap();
+        let ok_resp = ok_resp.await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let (frames, _) = read_connect_ip_setup(ok_resp).await;
+        assert!(matches!(
+            frames.first(),
+            Some(CapsuleFrame::AddressAssign(_))
+        ));
+        ok_body.send_reset(h2::Reason::CANCEL);
+        server_task.abort();
+        driver.abort();
+    }
+
+    // 2. Boundary checks for 255, 256, and 257 advertised routes (plus 256 IPv4 + 1 IPv6 = 257).
+    for (allow_targets, dual_pool, expected_routes) in [
+        (non_adjacent_v4_cidrs(255), false, Some(255usize)),
+        (non_adjacent_v4_cidrs(256), false, Some(256usize)),
+        (non_adjacent_v4_cidrs(257), false, None),
+        (
+            {
+                let mut mixed = non_adjacent_v4_cidrs(256);
+                mixed.push("2001:db8::/48".into());
+                mixed
+            },
+            true,
+            None,
+        ),
+    ] {
+        let files = TestFiles::new();
+        let mut config = http2_config(&files);
+        config.ip_proxy.enabled = true;
+        config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+        if !dual_pool {
+            config.ip_proxy.ipv6_pool.clear();
+        }
+        config.ip_proxy.allow_targets = allow_targets;
+        let (addr, server_task) = spawn_http2_config(config).await;
+        let (mut client, driver) = connect_h2(addr).await;
+
+        let (response, mut body) = client
+            .send_request(
+                ip_request("/.well-known/masque/ip/*/17/", "connect-ip"),
+                false,
+            )
+            .unwrap();
+        let response = response.await.unwrap();
+        if let Some(expected_count) = expected_routes {
+            assert_eq!(response.status(), StatusCode::OK);
+            let (frames, _) = read_connect_ip_setup(response).await;
+            match &frames[1] {
+                CapsuleFrame::RouteAdvertisement(routes) => {
+                    assert_eq!(routes.len(), expected_count);
+                    assert!(routes.iter().all(|r| r.ip_protocol == 17));
+                }
+                other => panic!("expected ROUTE_ADVERTISEMENT, got {other:?}"),
+            }
+            body.send_reset(h2::Reason::CANCEL);
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Verify zero lease consumption after 503.
+            let (unscoped_resp, mut unscoped_body) = client
+                .send_request(
+                    ip_request("/.well-known/masque/ip/*/*/", "connect-ip"),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(unscoped_resp.await.unwrap().status(), StatusCode::OK);
+            unscoped_body.send_reset(h2::Reason::CANCEL);
+        }
+        server_task.abort();
+        driver.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ip_uri_validation_does_not_create_an_unauthenticated_stealth_oracle() {
     let files = TestFiles::new();
@@ -392,8 +506,58 @@ async fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
     let blocked_ip: Ipv6Addr = "2001:db8::2".parse().unwrap();
     let allowed_sock = UdpSocket::bind((allowed_ip, 0)).await.unwrap();
     let blocked_sock = UdpSocket::bind((blocked_ip, 0)).await.unwrap();
+    let allowed_tcp = tokio::net::TcpListener::bind((allowed_ip, 0))
+        .await
+        .unwrap();
     let allowed_port = allowed_sock.local_addr().unwrap().port();
     let blocked_port = blocked_sock.local_addr().unwrap().port();
+    let tcp_port = allowed_tcp.local_addr().unwrap().port();
+
+    fn build_ipv6_tcp_syn(src: Ipv6Addr, dst: Ipv6Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut tcp = vec![0u8; 20];
+        tcp[..2].copy_from_slice(&sport.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+        tcp[12] = 0x50; // data offset 5 (20 bytes)
+        tcp[13] = 0x02; // SYN
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        let mut csum_in = Vec::with_capacity(40 + tcp.len());
+        csum_in.extend_from_slice(&src.octets());
+        csum_in.extend_from_slice(&dst.octets());
+        csum_in.extend_from_slice(&(tcp.len() as u32).to_be_bytes());
+        csum_in.extend_from_slice(&[0, 0, 0, 6]);
+        csum_in.extend_from_slice(&tcp);
+        let mut sum: u32 = csum_in
+            .chunks_exact(2)
+            .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        build_ipv6_packet(src, dst, 6, &tcp)
+    }
+
+    fn build_ipv6_icmpv6_echo(src: Ipv6Addr, dst: Ipv6Addr, id: u16, seq: u16) -> Vec<u8> {
+        let mut icmp = vec![0u8; 8];
+        icmp[0] = 128; // Echo Request
+        icmp[4..6].copy_from_slice(&id.to_be_bytes());
+        icmp[6..8].copy_from_slice(&seq.to_be_bytes());
+        let mut csum_in = Vec::with_capacity(40 + icmp.len());
+        csum_in.extend_from_slice(&src.octets());
+        csum_in.extend_from_slice(&dst.octets());
+        csum_in.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+        csum_in.extend_from_slice(&[0, 0, 0, 58]);
+        csum_in.extend_from_slice(&icmp);
+        let mut sum: u32 = csum_in
+            .chunks_exact(2)
+            .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        icmp[2..4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        build_ipv6_packet(src, dst, 58, &icmp)
+    }
 
     let (mut client, driver) = connect_h2(server_addr).await;
     let (response, mut request_body) = client
@@ -429,20 +593,28 @@ async fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
         )
         .unwrap();
 
-    // 2. Out-of-scope protocol (ICMPv6 = 58) to allowed target must be dropped.
+    // 2. Out-of-scope protocol (TCP = 6) to allowed target must be dropped.
     request_body
         .send_data(
-            encode_capsule(&build_ipv6_packet(
+            encode_capsule(&build_ipv6_tcp_syn(
                 source,
                 allowed_ip,
-                58,
-                &[128, 0, 0, 0, 0, 0, 0, 1],
+                client_port,
+                tcp_port,
             )),
             false,
         )
         .unwrap();
 
-    // 3. Non-initial IPv6 fragment on an ipproto-scoped tunnel must fail closed.
+    // 3. RFC 9484 §4.6 / §4.7.3: ICMPv6 (proto 58) is permitted even under ipproto=17.
+    request_body
+        .send_data(
+            encode_capsule(&build_ipv6_icmpv6_echo(source, allowed_ip, 0x1234, 1)),
+            false,
+        )
+        .unwrap();
+
+    // 4. Non-initial IPv6 fragment on an ipproto-scoped tunnel must fail closed.
     let mut non_initial = vec![0; 16];
     non_initial[0] = 17;
     non_initial[2..4].copy_from_slice(&8u16.to_be_bytes());
@@ -495,11 +667,18 @@ async fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
         .is_err(),
         "out-of-scope target received a packet"
     );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), allowed_tcp.accept())
+            .await
+            .is_err(),
+        "out-of-scope TCP SYN reached allowed target"
+    );
 
     let mut decoder = CapsuleDecoder::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut got_reply = false;
-    while !got_reply && tokio::time::Instant::now() < deadline {
+    let mut got_udp_reply = false;
+    let mut got_icmp_reply = false;
+    while (!got_udp_reply || !got_icmp_reply) && tokio::time::Instant::now() < deadline {
         let data = tokio::time::timeout(Duration::from_secs(2), response_body.data())
             .await
             .unwrap()
@@ -511,20 +690,35 @@ async fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
             .unwrap();
         for frame in decoder.decode(&data).unwrap() {
             if let CapsuleFrame::Datagram(pkt) = frame
-                && pkt.len() > 1 + 48
+                && pkt.len() >= 1 + 48
                 && pkt[0] == 0
                 && (pkt[1] >> 4) == 6
             {
                 let inner = &pkt[1..];
                 let src = Ipv6Addr::from(<[u8; 16]>::try_from(&inner[8..24]).unwrap());
                 assert_ne!(src, blocked_ip, "out-of-scope ingress leaked to H2 client");
-                if src == allowed_ip && inner[6] == 17 && &inner[48..] == b"scoped-reply" {
-                    got_reply = true;
+                if src == allowed_ip
+                    && inner[6] == 17
+                    && inner.len() > 48
+                    && &inner[48..] == b"scoped-reply"
+                {
+                    got_udp_reply = true;
+                }
+                if src == allowed_ip
+                    && inner[6] == 58
+                    && inner[40] == 129
+                    && &inner[44..48] == &[0x12, 0x34, 0x00, 0x01]
+                {
+                    got_icmp_reply = true;
                 }
             }
         }
     }
-    assert!(got_reply, "allowed scoped echo reply was not received");
+    assert!(got_udp_reply, "allowed scoped UDP reply was not received");
+    assert!(
+        got_icmp_reply,
+        "allowed scoped ICMPv6 Echo reply was not received"
+    );
     request_body.send_reset(h2::Reason::CANCEL);
     driver.abort();
     server_task.abort();

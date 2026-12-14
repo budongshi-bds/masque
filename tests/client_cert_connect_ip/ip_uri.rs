@@ -251,6 +251,131 @@ fn scoped_connect_ip_advertises_policy_intersected_routes_and_single_family_leas
     );
 }
 
+fn non_adjacent_v4_cidrs(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let ip = std::net::Ipv4Addr::from(0xc612_0000u32 + (i as u32) * 2);
+            format!("{ip}/32")
+        })
+        .collect()
+}
+
+#[test]
+fn scoped_connect_ip_rejects_disjoint_lease_family_and_over_256_routes_over_http3() {
+    // 1. IPv4-only pool with IPv6-only allow_targets on /*/17/ -> 503, without consuming lease.
+    {
+        let dir = TempDir::new("ip-uri-disjoint-h3");
+        let key = p256_key();
+        let (cert_path, key_path) = write_pem(
+            dir.path(),
+            "server",
+            &key,
+            &self_signed(&key, Some("localhost")),
+        );
+        let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+        config.listeners[0].auth.enabled = false;
+        config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+        config.ip_proxy.ipv6_pool.clear();
+        config.ip_proxy.allow_targets = vec!["2001:db8::/48".into()];
+        let server = spawn_server(config);
+        let mut client = Client::connect_anonymous(server.addr()).unwrap();
+        client.handshake(Duration::from_secs(5)).unwrap();
+        client.init_h3().unwrap();
+
+        let stream = client
+            .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/*/17/", None)
+            .unwrap();
+        assert_eq!(
+            client
+                .response_status(stream, Duration::from_secs(5))
+                .unwrap(),
+            503
+        );
+
+        let ok_stream = client
+            .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/*/*/", None)
+            .unwrap();
+        assert_eq!(
+            client
+                .response_status(ok_stream, Duration::from_secs(5))
+                .unwrap(),
+            200
+        );
+    }
+
+    // 2. Boundary checks for 255, 256, and 257 routes (plus 256 IPv4 + 1 IPv6 = 257).
+    for (allow_targets, dual_pool, expected_routes) in [
+        (non_adjacent_v4_cidrs(255), false, Some(255usize)),
+        (non_adjacent_v4_cidrs(256), false, Some(256usize)),
+        (non_adjacent_v4_cidrs(257), false, None),
+        (
+            {
+                let mut mixed = non_adjacent_v4_cidrs(256);
+                mixed.push("2001:db8::/48".into());
+                mixed
+            },
+            true,
+            None,
+        ),
+    ] {
+        let dir = TempDir::new("ip-uri-routes-h3");
+        let key = p256_key();
+        let (cert_path, key_path) = write_pem(
+            dir.path(),
+            "server",
+            &key,
+            &self_signed(&key, Some("localhost")),
+        );
+        let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+        config.listeners[0].auth.enabled = false;
+        config.ip_proxy.ipv4_pool = "192.0.2.0/30".into();
+        if !dual_pool {
+            config.ip_proxy.ipv6_pool.clear();
+        }
+        config.ip_proxy.allow_targets = allow_targets;
+        let server = spawn_server(config);
+        let mut client = Client::connect_anonymous(server.addr()).unwrap();
+        client.handshake(Duration::from_secs(5)).unwrap();
+        client.init_h3().unwrap();
+
+        let stream = client
+            .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/*/17/", None)
+            .unwrap();
+        if let Some(expected_count) = expected_routes {
+            assert_eq!(
+                client
+                    .response_status(stream, Duration::from_secs(5))
+                    .unwrap(),
+                200
+            );
+            let frames = client.capsules(stream, 2, Duration::from_secs(5));
+            match &frames[1] {
+                CapsuleFrame::RouteAdvertisement(routes) => {
+                    assert_eq!(routes.len(), expected_count);
+                    assert!(routes.iter().all(|r| r.ip_protocol == 17));
+                }
+                other => panic!("expected ROUTE_ADVERTISEMENT, got {other:?}"),
+            }
+        } else {
+            assert_eq!(
+                client
+                    .response_status(stream, Duration::from_secs(5))
+                    .unwrap(),
+                503
+            );
+            let unscoped = client
+                .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/*/*/", None)
+                .unwrap();
+            assert_eq!(
+                client
+                    .response_status(unscoped, Duration::from_secs(5))
+                    .unwrap(),
+                200
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an isolated Linux network namespace and TUN"]
@@ -301,6 +426,52 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
         build_ipv6_packet(src, dst, 17, &udp)
     }
 
+    fn build_ipv6_tcp_syn(src: Ipv6Addr, dst: Ipv6Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut tcp = vec![0u8; 20];
+        tcp[..2].copy_from_slice(&sport.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x02;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        let mut csum_in = Vec::with_capacity(40 + tcp.len());
+        csum_in.extend_from_slice(&src.octets());
+        csum_in.extend_from_slice(&dst.octets());
+        csum_in.extend_from_slice(&(tcp.len() as u32).to_be_bytes());
+        csum_in.extend_from_slice(&[0, 0, 0, 6]);
+        csum_in.extend_from_slice(&tcp);
+        let mut sum: u32 = csum_in
+            .chunks_exact(2)
+            .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        build_ipv6_packet(src, dst, 6, &tcp)
+    }
+
+    fn build_ipv6_icmpv6_echo(src: Ipv6Addr, dst: Ipv6Addr, id: u16, seq: u16) -> Vec<u8> {
+        let mut icmp = vec![0u8; 8];
+        icmp[0] = 128;
+        icmp[4..6].copy_from_slice(&id.to_be_bytes());
+        icmp[6..8].copy_from_slice(&seq.to_be_bytes());
+        let mut csum_in = Vec::with_capacity(40 + icmp.len());
+        csum_in.extend_from_slice(&src.octets());
+        csum_in.extend_from_slice(&dst.octets());
+        csum_in.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+        csum_in.extend_from_slice(&[0, 0, 0, 58]);
+        csum_in.extend_from_slice(&icmp);
+        let mut sum: u32 = csum_in
+            .chunks_exact(2)
+            .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        icmp[2..4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        build_ipv6_packet(src, dst, 58, &icmp)
+    }
+
     fn send_packet(client: &mut Client, stream: u64, native: bool, packet: &[u8]) {
         if native {
             let wire = DatagramHeader::new(stream).unwrap().encode(packet);
@@ -339,10 +510,13 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
     let blocked_ip: Ipv6Addr = "2001:db8::2".parse().unwrap();
     let allowed_sock = UdpSocket::bind((allowed_ip, 0)).unwrap();
     let blocked_sock = UdpSocket::bind((blocked_ip, 0)).unwrap();
+    let allowed_tcp = std::net::TcpListener::bind((allowed_ip, 0)).unwrap();
     allowed_sock.set_nonblocking(true).unwrap();
     blocked_sock.set_nonblocking(true).unwrap();
+    allowed_tcp.set_nonblocking(true).unwrap();
     let allowed_port = allowed_sock.local_addr().unwrap().port();
     let blocked_port = blocked_sock.local_addr().unwrap().port();
+    let tcp_port = allowed_tcp.local_addr().unwrap().port();
 
     for native in [false, true] {
         let mut client = Client::connect_with_transport(
@@ -394,7 +568,13 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
             &mut client,
             stream,
             native,
-            &build_ipv6_packet(source, allowed_ip, 58, &[128, 0, 0, 0, 0, 0, 0, 1]),
+            &build_ipv6_tcp_syn(source, allowed_ip, client_port, tcp_port),
+        );
+        send_packet(
+            &mut client,
+            stream,
+            native,
+            &build_ipv6_icmpv6_echo(source, allowed_ip, 0x1234, 1),
         );
         let mut non_initial = vec![0; 16];
         non_initial[0] = 17;
@@ -449,24 +629,43 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
             ),
             "out-of-scope target received packet (native={native})"
         );
+        assert!(
+            matches!(
+                allowed_tcp.accept(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "out-of-scope TCP SYN reached allowed target (native={native})"
+        );
         allowed_sock.send_to(b"scoped-reply", target_peer).unwrap();
 
         let reply_deadline = Instant::now() + Duration::from_secs(3);
         let mut dgram_buf = [0u8; 4096];
         let mut body_buf = [0u8; 4096];
         let mut decoder = CapsuleDecoder::new();
-        let mut got_reply = false;
-        while !got_reply && Instant::now() < reply_deadline {
+        let mut got_udp_reply = false;
+        let mut got_icmp_reply = false;
+        while (!got_udp_reply || !got_icmp_reply) && Instant::now() < reply_deadline {
             client.drive().unwrap();
             let mut inspect_pkt = |inner: &[u8]| {
-                if inner.len() > 48 && (inner[0] >> 4) == 6 {
+                if inner.len() >= 48 && (inner[0] >> 4) == 6 {
                     let src = Ipv6Addr::from(<[u8; 16]>::try_from(&inner[8..24]).unwrap());
                     assert_ne!(
                         src, blocked_ip,
                         "out-of-scope ingress leaked (native={native})"
                     );
-                    if src == allowed_ip && inner[6] == 17 && &inner[48..] == b"scoped-reply" {
-                        got_reply = true;
+                    if src == allowed_ip
+                        && inner[6] == 17
+                        && inner.len() > 48
+                        && &inner[48..] == b"scoped-reply"
+                    {
+                        got_udp_reply = true;
+                    }
+                    if src == allowed_ip
+                        && inner[6] == 58
+                        && inner[40] == 129
+                        && &inner[44..48] == &[0x12, 0x34, 0x00, 0x01]
+                    {
+                        got_icmp_reply = true;
                     }
                 }
             };
@@ -502,8 +701,12 @@ fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
             }
         }
         assert!(
-            got_reply,
-            "allowed scoped echo reply was not received (native={native})"
+            got_udp_reply,
+            "allowed scoped UDP reply was not received (native={native})"
+        );
+        assert!(
+            got_icmp_reply,
+            "allowed scoped ICMPv6 Echo reply was not received (native={native})"
         );
     }
 }

@@ -1,5 +1,8 @@
 //! Zero-dependency scope primitives shared with `verification/rust`.
 
+/// Upper bound on `ROUTE_ADVERTISEMENT` ranges encoded for a scoped tunnel.
+pub const MAX_ADVERTISED_ROUTES: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeFamily {
     V4,
@@ -10,6 +13,12 @@ pub enum ScopeFamily {
 pub enum ScopeError {
     UnsupportedHostname,
     UnsupportedProtocolZero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAdvertisementError {
+    NoUsableFamily,
+    TooManyRoutes,
 }
 
 /// Normalize optional `ipproto` from a parsed CONNECT-IP URI template.
@@ -24,14 +33,70 @@ pub const fn validate_ipproto(ipproto: Option<u8>) -> Result<Option<u8>, ScopeEr
 }
 
 /// Check upper-layer protocol against a normalized `ipproto` (`None` or `Some(1..=255)`).
-/// Non-initial IPv6 fragments have unknown upper-layer protocol (`None`) and fail
-/// closed whenever the tunnel is scoped to a specific `ipproto`.
+///
+/// Per RFC 9484 §4.6 and §4.7.3, ICMP is always permitted within target scope
+/// (ICMPv4 = protocol 1 on IPv4; ICMPv6 = protocol 58 on IPv6), regardless of
+/// any `ipproto` scoping. Non-initial IPv6 fragments have unknown upper-layer
+/// protocol (`None`) and fail closed whenever the tunnel is scoped to a
+/// specific `ipproto`.
 #[inline]
-pub const fn allows_protocol(scoped_proto: Option<u8>, upper_proto: Option<u8>) -> bool {
+pub const fn allows_protocol(
+    scoped_proto: Option<u8>,
+    ip_version: u8,
+    upper_proto: Option<u8>,
+) -> bool {
     match scoped_proto {
         None => true,
-        Some(expected) => matches!(upper_proto, Some(actual) if actual == expected),
+        Some(expected) => match upper_proto {
+            Some(actual) if actual == expected => true,
+            Some(1) if ip_version == 4 => true,
+            Some(58) if ip_version == 6 => true,
+            _ => false,
+        },
     }
+}
+
+/// Determine which IP address families should be leased for a CONNECT-IP request.
+///
+/// For unscoped tunnels, any configured family is leased. For scoped tunnels,
+/// only families allowed by both the scope target and destination policy are leased.
+#[inline]
+pub const fn select_leased_families(
+    required_family: Option<ScopeFamily>,
+    is_scoped: bool,
+    policy_has_v4: bool,
+    policy_has_v6: bool,
+) -> (bool, bool) {
+    let family_v4 = !matches!(required_family, Some(ScopeFamily::V6));
+    let family_v6 = !matches!(required_family, Some(ScopeFamily::V4));
+    if is_scoped {
+        (family_v4 && policy_has_v4, family_v6 && policy_has_v6)
+    } else {
+        (family_v4, family_v6)
+    }
+}
+
+/// Verify that advertised routes for the leased IP families are non-empty and do
+/// not exceed `MAX_ADVERTISED_ROUTES` without silent truncation.
+#[inline]
+pub const fn check_scoped_route_capacity(
+    leased_v4: bool,
+    leased_v6: bool,
+    v4_routes: usize,
+    v6_routes: usize,
+) -> Result<usize, RouteAdvertisementError> {
+    let active_v4 = if leased_v4 { v4_routes } else { 0 };
+    let active_v6 = if leased_v6 { v6_routes } else { 0 };
+    let Some(total) = active_v4.checked_add(active_v6) else {
+        return Err(RouteAdvertisementError::TooManyRoutes);
+    };
+    if total == 0 {
+        return Err(RouteAdvertisementError::NoUsableFamily);
+    }
+    if total > MAX_ADVERTISED_ROUTES {
+        return Err(RouteAdvertisementError::TooManyRoutes);
+    }
+    Ok(total)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -721,6 +721,8 @@ impl Shard {
                 };
                 if !super::tun_dispatch::validate_tun_ip_packet(
                     payload,
+                    &tunnel.assigned_addrs,
+                    &self.shared.ip_policy,
                     &tunnel.scope,
                     owner.stream_id,
                     "http3",
@@ -741,6 +743,8 @@ impl Shard {
             if let Some(payload) = pkt.payload(&tunnel.header)
                 && !super::tun_dispatch::validate_tun_ip_packet(
                     payload,
+                    &tunnel.assigned_addrs,
+                    &self.shared.ip_policy,
                     &tunnel.scope,
                     owner.stream_id,
                     "http3",

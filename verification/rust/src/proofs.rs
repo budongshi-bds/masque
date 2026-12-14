@@ -756,11 +756,14 @@ fn policy_mapped_v6_equivalence() {
 #[kani::unwind(3)]
 fn connect_ip_scope_narrowing() {
     use ip_scope_rules::{
-        RawTargetBounds, ScopeError, allows_protocol, allows_target_addr, validate_ipproto,
+        MAX_ADVERTISED_ROUTES, RawTargetBounds, RouteAdvertisementError, ScopeError, ScopeFamily,
+        allows_protocol, allows_target_addr, check_scoped_route_capacity, select_leased_families,
+        validate_ipproto,
     };
 
     let raw_proto: Option<u8> = kani::any();
     let upper_proto: Option<u8> = kani::any();
+    let ip_version: u8 = if kani::any() { 4 } else { 6 };
     match validate_ipproto(raw_proto) {
         Err(ScopeError::UnsupportedProtocolZero) => {
             assert_eq!(raw_proto, Some(0));
@@ -769,12 +772,16 @@ fn connect_ip_scope_narrowing() {
         Ok(scoped) => {
             assert_ne!(scoped, Some(0));
             assert_eq!(scoped, raw_proto);
-            let proto_ok = allows_protocol(scoped, upper_proto);
+            let proto_ok = allows_protocol(scoped, ip_version, upper_proto);
             match scoped {
                 None => {
                     assert!(proto_ok);
                 }
-                Some(p) => assert_eq!(proto_ok, upper_proto == Some(p)),
+                Some(p) => {
+                    let is_icmp = (ip_version == 4 && upper_proto == Some(1))
+                        || (ip_version == 6 && upper_proto == Some(58));
+                    assert_eq!(proto_ok, upper_proto == Some(p) || is_icmp);
+                }
             }
         }
     }
@@ -803,5 +810,38 @@ fn connect_ip_scope_narrowing() {
         }
         RawTargetBounds::V4(s, e) => assert_eq!(addr_ok, pkt_is_v4 && s <= pkt4 && pkt4 <= e),
         RawTargetBounds::V6(s, e) => assert_eq!(addr_ok, !pkt_is_v4 && s <= pkt6 && pkt6 <= e),
+    }
+
+    let req_family = match kani::any::<u8>() % 3 {
+        0 => None,
+        1 => Some(ScopeFamily::V4),
+        _ => Some(ScopeFamily::V6),
+    };
+    let is_scoped: bool = kani::any();
+    let pol_v4: bool = kani::any();
+    let pol_v6: bool = kani::any();
+    let (want_v4, want_v6) = select_leased_families(req_family, is_scoped, pol_v4, pol_v6);
+    if is_scoped {
+        assert!(!want_v4 || (pol_v4 && !matches!(req_family, Some(ScopeFamily::V6))));
+        assert!(!want_v6 || (pol_v6 && !matches!(req_family, Some(ScopeFamily::V4))));
+    }
+
+    let leased_v4: bool = kani::any();
+    let leased_v6: bool = kani::any();
+    let r4: usize = kani::any();
+    let r6: usize = kani::any();
+    kani::assume(r4 <= 512 && r6 <= 512);
+    let active = (if leased_v4 { r4 } else { 0 }) + (if leased_v6 { r6 } else { 0 });
+    match check_scoped_route_capacity(leased_v4, leased_v6, r4, r6) {
+        Ok(total) => {
+            assert_eq!(total, active);
+            assert!((1..=MAX_ADVERTISED_ROUTES).contains(&total));
+        }
+        Err(RouteAdvertisementError::NoUsableFamily) => {
+            assert_eq!(active, 0);
+        }
+        Err(RouteAdvertisementError::TooManyRoutes) => {
+            assert!(active > MAX_ADVERTISED_ROUTES);
+        }
     }
 }

@@ -1090,10 +1090,12 @@ general-purpose URI Template implementation.
 
 Standard `connect-ip` tunnels support unscoped `*/*` as well as scoped
 IP/CIDR `target` filters and non-zero `ipproto` (`1` through `255`) filters.
-Scoped tunnels allocate addresses only for the requested IP family (returning
-`503` if that pool family is absent or exhausted), advertise
-`ROUTE_ADVERTISEMENT` ranges intersected with `allow_targets`/`deny_targets`,
-and enforce the target and protocol filter on both egress and ingress packets.
+Scoped tunnels intersect the requested address family with `ip_proxy` policy,
+advertise `ROUTE_ADVERTISEMENT` ranges for the leased families (returning `503`
+without allocating leases or sending `200` if no usable family overlaps or if
+more than 256 routes would be needed), always permit version-matched ICMP per
+RFC 9484 §4.6 / §4.7.3 and quoted out-of-scope router ICMP errors per RFC 9484
+§6, and enforce the target and protocol filter on egress and ingress packets.
 DNS hostnames in `target` and explicit `ipproto = 0` return an empty `501`
 after authentication, while scopes completely denied by `ip_proxy` policy return
 `403`, and malformed scope values return `400` — all before address allocation

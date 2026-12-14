@@ -3,7 +3,7 @@
 use super::*;
 use crate::connection::streams::PendingIpResponse;
 use crate::server::tun_dispatch::{
-    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses_for_scope,
+    IpLeaseError, lease_ip_addresses_for_scope, prepare_ip_setup_capsules,
 };
 use crate::server::udp_response::UdpDatagrams;
 use crate::tunnel::ip::IpTunnel;
@@ -261,51 +261,84 @@ impl Shard {
         }
         let mut tunnel = IpTunnel::new_scoped(stream_id, scope);
 
-        let (addresses, pinned) =
-            match lease_ip_addresses_for_scope(shared, client.identity.as_deref(), scope) {
-                Ok(leased) => leased,
-                Err(IpLeaseError::PinnedConflict(e)) => {
-                    let name = client
-                        .identity
-                        .as_ref()
-                        .map_or("<unknown>", |identity| identity.name.as_str());
-                    warn!(
+        let (addresses, pinned) = match lease_ip_addresses_for_scope(
+            shared,
+            client.identity.as_deref(),
+            scope,
+            &shared.ip_policy,
+        ) {
+            Ok(leased) => leased,
+            Err(IpLeaseError::PinnedConflict(e)) => {
+                let name = client
+                    .identity
+                    .as_ref()
+                    .map_or("<unknown>", |identity| identity.name.as_str());
+                warn!(
+                    stream_id,
+                    client = %name,
+                    %e,
+                    "cannot attach IP tunnel to this client's fixed addresses"
+                );
+                if let Some(h3) = &mut client.h3 {
+                    Self::send_error_response(
+                        h3,
+                        &mut client.quic,
+                        &mut client.pending_error_responses,
                         stream_id,
-                        client = %name,
-                        %e,
-                        "cannot attach IP tunnel to this client's fixed addresses"
+                        503,
                     );
-                    if let Some(h3) = &mut client.h3 {
-                        Self::send_error_response(
-                            h3,
-                            &mut client.quic,
-                            &mut client.pending_error_responses,
-                            stream_id,
-                            503,
-                        );
-                    }
-                    return;
                 }
-                Err(IpLeaseError::PoolExhausted) => {
-                    warn!(stream_id, "address pool exhausted for IP tunnel");
-                    if let Some(h3) = &mut client.h3 {
-                        Self::send_error_response(
-                            h3,
-                            &mut client.quic,
-                            &mut client.pending_error_responses,
-                            stream_id,
-                            503,
-                        );
-                    }
-                    return;
+                return;
+            }
+            Err(IpLeaseError::PoolExhausted) => {
+                warn!(stream_id, "address pool exhausted for IP tunnel");
+                if let Some(h3) = &mut client.h3 {
+                    Self::send_error_response(
+                        h3,
+                        &mut client.quic,
+                        &mut client.pending_error_responses,
+                        stream_id,
+                        503,
+                    );
                 }
-            };
+                return;
+            }
+        };
 
         for ip in &addresses {
             tunnel.assigned_addrs.push(*ip);
         }
 
-        // Do not acknowledge the CONNECT until every address has been leased.
+        // Validate family intersection and bounded route advertisement before
+        // acknowledging with 200 or publishing return routes.
+        let capsules = match prepare_ip_setup_capsules(&addresses, &scope, &shared.ip_policy) {
+            Ok(capsules) => capsules,
+            Err(error) => {
+                shared
+                    .address_pool
+                    .lock()
+                    .expect("address pool poisoned")
+                    .release_all(&addresses);
+                client.streams.remove::<PendingIpResponse>(&stream_id);
+                warn!(
+                    stream_id,
+                    ?error,
+                    "CONNECT-IP setup failed route capacity check"
+                );
+                if let Some(h3) = &mut client.h3 {
+                    Self::send_error_response(
+                        h3,
+                        &mut client.quic,
+                        &mut client.pending_error_responses,
+                        stream_id,
+                        503,
+                    );
+                }
+                return;
+            }
+        };
+
+        // Do not acknowledge the CONNECT until every address and route is ready.
         // HTTP/3 permits only one response header block, so a 200 sent before
         // allocation cannot later be corrected to a 503.
         let headers = [
@@ -372,7 +405,6 @@ impl Shard {
 
         // Control capsules use the same bounded, partial-write-aware queue as
         // fallback data. A small peer receive window must not truncate setup.
-        let capsules = encode_ip_setup_capsules(&addresses, &scope, &shared.ip_policy);
         client
             .capsule_streams
             .insert(stream_id, capsules::CapsuleStream::new_ip(max_payload));

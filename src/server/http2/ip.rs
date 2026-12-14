@@ -12,7 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::{debug, info, warn};
 
 use super::super::tun_dispatch::{
-    IpLeaseError, encode_ip_setup_capsules, lease_ip_addresses_for_scope,
+    IpLeaseError, lease_ip_addresses_for_scope, prepare_ip_setup_capsules,
     validate_client_ip_packet, validate_tun_ip_packet,
 };
 use super::ConnectionContext;
@@ -92,6 +92,7 @@ pub(super) async fn serve(
         &context.shared,
         authenticated_identity.as_deref(),
         scope,
+        &context.shared.ip_policy,
     ) {
         Ok(leased) => leased,
         Err(IpLeaseError::PinnedConflict(error)) => {
@@ -113,6 +114,26 @@ pub(super) async fn serve(
             return Ok(());
         }
     };
+
+    let setup_capsules =
+        match prepare_ip_setup_capsules(&addresses, &scope, &context.shared.ip_policy) {
+            Ok(capsules) => capsules,
+            Err(error) => {
+                context
+                    .shared
+                    .address_pool
+                    .lock()
+                    .expect("address pool poisoned")
+                    .release_all(&addresses);
+                warn!(
+                    stream_id,
+                    ?error,
+                    "HTTP/2 CONNECT-IP setup failed route capacity check"
+                );
+                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)?;
+                return Ok(());
+            }
+        };
 
     let owner = TunnelOwner {
         conn_id: connection_index,
@@ -167,15 +188,7 @@ pub(super) async fn serve(
     let _metrics = TunnelMetricsGuard::new(Arc::clone(&context.metrics), TunnelProtocol::Ip);
     match tokio::time::timeout(
         Duration::from_secs(context.config.server.idle_timeout_secs),
-        send_data(
-            &mut send,
-            Bytes::from(encode_ip_setup_capsules(
-                &addresses,
-                &scope,
-                &context.shared.ip_policy,
-            )),
-            false,
-        ),
+        send_data(&mut send, Bytes::from(setup_capsules), false),
     )
     .await
     {
@@ -347,7 +360,14 @@ pub(super) async fn serve(
                 }
             };
             if packet.len() <= max_ip_packet
-                && validate_tun_ip_packet(&packet, &scope, stream_id, "http2")
+                && validate_tun_ip_packet(
+                    &packet,
+                    &addresses,
+                    &context.shared.ip_policy,
+                    &scope,
+                    stream_id,
+                    "http2",
+                )
             {
                 capsule_pool.prepare(&mut response_capsules, packet.len().saturating_add(16));
                 capsule_mode.encode_packet(&packet, &mut response_capsules);
@@ -361,7 +381,14 @@ pub(super) async fn serve(
                     }
                 };
                 if packet.len() <= max_ip_packet
-                    && validate_tun_ip_packet(&packet, &scope, stream_id, "http2")
+                    && validate_tun_ip_packet(
+                        &packet,
+                        &addresses,
+                        &context.shared.ip_policy,
+                        &scope,
+                        stream_id,
+                        "http2",
+                    )
                 {
                     if response_capsules.is_empty() {
                         capsule_pool

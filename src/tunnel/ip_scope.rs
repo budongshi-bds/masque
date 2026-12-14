@@ -11,10 +11,7 @@ use crate::policy::TargetPolicy;
 use crate::uri::IpTarget;
 
 use rules::RawTargetBounds;
-pub use rules::{ScopeError, ScopeFamily};
-
-/// Upper bound on `ROUTE_ADVERTISEMENT` ranges encoded for a scoped tunnel.
-pub const MAX_ADVERTISED_ROUTES: usize = 256;
+pub use rules::{MAX_ADVERTISED_ROUTES, RouteAdvertisementError, ScopeError, ScopeFamily};
 
 /// Validated per-tunnel target IP/CIDR and IP protocol scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,18 +78,20 @@ impl ConnectIpScope {
     }
 
     #[must_use]
-    pub const fn allows_protocol(&self, upper_proto: Option<u8>) -> bool {
-        rules::allows_protocol(self.ipproto, upper_proto)
+    pub const fn allows_protocol(&self, ip_version: u8, upper_proto: Option<u8>) -> bool {
+        rules::allows_protocol(self.ipproto, ip_version, upper_proto)
     }
 
     #[must_use]
     pub fn allows_egress(&self, dst: IpAddr, upper_proto: Option<u8>) -> bool {
-        self.allows_addr(dst) && self.allows_protocol(upper_proto)
+        let ip_version = if dst.is_ipv4() { 4 } else { 6 };
+        self.allows_addr(dst) && self.allows_protocol(ip_version, upper_proto)
     }
 
     #[must_use]
     pub fn allows_ingress(&self, src: IpAddr, upper_proto: Option<u8>) -> bool {
-        self.allows_addr(src) && self.allows_protocol(upper_proto)
+        let ip_version = if src.is_ipv4() { 4 } else { 6 };
+        self.allows_addr(src) && self.allows_protocol(ip_version, upper_proto)
     }
 
     #[must_use]
@@ -104,10 +103,33 @@ impl ConnectIpScope {
         }
     }
 
+    /// Return `(lease_v4, lease_v6)` permitted by both the tunnel scope and
+    /// effective destination policy.
     #[must_use]
-    pub fn advertised_routes(&self, policy: &TargetPolicy) -> Vec<IpAddressRange> {
+    pub fn leased_families(&self, policy: &TargetPolicy) -> (bool, bool) {
+        let (policy_has_v4, policy_has_v6) = match self.target {
+            Some(IpNet::V4(v4)) => (!policy.effective_v4_in(v4).is_empty(), false),
+            Some(IpNet::V6(v6)) => (false, !policy.effective_v6_in(v6).is_empty()),
+            None => (policy.allows_any_v4(), policy.allows_any_v6()),
+        };
+        rules::select_leased_families(
+            self.required_family(),
+            self.is_scoped(),
+            policy_has_v4,
+            policy_has_v6,
+        )
+    }
+
+    /// Compute `ROUTE_ADVERTISEMENT` ranges for `leased_addrs`, failing closed
+    /// when no leased family has an allowed route or when the route count
+    /// exceeds `MAX_ADVERTISED_ROUTES`.
+    pub fn advertised_routes_for_lease(
+        &self,
+        policy: &TargetPolicy,
+        leased_addrs: &[IpAddr],
+    ) -> Result<Vec<IpAddressRange>, RouteAdvertisementError> {
         if !self.is_scoped() {
-            return vec![
+            return Ok(vec![
                 IpAddressRange {
                     start: IpAddress::V4(Ipv4Addr::UNSPECIFIED),
                     end: IpAddress::V4(Ipv4Addr::BROADCAST),
@@ -120,60 +142,54 @@ impl ConnectIpScope {
                     )),
                     ip_protocol: 0,
                 },
-            ];
+            ]);
         }
 
+        let leased_v4 = leased_addrs.iter().any(IpAddr::is_ipv4);
+        let leased_v6 = leased_addrs.iter().any(IpAddr::is_ipv6);
+        let v4_ranges: Box<[(u32, u32)]> = if leased_v4 {
+            match self.target {
+                Some(IpNet::V4(v4)) => policy.effective_v4_in(v4),
+                Some(IpNet::V6(_)) => Box::new([]),
+                None => policy.effective_v4_ranges(),
+            }
+        } else {
+            Box::new([])
+        };
+        let v6_ranges: Box<[(u128, u128)]> = if leased_v6 {
+            match self.target {
+                Some(IpNet::V4(_)) => Box::new([]),
+                Some(IpNet::V6(v6)) => policy.effective_v6_in(v6),
+                None => policy.effective_v6_ranges(),
+            }
+        } else {
+            Box::new([])
+        };
+
+        let total = rules::check_scoped_route_capacity(
+            leased_v4,
+            leased_v6,
+            v4_ranges.len(),
+            v6_ranges.len(),
+        )?;
+
         let ip_protocol = self.ipproto.unwrap_or(0);
-        let mut routes = Vec::new();
-        match self.target {
-            Some(IpNet::V4(v4)) => {
-                for &(start, end) in policy.effective_v4_in(v4).iter() {
-                    if routes.len() == MAX_ADVERTISED_ROUTES {
-                        break;
-                    }
-                    routes.push(IpAddressRange {
-                        start: IpAddress::V4(Ipv4Addr::from(start)),
-                        end: IpAddress::V4(Ipv4Addr::from(end)),
-                        ip_protocol,
-                    });
-                }
-            }
-            Some(IpNet::V6(v6)) => {
-                for &(start, end) in policy.effective_v6_in(v6).iter() {
-                    if routes.len() == MAX_ADVERTISED_ROUTES {
-                        break;
-                    }
-                    routes.push(IpAddressRange {
-                        start: IpAddress::V6(Ipv6Addr::from(start)),
-                        end: IpAddress::V6(Ipv6Addr::from(end)),
-                        ip_protocol,
-                    });
-                }
-            }
-            None => {
-                for &(start, end) in policy.effective_v4_ranges().iter() {
-                    if routes.len() == MAX_ADVERTISED_ROUTES {
-                        break;
-                    }
-                    routes.push(IpAddressRange {
-                        start: IpAddress::V4(Ipv4Addr::from(start)),
-                        end: IpAddress::V4(Ipv4Addr::from(end)),
-                        ip_protocol,
-                    });
-                }
-                for &(start, end) in policy.effective_v6_ranges().iter() {
-                    if routes.len() == MAX_ADVERTISED_ROUTES {
-                        break;
-                    }
-                    routes.push(IpAddressRange {
-                        start: IpAddress::V6(Ipv6Addr::from(start)),
-                        end: IpAddress::V6(Ipv6Addr::from(end)),
-                        ip_protocol,
-                    });
-                }
-            }
+        let mut routes = Vec::with_capacity(total);
+        for &(start, end) in &v4_ranges {
+            routes.push(IpAddressRange {
+                start: IpAddress::V4(Ipv4Addr::from(start)),
+                end: IpAddress::V4(Ipv4Addr::from(end)),
+                ip_protocol,
+            });
         }
-        routes
+        for &(start, end) in &v6_ranges {
+            routes.push(IpAddressRange {
+                start: IpAddress::V6(Ipv6Addr::from(start)),
+                end: IpAddress::V6(Ipv6Addr::from(end)),
+                ip_protocol,
+            });
+        }
+        Ok(routes)
     }
 }
 
@@ -209,9 +225,20 @@ mod tests {
         assert_eq!(v4.required_family(), Some(ScopeFamily::V4));
         assert!(v4.is_scoped());
         assert!(v4.allows_egress("192.0.2.42".parse().unwrap(), Some(17)));
+        // RFC 9484 §4.6 / §4.7.3: ICMPv4 is permitted on IPv4 ipproto scopes,
+        // whereas other protocols and cross-family ICMPv6 remain denied.
+        assert!(v4.allows_egress("192.0.2.42".parse().unwrap(), Some(1)));
+        assert!(!v4.allows_egress("192.0.2.42".parse().unwrap(), Some(58)));
         assert!(!v4.allows_egress("192.0.2.42".parse().unwrap(), Some(6)));
         assert!(!v4.allows_egress("192.0.2.42".parse().unwrap(), None));
         assert!(!v4.allows_egress("::ffff:192.0.2.42".parse().unwrap(), Some(17)));
+
+        let v6 = ConnectIpScope::from_uri_target(&target(Some("2001:db8::/32"), Some(17))).unwrap();
+        assert!(v6.allows_egress("2001:db8::1".parse().unwrap(), Some(17)));
+        assert!(v6.allows_egress("2001:db8::1".parse().unwrap(), Some(58)));
+        assert!(!v6.allows_egress("2001:db8::1".parse().unwrap(), Some(1)));
+        assert!(!v6.allows_egress("2001:db8::1".parse().unwrap(), Some(6)));
+        assert!(!v6.allows_egress("2001:db8::1".parse().unwrap(), None));
 
         let mapped =
             ConnectIpScope::from_uri_target(&target(Some("::ffff:192.0.2.0/120"), None)).unwrap();
@@ -239,16 +266,22 @@ mod tests {
             &["192.0.2.128/25".into(), "2001:db8::/48".into()],
         )
         .unwrap();
+        let v4_lease = ["100.64.0.1".parse().unwrap()];
+        let v6_lease = ["fd00::1".parse().unwrap()];
 
         let unscoped = ConnectIpScope::unscoped();
-        let default_routes = unscoped.advertised_routes(&policy);
+        let default_routes = unscoped
+            .advertised_routes_for_lease(&policy, &v4_lease)
+            .unwrap();
         assert_eq!(default_routes.len(), 2);
         assert_eq!(default_routes[0].ip_protocol, 0);
 
         let v4_scope =
             ConnectIpScope::from_uri_target(&target(Some("192.0.2.0/24"), Some(17))).unwrap();
         assert!(v4_scope.has_allowed_routes(&policy));
-        let routes = v4_scope.advertised_routes(&policy);
+        let routes = v4_scope
+            .advertised_routes_for_lease(&policy, &v4_lease)
+            .unwrap();
         assert_eq!(
             routes,
             vec![IpAddressRange {
@@ -257,13 +290,86 @@ mod tests {
                 ip_protocol: 17,
             }]
         );
+        assert_eq!(
+            v4_scope.advertised_routes_for_lease(&policy, &v6_lease),
+            Err(RouteAdvertisementError::NoUsableFamily)
+        );
 
         let denied = ConnectIpScope::from_uri_target(&target(Some("2001:db8::/48"), None)).unwrap();
         assert!(!denied.has_allowed_routes(&policy));
-        assert!(denied.advertised_routes(&policy).is_empty());
+        assert_eq!(
+            denied.advertised_routes_for_lease(&policy, &v6_lease),
+            Err(RouteAdvertisementError::NoUsableFamily)
+        );
 
         let mapped_denied =
             ConnectIpScope::from_uri_target(&target(Some("::ffff:192.0.2.128/121"), None)).unwrap();
         assert!(!mapped_denied.has_allowed_routes(&policy));
+
+        // Disjoint lease family vs policy family on target=* / ipproto=17.
+        let v6_only_policy = TargetPolicy::new(&["2001:db8::/48".into()], &[]).unwrap();
+        let proto_scope = ConnectIpScope::from_uri_target(&target(None, Some(17))).unwrap();
+        assert_eq!(proto_scope.leased_families(&v6_only_policy), (false, true));
+        assert_eq!(
+            proto_scope.advertised_routes_for_lease(&v6_only_policy, &v4_lease),
+            Err(RouteAdvertisementError::NoUsableFamily)
+        );
+    }
+
+    #[test]
+    fn advertised_routes_enforce_capacity_bounds_without_truncation() {
+        let non_adjacent_v4 = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|i| {
+                    let ip = Ipv4Addr::from(0xc612_0000u32 + (i as u32) * 2);
+                    format!("{ip}/32")
+                })
+                .collect()
+        };
+        let v4_lease = ["100.64.0.1".parse().unwrap()];
+        let dual_lease = ["100.64.0.1".parse().unwrap(), "fd00::1".parse().unwrap()];
+        let scope = ConnectIpScope::from_uri_target(&target(None, Some(17))).unwrap();
+
+        let p255 = TargetPolicy::new(&non_adjacent_v4(255), &[]).unwrap();
+        assert_eq!(
+            scope
+                .advertised_routes_for_lease(&p255, &v4_lease)
+                .unwrap()
+                .len(),
+            255
+        );
+
+        let p256 = TargetPolicy::new(&non_adjacent_v4(256), &[]).unwrap();
+        assert_eq!(
+            scope
+                .advertised_routes_for_lease(&p256, &v4_lease)
+                .unwrap()
+                .len(),
+            256
+        );
+
+        let p257 = TargetPolicy::new(&non_adjacent_v4(257), &[]).unwrap();
+        assert_eq!(
+            scope.advertised_routes_for_lease(&p257, &v4_lease),
+            Err(RouteAdvertisementError::TooManyRoutes)
+        );
+
+        // 256 IPv4 routes + 1 IPv6 route = 257 total: fails closed for a dual-stack
+        // lease rather than dropping the IPv6 route, while an IPv4-only lease still
+        // advertises the 256 IPv4 routes cleanly.
+        let mut mixed = non_adjacent_v4(256);
+        mixed.push("2001:db8:1::/48".into());
+        let p_mixed = TargetPolicy::new(&mixed, &[]).unwrap();
+        assert_eq!(
+            scope.advertised_routes_for_lease(&p_mixed, &dual_lease),
+            Err(RouteAdvertisementError::TooManyRoutes)
+        );
+        assert_eq!(
+            scope
+                .advertised_routes_for_lease(&p_mixed, &v4_lease)
+                .unwrap()
+                .len(),
+            256
+        );
     }
 }

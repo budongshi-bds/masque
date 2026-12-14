@@ -112,11 +112,17 @@ IPv6 colons, and decimal protocol numbers from 0 through 255. Malformed scopes
 are rejected with `400`; DNS hostnames in `target` and explicit `ipproto = 0`
 return `501` without allocating addresses or installing routes. Scopes whose
 targets are completely excluded by `ip_proxy` policy are rejected with `403`.
-Valid IP/CIDR `target` values restrict address leases to the matching IP family
-and enforce target address and non-zero `ipproto` restrictions on both egress
-and ingress packets (including walking safe IPv6 extension headers, failing
-closed on non-initial IPv6 fragments when `ipproto` is set, and intersecting
-`ROUTE_ADVERTISEMENT` with `ip_proxy` policy). Failure responses remain empty;
+Valid IP/CIDR `target` values restrict address leases to the intersection of the
+requested target family, `ip_proxy` policy, and available pool or pinned leases
+(returning `503` without sending `200` if no usable family remains or if the
+intersected `ROUTE_ADVERTISEMENT` list exceeds `256` entries), advertise those
+ranges, and enforce target address and non-zero `ipproto` restrictions on both
+egress and ingress packets (always allowing version-matched ICMP per RFC 9484
+§4.6 / §4.7.3 and forwarding ingress ICMP errors from out-of-scope intermediate
+routers per RFC 9484 §6 when the quoted invoking packet matches an in-scope
+destination and protocol originating from the tunnel's leased source address,
+while walking safe IPv6 extension headers and failing closed on non-initial IPv6
+fragments when `ipproto` is set). Failure responses remain empty;
 unauthenticated requests receive an empty `404`, without exposing URI validation
 results.
 
