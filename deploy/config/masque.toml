@@ -203,6 +203,8 @@ dgram_send_queue_len = 2048
 # Path MTU discovery probes stop at max_datagram_size, so enabling this only
 # helps if that value is also raised (e.g. to 1500 on a path known to carry it).
 discover_pmtu = false
+# Maximum consecutive PMTUD probe failures per size (1..=10, RFC 8899 default 3).
+pmtud_max_probes = 3
 
 # "adaptive" adds no handshake RTT at low load, then validates source
 # addresses statelessly before allocating new QUIC connection state.

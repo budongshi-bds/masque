@@ -466,6 +466,13 @@ pub(super) fn validate_server_config(
         MAX_DATAGRAM_SIZE,
         " bytes",
     )?;
+    ensure_range(
+        "quic.pmtud_max_probes",
+        config.quic.pmtud_max_probes,
+        crate::tunnel::ip_mtu::MIN_PMTUD_MAX_PROBES,
+        crate::tunnel::ip_mtu::MAX_PMTUD_MAX_PROBES,
+        "",
+    )?;
     for plan in &listeners {
         let Some(max_datagram_size) = plan.listener.max_datagram_size else {
             continue;
@@ -781,6 +788,7 @@ pub(super) fn build_quic_config(
     quic_config.set_path_challenge_recv_max_queue_len(PATH_CHALLENGE_RECV_QUEUE_LEN);
     quic_config.enable_pacing(true);
     quic_config.discover_pmtu(config.quic.discover_pmtu);
+    quic_config.set_pmtud_max_probes(config.quic.pmtud_max_probes);
 
     quic_config
         .set_cc_algorithm_name(&config.quic.cc_algorithm)
@@ -827,5 +835,42 @@ mod tests {
             quic_udp_buffer_limit(Some("2147483647")),
             i32::MAX as usize / 2
         );
+    }
+
+    #[test]
+    fn validates_pmtud_max_probes_range_and_applies_to_quic_config() {
+        let dir = crate::test_support::TempDir::new("validate-pmtud");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = crate::config::ServerConfig::default();
+        config.tls.cert_path = cert;
+        config.tls.key_path = key;
+        config.listeners[0].auth.enabled = false;
+        config.ip_proxy.enabled = false;
+        let tls = std::sync::Arc::new(super::tls::SharedTlsIdentity::new(&config.tls).unwrap());
+
+        for invalid in [0u8, 11] {
+            config.quic.pmtud_max_probes = invalid;
+            assert!(
+                super::validate_server_config(&config).is_err(),
+                "expected {invalid} to be rejected"
+            );
+        }
+        for valid in [1u8, 10] {
+            config.quic.pmtud_max_probes = valid;
+            assert!(
+                super::validate_server_config(&config).is_ok(),
+                "expected {valid} to be accepted"
+            );
+            assert!(
+                super::build_quic_config(
+                    &config,
+                    config.quic.max_datagram_size,
+                    None,
+                    std::sync::Arc::clone(&tls),
+                )
+                .is_ok()
+            );
+        }
     }
 }

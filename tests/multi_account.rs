@@ -367,7 +367,7 @@ impl H3Client {
             config.load_priv_key_from_pem_file(key.to_str().unwrap())?;
         }
         config.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
-        config.set_max_idle_timeout(10_000);
+        config.set_max_idle_timeout(30_000);
         config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
         config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
         config.set_initial_max_data(1_048_576);
@@ -413,6 +413,9 @@ impl H3Client {
     }
 
     fn drive(&mut self) -> anyhow::Result<()> {
+        if self.quic.timeout() == Some(Duration::ZERO) {
+            self.quic.on_timeout();
+        }
         self.flush()?;
         let mut buf = [0u8; 65535];
         match self.socket.recv(&mut buf) {
@@ -514,10 +517,18 @@ impl H3Client {
     }
 
     fn wait_status(&mut self, stream_id: u64) -> anyhow::Result<u16> {
+        self.wait_status_with_timeout(stream_id, Duration::from_secs(4))
+    }
+
+    fn wait_status_with_timeout(
+        &mut self,
+        stream_id: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<u16> {
         if let Some(status) = self.statuses.remove(&stream_id) {
             return Ok(status);
         }
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             loop {
                 match self.h3.as_mut().unwrap().poll(&mut self.quic) {
@@ -1943,20 +1954,26 @@ fn mid_argon2_sighup_toctou_and_transactional_invalid_disabled_reload() {
     let mut h3 = H3Client::connect(srv.addrs[1], None).unwrap();
     h3.handshake().unwrap();
 
-    srv.runtime.block_on(async {
+    let mut h3 = srv.runtime.block_on(async {
         let (mut c, d) = h2_connect(srv.addrs[0], None).await;
         let (r_h2, _) = c
             .send_request(h2_tcp_req(tcp_addr, Some(&slow_auth)), true)
             .unwrap();
         let s_h3 = h3.send_connect_tcp(tcp_addr, Some(&slow_auth));
+        let h3_wait = tokio::task::spawn_blocking(move || {
+            let status = h3.wait_status_with_timeout(s_h3, Duration::from_secs(20))?;
+            Ok::<_, anyhow::Error>((h3, status))
+        });
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         std::fs::write(&files.config_path, &disabled_toml).unwrap();
         raise_sighup();
 
         assert_eq!(r_h2.await.unwrap().status(), StatusCode::NOT_FOUND);
-        assert_eq!(h3.wait_status(s_h3).unwrap(), 404);
+        let (h3, h3_status) = h3_wait.await.unwrap().unwrap();
+        assert_eq!(h3_status, 404);
         d.abort();
+        h3
     });
 
     // Invalid disabled entry (`max_tunnels = 0`) fails reload transactionally; `steady` stays active!

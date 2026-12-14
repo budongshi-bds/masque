@@ -862,6 +862,7 @@ max_stream_window = 16777216
 dgram_recv_queue_len = 2048
 dgram_send_queue_len = 2048
 discover_pmtu = false
+pmtud_max_probes = 3
 retry_mode = "adaptive"
 retry_connection_threshold = 64
 retry_token_ttl_secs = 30
@@ -877,7 +878,17 @@ Important relationships:
 - Both `dgram_*_queue_len` values must be `1..4096`; queue depth is measured in
   whole datagrams, so increasing it raises per-connection memory directly.
 - Path-MTU discovery cannot probe beyond `max_datagram_size`; raising only
-  `discover_pmtu` has no benefit.
+  `discover_pmtu` has no benefit. `pmtud_max_probes` (`1..=10`, default `3`)
+  controls consecutive probe failures per candidate size per RFC 8899 §5.1.2,
+  and an accepted `PeerMigrated` path change revalidates the active path's
+  PMTU when `discover_pmtu = true` (resetting cached PMTU state on paths with
+  active PMTUD state, while newly created server migrated paths without native
+  PMTUD state perform an independent bounded `>= 1280`-byte QUIC `DATAGRAM`
+  verification using reserved Context ID `0x21` before admitting or retaining
+  IPv6 CONNECT-IP tunnels, and cap both migrated-path forwarding and outer QUIC
+  UDP serialization — including multi-`DATAGRAM` coalescing and `BufferTooShort`
+  fallbacks — at that verified 1280-byte inner size and verified outer wire size
+  rather than trusting the unprobed path send ceiling).
 - `quic.max_datagram_size` remains the default for every HTTP/3 listener. An
   individual listener may override it in its own block:
 
@@ -892,8 +903,14 @@ Important relationships:
   restart. Keep ordinary direct listeners at the 1350 default; 1200 is useful
   for a low-MTU path or an inner QUIC connection carried through another
   MASQUE hop. A 1200-byte listener cannot carry the default 1280-byte
-  CONNECT-IP packets; reserve it for CONNECT-UDP/TCP traffic, or lower
-  `ip_proxy.tun_mtu` consistently on both ends before using CONNECT-IP there.
+  CONNECT-IP packets: when native QUIC `DATAGRAM`s are negotiated, any IPv6
+  CONNECT-IP tunnel whose confirmed or expired effective MTU falls below 1280
+  bytes is aborted per RFC 9484 §7.2 (when `discover_pmtu = true` and the
+  negotiated ceiling allows >= 1280 bytes, setup/revalidation waits up to 5
+  seconds without holding leases while initial/migration probes finish), while
+  IPv4-only scoped CONNECT-IP tunnels and HTTP/3 capsule fallback tunnels
+  remain usable (reserve 1200-byte native listeners for CONNECT-UDP/TCP or
+  IPv4-only CONNECT-IP, or keep the listener at >= 1350).
 - UDP GSO is opt-in because some virtual egress paths advertise it but drop
   super-packets. Enable it only after an external-path A/B test.
 - `enable_io_uring` enables the dedicated Linux per-shard `io_uring` loop

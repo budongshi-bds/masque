@@ -41,7 +41,7 @@ def require(output, pattern):
 def z3():
     require(run("z3", "-version"), r"^Z3 version 5\.4\.1\b")
     properties = []
-    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 8), ("timeouts.smt2", 3)]:
+    for file, pairs in [("qsid.smt2", 1), ("limits.smt2", 9), ("timeouts.smt2", 3)]:
         if run("z3", str(MODELS / file)).splitlines() != ["sat", "unsat"] * pairs:
             raise RuntimeError(f"{file}: expected satisfiable domains and unsatisfiable negations")
         properties.append({"file": file, "sat_unsat_pairs": pairs})
@@ -91,6 +91,9 @@ KANI_GROUPS = {
         "production_icmp_error_embedded", "production_ip_control_limits", "production_uri_hex_digit",
         "production_dns_header_validation", "production_dns_query_and_answer_roundtrip", "production_dns_name_pointer_bounds",
         "production_dns_snapshot_completeness", "production_dns_cname_chain_bounds",
+        "production_internet_checksum_chunk_invariance", "production_icmp_ptb_plan_safety",
+        "production_icmp_v6_error_and_redirect_suppression", "production_icmp_ptb_encode_never_panics",
+        "production_icmp_ptb_encode_and_no_loop",
     }),
     "retry": (WIRE_KANI, {"production_retry_envelope", "production_retry_fields", "production_retry_roundtrip"}),
     "policy": (CORE_KANI, {"ipv4_intervals", "ipv6_intervals", "ipv4_subtract_intervals", "ipv6_subtract_intervals",
@@ -103,7 +106,9 @@ KANI_GROUPS = {
                           "account_port_and_cidr_narrowing",
                           "account_connect_ip_bidirectional_policy_monotonicity",
                           "account_tunnel_quota_accounting",
-                          "account_shared_cap_consistency"}),
+                          "account_shared_cap_consistency",
+                          "connect_ip_mtu_and_ptb_limiter",
+                          "connect_ip_ipv6_pmtud_state_machine"}),
     "batch": (CORE_KANI, {"batch_groups_cover_reported_prefix", "tun_batch_consumed_once", "udp_stage_retention"}),
     "timer": (CORE_KANI, {"timer_replace_earlier", "timer_replace_later", "timer_cancel_root", "timer_expire_due"}),
     "uring": (CORE_KANI, {

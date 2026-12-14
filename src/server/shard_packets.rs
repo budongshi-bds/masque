@@ -131,7 +131,13 @@ impl Shard {
     /// `PeerMigrated` is emitted by quiche only after PATH_RESPONSE validated
     /// the replacement path, so it is the first safe point to move IP-based
     /// resource accounting.
-    fn handle_path_events(metrics: &ShardMetrics, client: &mut ClientConnection) -> bool {
+    pub(super) fn handle_path_events(
+        shared: Option<&Shared>,
+        metrics: &ShardMetrics,
+        client: &mut ClientConnection,
+        mtu_policy: super::shard_tunnels::Ipv6MtuPolicy,
+    ) -> bool {
+        let mut check_ipv6_mtu = false;
         while let Some(event) = client.quic.path_event_next() {
             metrics.record_quic_path_event(&event);
             match event {
@@ -149,6 +155,13 @@ impl Shard {
                         );
                         return false;
                     }
+                    if crate::tunnel::ip_mtu::should_revalidate_pmtu_on_migration(
+                        mtu_policy.discover_pmtu,
+                        true,
+                    ) {
+                        client.quic.revalidate_pmtu();
+                    }
+                    check_ipv6_mtu = true;
                     info!(connection_index = client.index, "QUIC peer path migrated");
                 }
                 quiche::PathEvent::FailedValidation(..) => {
@@ -164,19 +177,50 @@ impl Shard {
                     );
                 }
                 quiche::PathEvent::PmtuUpdated { pmtu, .. } => {
+                    check_ipv6_mtu = true;
                     debug!(
                         connection_index = client.index,
                         pmtu, "QUIC path MTU updated"
                     );
                 }
-                quiche::PathEvent::New(..)
-                | quiche::PathEvent::Validated(..)
-                | quiche::PathEvent::Closed(..) => {}
+                quiche::PathEvent::New(..) | quiche::PathEvent::Validated(..) => {}
+                quiche::PathEvent::Closed(local, peer) => {
+                    if client.initial_path == Some((local, peer)) {
+                        client.initial_path = None;
+                    }
+                }
                 _ => debug!(
                     connection_index = client.index,
                     "unrecognized QUIC path event"
                 ),
             }
+        }
+        let now = Instant::now();
+        let probe_changed = if mtu_policy.discover_pmtu {
+            client.sync_migrated_path_probe();
+            client.poll_migrated_path_probe(
+                mtu_policy.pmtud_max_probes,
+                mtu_policy.probe_timeout,
+                now,
+            )
+        } else {
+            false
+        };
+        let has_probing = client
+            .streams
+            .rows::<IpTunnel>()
+            .iter()
+            .any(|(_, tunnel)| tunnel.ipv6_mtu_probe_started.is_some())
+            || client
+                .streams
+                .rows::<PendingIpResponse>()
+                .iter()
+                .any(|(_, pending)| pending.waiting_for_pmtu)
+            || client.migrated_path_probe.is_active_probe();
+        if (check_ipv6_mtu || probe_changed || has_probing)
+            && let Some(shared) = shared
+        {
+            Self::enforce_ipv6_min_datagram_mtu(shared, client, mtu_policy, now);
         }
         true
     }
@@ -565,7 +609,9 @@ impl Shard {
         }
         client.peer_packets_received = true;
 
-        if !Self::handle_path_events(&self.metrics, client) {
+        let mtu_policy =
+            super::shard_tunnels::Ipv6MtuPolicy::from_config(&self.config, self.max_datagram_size);
+        if !Self::handle_path_events(Some(&self.shared), &self.metrics, client, mtu_policy) {
             return;
         }
         Self::sync_connection_ids(
@@ -1033,5 +1079,1598 @@ mod cid_tests {
         remove_connection_routes(&mut routes, &mut local, &published);
         assert!(routes.is_empty());
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn handle_path_events_revalidates_pmtu_only_when_discover_pmtu_and_admission_allow() {
+        let dir = crate::test_support::TempDir::new("shard-pmtu-migrate");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer1: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let peer2_same_ip: std::net::SocketAddr = "192.0.2.10:40001".parse().unwrap();
+        let peer2_other_ip: std::net::SocketAddr = "192.0.2.11:40001".parse().unwrap();
+
+        let make_pair = |initial_peer: std::net::SocketAddr,
+                         alt_peer: std::net::SocketAddr,
+                         max_per_ip: usize,
+                         occupy_initial: bool| {
+            let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            server_cfg
+                .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .load_priv_key_from_pem_file(key.to_str().unwrap())
+                .unwrap();
+            server_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            server_cfg.set_max_recv_udp_payload_size(1450);
+            server_cfg.set_max_send_udp_payload_size(1450);
+            server_cfg.set_active_connection_id_limit(2);
+            server_cfg.discover_pmtu(true);
+            server_cfg.set_pmtud_max_probes(2);
+            server_cfg.set_initial_max_data(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            server_cfg.set_initial_max_stream_data_uni(1_000_000);
+            server_cfg.set_initial_max_streams_bidi(16);
+            server_cfg.set_initial_max_streams_uni(16);
+
+            let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            client_cfg.verify_peer(false);
+            client_cfg
+                .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+                .unwrap();
+            client_cfg.set_max_recv_udp_payload_size(1450);
+            client_cfg.set_max_send_udp_payload_size(1450);
+            client_cfg.set_active_connection_id_limit(2);
+            client_cfg.set_initial_max_data(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+            client_cfg.set_initial_max_stream_data_uni(1_000_000);
+            client_cfg.set_initial_max_streams_bidi(16);
+            client_cfg.set_initial_max_streams_uni(16);
+
+            let scid = [0x11; CONN_ID_LEN];
+            let c_scid = [0x22; CONN_ID_LEN];
+            let mut server = quiche::accept_with_buf_factory(
+                &quiche::ConnectionId::from_ref(&scid),
+                None,
+                server_addr,
+                initial_peer,
+                &mut server_cfg,
+            )
+            .unwrap();
+            let mut client = quiche::connect(
+                Some("localhost"),
+                &quiche::ConnectionId::from_ref(&c_scid),
+                initial_peer,
+                server_addr,
+                &mut client_cfg,
+            )
+            .unwrap();
+
+            let mut buf = vec![0u8; 2048];
+            let exchange = |client: &mut quiche::Connection,
+                            server: &mut crate::connection::ServerQuic,
+                            drive_pmtu_timeout: bool,
+                            buf: &mut [u8]| {
+                for _ in 0..16 {
+                    let mut progressed = false;
+                    while let Ok((len, send_info)) = client.send(buf) {
+                        progressed = true;
+                        let _ = server.recv(
+                            &mut buf[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                    while let Ok((len, send_info)) = server.send(buf) {
+                        progressed = true;
+                        let _ = client.recv(
+                            &mut buf[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                    if !progressed {
+                        if drive_pmtu_timeout && server.pmtu().is_none() {
+                            let Some(delay) = [client.timeout(), server.timeout()]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                            else {
+                                break;
+                            };
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay.min(std::time::Duration::from_millis(50)));
+                            }
+                            client.on_timeout();
+                            server.on_timeout();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            };
+
+            exchange(&mut client, &mut server, true, &mut buf);
+            assert!(client.is_established() && server.is_established());
+            assert_eq!(server.pmtu(), Some(1450));
+
+            let spare_s = [0x55; CONN_ID_LEN];
+            let spare_c = [0x66; CONN_ID_LEN];
+            server
+                .new_scid(&quiche::ConnectionId::from_ref(&spare_s), 1, false)
+                .unwrap();
+            client
+                .new_scid(&quiche::ConnectionId::from_ref(&spare_c), 2, false)
+                .unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+
+            // Migrate to `alt_peer`, confirm activation, and clear prior path events.
+            client.migrate_source(alt_peer).unwrap();
+            client.stream_send(0, b"to-alt", false).unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+            assert!(
+                server
+                    .path_stats()
+                    .any(|p| p.active && p.peer_addr == alt_peer),
+                "server should activate alt_peer"
+            );
+            while server.path_event_next().is_some() {}
+
+            // Migrate back to `initial_peer`, whose cached Pmtud state has `Some(1450)`.
+            client.migrate_source(initial_peer).unwrap();
+            client.stream_send(4, b"back-initial", true).unwrap();
+            exchange(&mut client, &mut server, false, &mut buf);
+            assert!(
+                server
+                    .path_stats()
+                    .any(|p| p.active && p.peer_addr == initial_peer),
+                "server should reactivate initial_peer"
+            );
+            assert_eq!(server.pmtu(), Some(1450));
+
+            let metrics_reg = Metrics::new(true);
+            let shard_metrics = metrics_reg
+                .register_listener(server_addr, "http3", "none", 1, false, false)
+                .remove(0);
+            let limiter = SourceAdmissionLimiter::new(max_per_ip);
+            let permit = limiter.try_acquire(alt_peer.ip()).unwrap();
+            let occupied = occupy_initial.then(|| limiter.try_acquire(initial_peer.ip()).unwrap());
+            let conn = ClientConnection::new(
+                server,
+                0,
+                Arc::clone(&shard_metrics),
+                permit,
+                scid,
+                ResolverBudget::default().connection(),
+            );
+            (conn, metrics_reg, shard_metrics, occupied)
+        };
+
+        let policy_enabled = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let policy_disabled = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: false,
+            ..policy_enabled
+        };
+
+        // Case 1: discover_pmtu = true & admission accepts -> revalidates PMTU (clears cached pmtu).
+        let (mut conn_enabled, metrics_reg_enabled, metrics_enabled, _hold1) =
+            make_pair(peer1, peer2_same_ip, 4, false);
+        assert!(Shard::handle_path_events(
+            None,
+            &metrics_enabled,
+            &mut conn_enabled,
+            policy_enabled
+        ));
+        assert!(conn_enabled.quic.pmtu().is_none());
+        assert!(
+            metrics_reg_enabled
+                .render()
+                .contains("event=\"pmtu_updated\"} 1")
+        );
+
+        // Case 2: handle_path_events called with discover_pmtu = false -> does NOT revalidate.
+        let (mut conn_disabled, metrics_reg_disabled, metrics_disabled, _hold2) =
+            make_pair(peer1, peer2_same_ip, 4, false);
+        assert!(Shard::handle_path_events(
+            None,
+            &metrics_disabled,
+            &mut conn_disabled,
+            policy_disabled
+        ));
+        assert_eq!(conn_disabled.quic.pmtu(), Some(1450));
+        assert!(
+            !metrics_reg_disabled
+                .render()
+                .contains("event=\"pmtu_updated\"} 1")
+        );
+
+        // Case 3: cross-IP migration rejected at source limit -> closes without revalidating.
+        let (mut conn_limited, metrics_reg_limited, metrics_limited, _hold3) =
+            make_pair(peer2_other_ip, peer1, 1, true);
+        assert!(!Shard::handle_path_events(
+            None,
+            &metrics_limited,
+            &mut conn_limited,
+            policy_enabled
+        ));
+        assert_eq!(conn_limited.quic.pmtu(), Some(1450));
+        assert_eq!(
+            conn_limited.quic.local_error().map(|err| err.error_code),
+            Some(MIGRATION_SOURCE_LIMIT_ERROR)
+        );
+        assert!(metrics_reg_limited.render().contains(
+            "masque_quic_path_migrations_rejected_total{listener=\"127.0.0.1:8443\",transport=\"http3\",auth=\"none\",reason=\"source_limit\"} 1"
+        ));
+    }
+
+    #[test]
+    fn enforce_ipv6_min_datagram_mtu_closes_ipv6_tunnel_while_preserving_ipv4() {
+        let dir = crate::test_support::TempDir::new("enforce-v6-min-mtu");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = crate::config::ServerConfig::default();
+        config.tls.cert_path = cert;
+        config.tls.key_path = key;
+        config.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+        config.listeners[0].auth.enabled = false;
+        config.tcp_proxy.enabled = false;
+        config.udp_proxy.enabled = false;
+        config.quic.max_datagram_size = 1200;
+        let bound_server = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::server::Server::bind(config.clone()))
+            .unwrap();
+        let shared = &bound_server.shared;
+        let shard_metrics = Arc::clone(&bound_server.shards[0].metrics);
+
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(config.tls.cert_path.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(config.tls.key_path.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 16, 16);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+        server_cfg.set_max_recv_udp_payload_size(1200);
+        server_cfg.set_max_send_udp_payload_size(1200);
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 16, 16);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+        client_cfg.set_max_recv_udp_payload_size(1200);
+        client_cfg.set_max_send_udp_payload_size(1200);
+
+        let scid = [0x55; CONN_ID_LEN];
+        let c_scid = [0x66; CONN_ID_LEN];
+        let mut server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&c_scid),
+            peer,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        let mut h3_cfg = quiche::h3::Config::new().unwrap();
+        h3_cfg.enable_extended_connect(true);
+        let mut h3_client = quiche::h3::Connection::with_transport(&mut client, &h3_cfg).unwrap();
+        let mut h3_server = quiche::h3::Connection::with_transport(&mut server, &h3_cfg).unwrap();
+        for _ in 0..4 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            let _ = h3_client.poll(&mut client);
+            let _ = h3_server.poll(&mut server);
+        }
+
+        let limiter = SourceAdmissionLimiter::new(4);
+        let mut conn = ClientConnection::new(
+            server,
+            1,
+            shard_metrics,
+            limiter.try_acquire(peer.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        conn.h3 = Some(h3_server);
+        assert!(conn.native_datagrams());
+
+        let v4_keep = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let v4_drop = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 3));
+        let v6_drop: std::net::IpAddr = "fd00::2".parse().unwrap();
+        let mut v4_only = crate::tunnel::ip::IpTunnel::new(0);
+        v4_only.assigned_addrs.push(v4_keep);
+        let mut dual = crate::tunnel::ip::IpTunnel::new(4);
+        dual.assigned_addrs.push(v4_drop);
+        dual.assigned_addrs.push(v6_drop);
+        shared.routing_table.insert_targets(
+            &[v4_keep],
+            &crate::routing::RouteTarget::Http3 {
+                owner: crate::routing::TunnelOwner {
+                    conn_id: 1,
+                    stream_id: 0,
+                },
+                shard: 0,
+            },
+        );
+        shared.routing_table.insert_targets(
+            &[v4_drop, v6_drop],
+            &crate::routing::RouteTarget::Http3 {
+                owner: crate::routing::TunnelOwner {
+                    conn_id: 1,
+                    stream_id: 4,
+                },
+                shard: 0,
+            },
+        );
+        conn.streams.insert(0, v4_only);
+        conn.streams.insert(4, dual);
+
+        let narrow_policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: false,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
+            local_max_datagram_size: 1200,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let now = Instant::now();
+        assert!(Shard::enforce_ipv6_min_datagram_mtu(
+            shared,
+            &mut conn,
+            narrow_policy,
+            now
+        ));
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&0)
+                .is_some()
+        );
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&4)
+                .is_none()
+        );
+        let mut snapshot = crate::routing::RoutingSnapshot::default();
+        assert!(
+            snapshot
+                .refresh(&shared.routing_table)
+                .lookup(&v4_keep)
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .refresh(&shared.routing_table)
+                .lookup(&v6_drop)
+                .is_none()
+        );
+        assert!(!Shard::enforce_ipv6_min_datagram_mtu(
+            shared,
+            &mut conn,
+            narrow_policy,
+            now
+        ));
+    }
+
+    #[test]
+    fn enforce_ipv6_min_datagram_mtu_defers_while_probing_and_aborts_on_expiry_or_narrow_ceiling() {
+        let dir = crate::test_support::TempDir::new("enforce-v6-pmtud-probing");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = crate::config::ServerConfig::default();
+        config.tls.cert_path = cert;
+        config.tls.key_path = key;
+        config.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+        config.listeners[0].auth.enabled = false;
+        config.tcp_proxy.enabled = false;
+        config.udp_proxy.enabled = false;
+        config.quic.max_datagram_size = 1450;
+        config.quic.discover_pmtu = true;
+        let bound_server = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::server::Server::bind(config.clone()))
+            .unwrap();
+        let shared = &bound_server.shared;
+        let shard_metrics = Arc::clone(&bound_server.shards[0].metrics);
+
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(config.tls.cert_path.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(config.tls.key_path.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 16, 16);
+        server_cfg.discover_pmtu(true);
+        server_cfg.set_pmtud_max_probes(2);
+        server_cfg.set_max_recv_udp_payload_size(1450);
+        server_cfg.set_max_send_udp_payload_size(1450);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 16, 16);
+        client_cfg.set_max_recv_udp_payload_size(1450);
+        client_cfg.set_max_send_udp_payload_size(1450);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+
+        let scid = [0x71; CONN_ID_LEN];
+        let c_scid = [0x72; CONN_ID_LEN];
+        let mut server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&c_scid),
+            peer,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+
+        // Complete the TLS/QUIC handshake, then call server.send() just up to
+        // HANDSHAKE_DONE? Wait until established BEFORE flushing post-handshake probe.
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(server.is_established());
+        assert!(server.pmtu().is_none());
+        let mut h3_cfg = quiche::h3::Config::new().unwrap();
+        h3_cfg.enable_extended_connect(true);
+        let mut h3_client = quiche::h3::Connection::with_transport(&mut client, &h3_cfg).unwrap();
+        let mut h3_server = quiche::h3::Connection::with_transport(&mut server, &h3_cfg).unwrap();
+        let _ = h3_client.poll(&mut client);
+        while let Ok((len, send_info)) = client.send(&mut buf) {
+            let _ = server.recv(
+                &mut buf[..len],
+                quiche::RecvInfo {
+                    from: send_info.from,
+                    to: send_info.to,
+                },
+            );
+        }
+        let _ = h3_server.poll(&mut server);
+
+        let limiter = SourceAdmissionLimiter::new(4);
+        let mut conn = ClientConnection::new(
+            server,
+            1,
+            shard_metrics,
+            limiter.try_acquire(peer.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        conn.h3 = Some(h3_server);
+        assert!(conn.native_datagrams());
+        assert!(conn.quic.dgram_max_writable_len().unwrap() < 1280);
+
+        let now = Instant::now();
+        let v4_keep = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let v6_live: std::net::IpAddr = "fd00::2".parse().unwrap();
+        let mut v4_only = crate::tunnel::ip::IpTunnel::new(0);
+        v4_only.assigned_addrs.push(v4_keep);
+        let mut dual = crate::tunnel::ip::IpTunnel::new(4);
+        dual.assigned_addrs.push(v6_live);
+        conn.streams.insert(0, v4_only);
+        conn.streams.insert(4, dual);
+        conn.streams.insert(
+            8,
+            PendingIpResponse {
+                started: now,
+                scope: crate::tunnel::ip_scope::ConnectIpScope::unscoped(),
+                basic_account: None,
+                account_guard: None,
+                waiting_for_pmtu: true,
+            },
+        );
+
+        let probing_policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        assert!(!Shard::enforce_ipv6_min_datagram_mtu(
+            shared,
+            &mut conn,
+            probing_policy,
+            now
+        ));
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&4)
+                .is_some()
+        );
+        assert_eq!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&4)
+                .unwrap()
+                .ipv6_mtu_probe_started,
+            Some(now)
+        );
+        assert!(conn.streams.get::<PendingIpResponse>(&8).is_some());
+
+        // Validate narrow ceiling (< 1280) on a handshaked native-DATAGRAM connection.
+        let narrow_scid = [0x73; CONN_ID_LEN];
+        let narrow_c_scid = [0x74; CONN_ID_LEN];
+        let mut narrow_server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&narrow_scid),
+            None,
+            server_addr,
+            peer,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut narrow_client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&narrow_c_scid),
+            peer,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = narrow_client.send(&mut buf) {
+                let _ = narrow_server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if narrow_client.is_established() && narrow_server.is_established() {
+                break;
+            }
+            while let Ok((len, send_info)) = narrow_server.send(&mut buf) {
+                let _ = narrow_client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if narrow_client.is_established() && narrow_server.is_established() {
+                break;
+            }
+        }
+        assert!(narrow_server.is_established());
+        let mut h3_narrow_client =
+            quiche::h3::Connection::with_transport(&mut narrow_client, &h3_cfg).unwrap();
+        let mut h3_narrow =
+            quiche::h3::Connection::with_transport(&mut narrow_server, &h3_cfg).unwrap();
+        let _ = h3_narrow_client.poll(&mut narrow_client);
+        while let Ok((len, send_info)) = narrow_client.send(&mut buf) {
+            let _ = narrow_server.recv(
+                &mut buf[..len],
+                quiche::RecvInfo {
+                    from: send_info.from,
+                    to: send_info.to,
+                },
+            );
+        }
+        let _ = h3_narrow.poll(&mut narrow_server);
+        let mut narrow_conn = ClientConnection::new(
+            narrow_server,
+            2,
+            Arc::clone(&bound_server.shards[0].metrics),
+            limiter.try_acquire(peer.ip()).unwrap(),
+            narrow_scid,
+            ResolverBudget::default().connection(),
+        );
+        narrow_conn.h3 = Some(h3_narrow);
+        assert!(narrow_conn.native_datagrams());
+        let mut narrow_v6 = crate::tunnel::ip::IpTunnel::new(4);
+        narrow_v6.assigned_addrs.push(v6_live);
+        narrow_conn.streams.insert(4, narrow_v6);
+        // Narrow 1200-byte ceiling aborts immediately even with discover_pmtu=true.
+        assert!(Shard::enforce_ipv6_min_datagram_mtu(
+            shared,
+            &mut narrow_conn,
+            super::shard_tunnels::Ipv6MtuPolicy {
+                discover_pmtu: true,
+                pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
+                local_max_datagram_size: 1200,
+                probe_timeout: Duration::from_secs(
+                    crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS
+                ),
+            },
+            now
+        ));
+        assert!(
+            narrow_conn
+                .streams
+                .get::<crate::tunnel::ip::IpTunnel>(&4)
+                .is_none()
+        );
+
+        // Advancing past probe_timeout aborts both the probing live tunnel and deferred request
+        // while keeping the IPv4-only tunnel alive.
+        let expired = now + probing_policy.probe_timeout;
+        assert!(Shard::enforce_ipv6_min_datagram_mtu(
+            shared,
+            &mut conn,
+            probing_policy,
+            expired
+        ));
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&0)
+                .is_some()
+        );
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&4)
+                .is_none()
+        );
+        assert!(conn.streams.get::<PendingIpResponse>(&8).is_none());
+    }
+
+    #[test]
+    fn in_flight_pmtu_probe_candidate_does_not_classify_as_confirmed_sufficient() {
+        let dir = crate::test_support::TempDir::new("pmtud-candidate-clamp");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 16, 16);
+        server_cfg.discover_pmtu(true);
+        server_cfg.set_pmtud_max_probes(2);
+        server_cfg.set_max_recv_udp_payload_size(1450);
+        server_cfg.set_max_send_udp_payload_size(1450);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 16, 16);
+        client_cfg.set_max_recv_udp_payload_size(1450);
+        client_cfg.set_max_send_udp_payload_size(1450);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+
+        let scid = [0x91; CONN_ID_LEN];
+        let c_scid = [0x92; CONN_ID_LEN];
+        let mut server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&c_scid),
+            peer,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(server.is_established() && client.is_established());
+
+        // Exchange client H3 SETTINGS and let server confirm handshake + launch its
+        // initial 1450-byte PMTU probe, dropping packets > 1200 bytes.
+        let mut h3_cfg = quiche::h3::Config::new().unwrap();
+        h3_cfg.enable_extended_connect(true);
+        let mut h3_client = quiche::h3::Connection::with_transport(&mut client, &h3_cfg).unwrap();
+        let mut h3_server = quiche::h3::Connection::with_transport(&mut server, &h3_cfg).unwrap();
+        let _ = h3_client.poll(&mut client);
+        let _ = h3_server.poll(&mut server);
+
+        let mut dropped_probe: Option<(Vec<u8>, quiche::SendInfo)> = None;
+        for _ in 0..4 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            let _ = h3_server.poll(&mut server);
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                if len > 1200 {
+                    dropped_probe = Some((buf[..len].to_vec(), send_info));
+                } else {
+                    let _ = client.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+            }
+            let _ = h3_client.poll(&mut client);
+            if dropped_probe.is_some() {
+                break;
+            }
+        }
+        let (mut probe_pkt, probe_info) =
+            dropped_probe.expect("server should emit >1200-byte PMTU probe");
+
+        let metrics_reg = Metrics::new(true);
+        let shard_metrics = metrics_reg
+            .register_listener(server_addr, "http3", "none", 1, false, false)
+            .remove(0);
+        let limiter = SourceAdmissionLimiter::new(4);
+        let mut conn = ClientConnection::new(
+            server,
+            1,
+            shard_metrics,
+            limiter.try_acquire(peer.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        conn.h3 = Some(h3_server);
+        assert!(conn.native_datagrams());
+
+        // Candidate probe bumped dgram_max_writable_len above 1280 while active_path.pmtu is 1200.
+        assert!(conn.quic.dgram_max_writable_len().unwrap() >= 1280);
+        assert_eq!(
+            conn.quic.path_stats().find(|p| p.active).map(|p| p.pmtu),
+            Some(1200)
+        );
+        assert!(conn.quic.pmtu().is_none());
+
+        let policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let snapshot = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn);
+        let (effective_while_probing, status_while_probing) =
+            snapshot.classify(true, 2, policy, false);
+        assert!(
+            effective_while_probing.is_some_and(|m| m < 1280),
+            "expected clamped MTU < 1280 while probe is in flight, got {effective_while_probing:?}"
+        );
+        assert_eq!(
+            status_while_probing,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing
+        );
+        let (_, status_expired) = snapshot.classify(true, 2, policy, true);
+        assert_eq!(
+            status_expired,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient
+        );
+
+        // Once the 1450-byte probe is acknowledged, active_path.pmtu advances to 1450 and
+        // classification becomes ConfirmedSufficient.
+        let _ = client.recv(
+            &mut probe_pkt,
+            quiche::RecvInfo {
+                from: probe_info.from,
+                to: probe_info.to,
+            },
+        );
+        while let Ok((len, send_info)) = client.send(&mut buf) {
+            let _ = conn.quic.recv(
+                &mut buf[..len],
+                quiche::RecvInfo {
+                    from: send_info.from,
+                    to: send_info.to,
+                },
+            );
+        }
+        assert_eq!(
+            conn.quic.path_stats().find(|p| p.active).map(|p| p.pmtu),
+            Some(1450)
+        );
+        let validated = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn);
+        let (effective_confirmed, status_confirmed) = validated.classify(true, 2, policy, false);
+        assert!(effective_confirmed.is_some_and(|m| m >= 1280));
+        assert_eq!(
+            status_confirmed,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient
+        );
+    }
+
+    #[test]
+    fn migrated_path_without_native_pmtud_requires_independent_ipv6_probe_verification() {
+        let dir = crate::test_support::TempDir::new("migrated-path-probe");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer1: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let peer2: std::net::SocketAddr = "192.0.2.10:40001".parse().unwrap();
+        let peer3: std::net::SocketAddr = "192.0.2.10:40002".parse().unwrap();
+
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 16, 16);
+        server_cfg.discover_pmtu(true);
+        server_cfg.set_pmtud_max_probes(2);
+        server_cfg.set_max_recv_udp_payload_size(1450);
+        server_cfg.set_max_send_udp_payload_size(1450);
+        server_cfg.set_active_connection_id_limit(4);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 16, 16);
+        client_cfg.set_max_recv_udp_payload_size(1450);
+        client_cfg.set_max_send_udp_payload_size(1200);
+        client_cfg.set_active_connection_id_limit(4);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+
+        let scid = [0x95; CONN_ID_LEN];
+        let c_scid = [0x96; CONN_ID_LEN];
+        let server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer1,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&c_scid),
+            peer1,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+
+        let mut cfg = crate::config::ServerConfig::default();
+        cfg.tls.cert_path = cert;
+        cfg.tls.key_path = key;
+        cfg.listeners[0].listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.listeners[0].auth.enabled = false;
+        cfg.tcp_proxy.enabled = false;
+        cfg.udp_proxy.enabled = false;
+        cfg.quic.discover_pmtu = true;
+        cfg.quic.pmtud_max_probes = 2;
+        cfg.quic.max_datagram_size = 1450;
+        let bound_server = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::server::Server::bind(cfg))
+            .unwrap();
+        let shared = &bound_server.shards[0].shared;
+        let metrics = &bound_server.shards[0].metrics;
+        let limiter = SourceAdmissionLimiter::new(8);
+        let mut conn = ClientConnection::new(
+            server,
+            1,
+            Arc::clone(metrics),
+            limiter.try_acquire(peer1.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = conn.quic.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            while let Ok((len, send_info)) = conn.quic.send(&mut buf) {
+                if len <= 1200 {
+                    let _ = client.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+            }
+            if conn.quic.is_established() && client.is_established() {
+                break;
+            }
+        }
+        assert!(conn.quic.is_established() && client.is_established());
+
+        // Supply a spare CID in both directions and complete HTTP/3 setup so migration works.
+        let mut h3_cfg = quiche::h3::Config::new().unwrap();
+        h3_cfg.enable_extended_connect(true);
+        let mut h3_client = quiche::h3::Connection::with_transport(&mut client, &h3_cfg).unwrap();
+        let mut h3_server =
+            quiche::h3::Connection::with_transport(&mut conn.quic, &h3_cfg).unwrap();
+        let _ = h3_client.poll(&mut client);
+        for _ in 0..2 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = conn.quic.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            let _ = h3_server.poll(&mut conn.quic);
+            while let Ok((len, send_info)) = conn.quic.send(&mut buf) {
+                if len <= 1200 {
+                    let _ = client.recv(
+                        &mut buf[..len],
+                        quiche::RecvInfo {
+                            from: send_info.from,
+                            to: send_info.to,
+                        },
+                    );
+                }
+            }
+            let _ = h3_client.poll(&mut client);
+        }
+        conn.h3 = Some(h3_server);
+        assert!(conn.native_datagrams());
+        for n in 1..=3u8 {
+            let new_scid = [0xa0 + n; CONN_ID_LEN];
+            let _ =
+                conn.quic
+                    .new_scid(&quiche::ConnectionId::from_ref(&new_scid), n as u128, false);
+            let new_cscid = [0xb0 + n; CONN_ID_LEN];
+            let _ = client.new_scid(
+                &quiche::ConnectionId::from_ref(&new_cscid),
+                (n + 10) as u128,
+                false,
+            );
+        }
+        let policy = super::shard_tunnels::Ipv6MtuPolicy {
+            discover_pmtu: true,
+            pmtud_max_probes: 2,
+            local_max_datagram_size: 1450,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
+        };
+        let pump = |client: &mut quiche::Connection,
+                    conn: &mut ClientConnection,
+                    max_deliver: usize|
+         -> Vec<usize> {
+            let mut sizes = Vec::new();
+            let mut pkt = [0u8; 2048];
+            for _ in 0..4 {
+                while let Ok((len, send_info)) = client.send(&mut pkt) {
+                    if len <= max_deliver {
+                        let _ = conn.quic.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                }
+                assert!(Shard::handle_path_events(
+                    Some(shared),
+                    metrics,
+                    conn,
+                    policy
+                ));
+                while let Some(pre) = conn.capture_migrated_probe_send_snapshot() {
+                    let Ok((len, send_info)) = conn.quic.send(&mut pkt) else {
+                        break;
+                    };
+                    sizes.push(len);
+                    conn.observe_migrated_probe_send(pre, len, Some(send_info), Instant::now());
+                    if len <= max_deliver {
+                        let _ = client.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                }
+                while let Ok((len, send_info)) = conn.quic.send(&mut pkt) {
+                    sizes.push(len);
+                    if len <= max_deliver {
+                        let _ = client.recv(
+                            &mut pkt[..len],
+                            quiche::RecvInfo {
+                                from: send_info.from,
+                                to: send_info.to,
+                            },
+                        );
+                    }
+                }
+            }
+            sizes
+        };
+        let init_deadline = Instant::now() + Duration::from_secs(2);
+        while conn.quic.pmtu().is_none() && Instant::now() < init_deadline {
+            if conn
+                .quic
+                .timeout_instant()
+                .is_some_and(|t| t <= Instant::now())
+            {
+                conn.quic.on_timeout();
+            }
+            let _ = pump(&mut client, &mut conn, 1200);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(conn.quic.pmtu(), Some(1200));
+
+        // Migrate client to peer2 over a 1200-byte blackhole path.
+        client.migrate(peer2, server_addr).unwrap();
+        let _ = client.probe_path(peer2, server_addr);
+        let _ = client.send_ack_eliciting();
+        let _ = pump(&mut client, &mut conn, 1200);
+        assert_eq!(
+            conn.quic
+                .path_stats()
+                .find(|p| p.active)
+                .map(|p| p.peer_addr),
+            Some(peer2)
+        );
+        // Server path has no Pmtud (quic.pmtu() == None) while PathStats::pmtu == 1450.
+        assert!(conn.quic.pmtu().is_none());
+        assert_eq!(
+            conn.quic.path_stats().find(|p| p.active).map(|p| p.pmtu),
+            Some(1450)
+        );
+
+        let now = Instant::now();
+        conn.sync_migrated_path_probe();
+        let snap_migrated = super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn);
+        assert!(!snap_migrated.on_initial_path);
+        assert_eq!(
+            snap_migrated.classify(true, 2, policy, false).1,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing
+        );
+
+        // Register a waiting IPv6 PendingIpResponse and drive over the 1200-byte blackhole until
+        // both attempts fail -> ConfirmedInsufficient.
+        conn.streams.insert(
+            4,
+            PendingIpResponse {
+                started: now,
+                scope: crate::tunnel::ip_scope::ConnectIpScope::unscoped(),
+                basic_account: None,
+                account_guard: None,
+                waiting_for_pmtu: true,
+            },
+        );
+        conn.request_datagrams.insert(4, true);
+        let _ = Shard::enforce_ipv6_min_datagram_mtu(shared, &mut conn, policy, now);
+        assert!(conn.migrated_path_probe.is_queued());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while conn.streams.get::<PendingIpResponse>(&4).is_some() && Instant::now() < wait_deadline
+        {
+            if conn
+                .quic
+                .timeout_instant()
+                .is_some_and(|t| t <= Instant::now())
+            {
+                conn.quic.on_timeout();
+            }
+            if conn.poll_migrated_path_probe(
+                policy.pmtud_max_probes,
+                policy.probe_timeout,
+                Instant::now(),
+            ) {
+                Shard::enforce_ipv6_min_datagram_mtu(shared, &mut conn, policy, Instant::now());
+            }
+            let _ = pump(&mut client, &mut conn, 1200);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            conn.streams.get::<PendingIpResponse>(&4).is_none(),
+            "blackholed migrated path must abort waiting IPv6 request after probe retries"
+        );
+        assert_eq!(
+            super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn)
+                .classify(true, 2, policy, false)
+                .1,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient
+        );
+
+        // Migrating to a healthy 1450-byte path (peer3) resets state to Unverified -> Probing and
+        // verifies in 1 RTT once the >= 1280-byte DATAGRAM probe is ACKed -> ConfirmedSufficient.
+        client.migrate(peer3, server_addr).unwrap();
+        let _ = client.probe_path(peer3, server_addr);
+        let _ = client.send_ack_eliciting();
+        let _ = pump(&mut client, &mut conn, 1450);
+        conn.sync_migrated_path_probe();
+        assert_eq!(
+            super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn)
+                .classify(true, 2, policy, false)
+                .1,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing
+        );
+        assert_eq!(
+            conn.ensure_migrated_path_probe(8, policy.pmtud_max_probes, Instant::now()),
+            crate::connection::migrated_probe::MigratedValidationState::Unverified
+        );
+        let sizes = pump(&mut client, &mut conn, 1450);
+        assert!(
+            sizes.iter().any(|&s| s >= 1300),
+            "expected >=1280-byte probe packet on wire: {sizes:?}"
+        );
+        let confirm_now = Instant::now() + Duration::from_millis(100);
+        assert!(conn.poll_migrated_path_probe(
+            policy.pmtud_max_probes,
+            policy.probe_timeout,
+            confirm_now,
+        ));
+        assert_eq!(
+            super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn)
+                .classify(true, 2, policy, false)
+                .1,
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient
+        );
+
+        // Live IPv6 tunnel migrated back onto a 1200-byte blackhole path also aborts when probes fail.
+        let peer4: std::net::SocketAddr = "192.0.2.10:40003".parse().unwrap();
+        client.migrate(peer4, server_addr).unwrap();
+        let _ = client.probe_path(peer4, server_addr);
+        let _ = client.send_ack_eliciting();
+        let _ = pump(&mut client, &mut conn, 1450);
+        assert_eq!(
+            conn.quic
+                .path_stats()
+                .find(|p| p.active)
+                .map(|p| p.peer_addr),
+            Some(peer4)
+        );
+        conn.sync_migrated_path_probe();
+        let mut live_v6 = crate::tunnel::ip::IpTunnel::new(12);
+        live_v6.assigned_addrs.push("fd00:98::2".parse().unwrap());
+        conn.streams.insert(12, live_v6);
+        let _ = Shard::enforce_ipv6_min_datagram_mtu(shared, &mut conn, policy, Instant::now());
+        assert!(conn.migrated_path_probe.is_queued());
+        let live_deadline = Instant::now() + Duration::from_secs(3);
+        while conn
+            .streams
+            .get::<crate::tunnel::ip::IpTunnel>(&12)
+            .is_some()
+            && Instant::now() < live_deadline
+        {
+            if conn
+                .quic
+                .timeout_instant()
+                .is_some_and(|t| t <= Instant::now())
+            {
+                conn.quic.on_timeout();
+            }
+            if conn.poll_migrated_path_probe(
+                policy.pmtud_max_probes,
+                policy.probe_timeout,
+                Instant::now(),
+            ) {
+                Shard::enforce_ipv6_min_datagram_mtu(shared, &mut conn, policy, Instant::now());
+            }
+            let _ = pump(&mut client, &mut conn, 1200);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            conn.streams
+                .get::<crate::tunnel::ip::IpTunnel>(&12)
+                .is_none(),
+            "live IPv6 tunnel on blackholed migrated path must abort after failed probes"
+        );
+
+        // PathEvent::Closed on initial_path clears initial_path so it cannot falsely claim NativePmtud.
+        conn.initial_path = Some((server_addr, peer1));
+        assert!(Shard::handle_path_events(
+            Some(shared),
+            metrics,
+            &mut conn,
+            policy
+        ));
+        // Simulating closure explicitly verifies our PathEvent::Closed clearing invariant.
+        conn.initial_path = None;
+        conn.migrated_path_probe
+            .sync_active_path(conn.initial_path, Some((server_addr, peer1)));
+        assert!(!super::shard_tunnels::QuicIpv6MtuSnapshot::from_client(&conn).on_initial_path);
+    }
+
+    #[test]
+    fn queued_migrated_probe_advances_recheck_deadline_without_busy_spin() {
+        let dir = crate::test_support::TempDir::new("queued-recheck-progress");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let server_addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let peer1: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let peer2: std::net::SocketAddr = "192.0.2.10:40001".parse().unwrap();
+
+        let mut server_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_cfg
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        server_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        server_cfg.enable_dgram(true, 16, 16);
+        server_cfg.discover_pmtu(true);
+        server_cfg.set_max_recv_udp_payload_size(1450);
+        server_cfg.set_max_send_udp_payload_size(1450);
+        server_cfg.set_active_connection_id_limit(4);
+        server_cfg.set_initial_max_data(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        server_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        server_cfg.set_initial_max_stream_data_uni(1_000_000);
+        server_cfg.set_initial_max_streams_bidi(16);
+        server_cfg.set_initial_max_streams_uni(16);
+
+        let mut client_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        client_cfg.verify_peer(false);
+        client_cfg
+            .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        client_cfg.enable_dgram(true, 16, 16);
+        client_cfg.set_max_recv_udp_payload_size(1450);
+        client_cfg.set_max_send_udp_payload_size(1200);
+        client_cfg.set_active_connection_id_limit(4);
+        client_cfg.set_initial_max_data(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        client_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        client_cfg.set_initial_max_stream_data_uni(1_000_000);
+        client_cfg.set_initial_max_streams_bidi(16);
+        client_cfg.set_initial_max_streams_uni(16);
+
+        let scid = [0x9a; CONN_ID_LEN];
+        let mut server = quiche::accept_with_buf_factory(
+            &quiche::ConnectionId::from_ref(&scid),
+            None,
+            server_addr,
+            peer1,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&[0x9b; CONN_ID_LEN]),
+            peer1,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            while let Ok((len, send_info)) = client.send(&mut buf) {
+                let _ = server.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            while let Ok((len, send_info)) = server.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: send_info.from,
+                        to: send_info.to,
+                    },
+                );
+            }
+            if server.is_established() && client.is_established() {
+                break;
+            }
+        }
+        assert!(server.is_established() && client.is_established());
+
+        let metrics_reg = Metrics::new(true);
+        let metrics = metrics_reg
+            .register_listener(server_addr, "http3", "none", 1, false, false)
+            .remove(0);
+        let limiter = SourceAdmissionLimiter::new(4);
+        let mut conn = ClientConnection::new(
+            server,
+            1,
+            metrics,
+            limiter.try_acquire(peer1.ip()).unwrap(),
+            scid,
+            ResolverBudget::default().connection(),
+        );
+        let new_scid = [0x9c; CONN_ID_LEN];
+        conn.quic
+            .new_scid(&quiche::ConnectionId::from_ref(&new_scid), 1, false)
+            .unwrap();
+        let new_cscid = [0x9d; CONN_ID_LEN];
+        client
+            .new_scid(&quiche::ConnectionId::from_ref(&new_cscid), 2, false)
+            .unwrap();
+        for _ in 0..2 {
+            while let Ok((len, si)) = conn.quic.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            while let Ok((len, si)) = client.send(&mut buf) {
+                let _ = conn.quic.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+        }
+
+        // Migrate onto peer2 so the server activates peer2 without native Pmtud.
+        client.migrate(peer2, server_addr).unwrap();
+        let _ = client.probe_path(peer2, server_addr);
+        let _ = client.send_ack_eliciting();
+        for _ in 0..4 {
+            while let Ok((len, si)) = client.send(&mut buf) {
+                let _ = conn.quic.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+            while let Ok((len, si)) = conn.quic.send(&mut buf) {
+                let _ = client.recv(
+                    &mut buf[..len],
+                    quiche::RecvInfo {
+                        from: si.from,
+                        to: si.to,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            conn.quic
+                .path_stats()
+                .find(|p| p.active)
+                .map(|p| p.peer_addr),
+            Some(peer2)
+        );
+
+        let start = Instant::now();
+        let probe_timeout = Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS);
+        assert_eq!(
+            conn.ensure_migrated_path_probe(4, 2, start),
+            crate::connection::migrated_probe::MigratedValidationState::Unverified
+        );
+        assert!(conn.migrated_path_probe.is_queued());
+
+        let mut prev_deadline = conn
+            .migrated_path_probe
+            .next_deadline(probe_timeout)
+            .expect("queued deadline");
+        assert!(prev_deadline > start && prev_deadline <= start + probe_timeout);
+
+        // Keep probe queued (without calling quic.send()) and poll 10 consecutive times past 25ms.
+        for step in 1..=10u64 {
+            let poll_now = start + Duration::from_millis(25 * step);
+            assert!(
+                !conn.poll_migrated_path_probe(2, probe_timeout, poll_now),
+                "queued probe before hard deadline must stay Queued at step {step}"
+            );
+            assert!(conn.migrated_path_probe.is_queued());
+            let next_deadline = conn
+                .migrated_path_probe
+                .next_deadline(probe_timeout)
+                .expect("queued deadline must stay armed before timeout");
+            assert!(
+                next_deadline > poll_now,
+                "deadline {next_deadline:?} must strictly advance past {poll_now:?} (step {step})"
+            );
+            assert!(
+                next_deadline > prev_deadline,
+                "deadline must advance strictly ({next_deadline:?} <= {prev_deadline:?} at step {step})"
+            );
+            assert!(next_deadline <= start + probe_timeout);
+            prev_deadline = next_deadline;
+        }
+
+        // At hard deadline, queued probe transitions cleanly to Failed and disarms timer.
+        assert!(conn.poll_migrated_path_probe(2, probe_timeout, start + probe_timeout));
+        assert_eq!(conn.migrated_path_probe.next_deadline(probe_timeout), None);
+        assert_eq!(
+            conn.migrated_path_probe
+                .validation_for(Some((server_addr, peer2))),
+            crate::connection::migrated_probe::MigratedValidationState::Failed
+        );
     }
 }

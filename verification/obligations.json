@@ -1019,9 +1019,73 @@
         "verification/models/limits.smt2"
       ],
       "scope": "Kani exhausts production protocol_allowed, account_still_authorized, two-reload next_revocation_epoch state transitions, narrow_ports intersections (up to 2 sorted unique ports per layer), symbolic 3-layer IPv4 CIDR allow-intersection/deny-union monotonicity, bidirectional connect_ip_egress_allowed / connect_ip_ingress_allowed enforcement across scoped and unscoped tunnels (including RFC 9484 §6 quoted ICMP error soundness), quota_admit_step/quota_release_step bounds, and shared_account_cap_consistent symmetry/transitivity; Loom explores all interleavings up to 3 threads and 2 preemptions over production AccountTunnelLimiter buckets (Basic per-listener caps 1 and 2, plus explicit cross-listener SharedBasic account_id sharing alongside isolated listeners) and immediate auth-reload Dekker wakeup synchronization; Z3 proves 2-level per-connection by per-account tunnel quota arithmetic conservation."
+    },
+    {
+      "id": "ip.mtu.ptb-and-dplpmtud",
+      "source": "RFC 9484 §4 / §7.2.1, RFC 4443 §3.2, RFC 1812 §4.3.2.7, and RFC 8899 §5.1.2",
+      "strength": "MUST",
+      "role": "IP proxy and QUIC transport",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A CONNECT-IP packet exceeds the outgoing TUN or QUIC/HTTP2 tunnel MTU, or a peer QUIC migration completes while DPLPMTUD is enabled.",
+      "outcome": "Validate packet integrity, source lease, policy, and scope before MTU checks; drop oversized packets without resetting tunnels; synthesize checksummed ICMPv4 Fragmentation Needed (Type 3 Code 4, DF=1, Next-Hop MTU >= 68, <= 576B) or ICMPv6 Packet Too Big (Type 2 Code 0, MTU >= 1280, <= 1280B) back toward allowed peers under a per-tunnel per-direction token bucket while suppressing ICMP error loops and non-initial fragments; validate quic.pmtud_max_probes in 1..=10 and revalidate PMTU on accepted PeerMigrated transitions when discover_pmtu is enabled.",
+      "owner": "IP proxy",
+      "implementation": "crates/masque-wire/src/icmp.rs",
+      "tests": [
+        "internet_checksum_matches_across_arbitrary_splits",
+        "builds_valid_ipv4_frag_needed_with_options_and_enforces_anti_loop",
+        "ipv4_rejects_df_clear_fragments_error_types_bad_mtu_and_bad_addresses",
+        "builds_valid_ipv6_packet_too_big_and_enforces_rfc4443_rules",
+        "probe_and_migration_helpers_respect_bounds",
+        "ipv6_pmtud_ceiling_and_three_state_classification_cover_all_transitions",
+        "ptb_limiter_enforces_burst_sub_ms_preservation_and_saturation",
+        "validates_pmtud_max_probes_range_and_applies_to_quic_config",
+        "handle_path_events_revalidates_pmtu_only_when_discover_pmtu_and_admission_allow",
+        "enforce_ipv6_min_datagram_mtu_closes_ipv6_tunnel_while_preserving_ipv4",
+        "enforce_ipv6_min_datagram_mtu_defers_while_probing_and_aborts_on_expiry_or_narrow_ceiling",
+        "in_flight_pmtu_probe_candidate_does_not_classify_as_confirmed_sufficient",
+        "relay_tun_packet_native_datagram_emits_icmp_ptb_respecting_min_v6_mtu_and_rate_limit",
+        "tun_return_packet_emits_rate_limited_icmp_ptb_only_for_allowed_traffic",
+        "connect_ip_oversized_egress_returns_rate_limited_icmp_ptb_on_both_capsule_modes",
+        "connect_ip_final_oversized_frame_with_end_stream_delivers_ptb_before_response_fin",
+        "connect_ip_oversized_native_datagram_returns_rate_limited_icmp_ptb_over_http3",
+        "connect_ip_oversized_h3_capsule_returns_rate_limited_icmp_ptb_without_resetting_stream",
+        "connect_ip_ipv6_native_datagram_aborts_below_min_mtu_while_ipv4_and_capsules_survive",
+        "dplpmtud_configuration_and_migration_revalidation_over_http3",
+        "dplpmtud_immediate_connect_ip_defers_during_probing_and_succeeds_consistently",
+        "dplpmtud_1200_byte_blackhole_path_aborts_ipv6_before_200",
+        "dplpmtud_migrated_intermediate_mtu_burst_avoids_coalescing_overflow",
+        "migrated_outer_udp_write_caps_cover_all_states_probes_and_fallbacks",
+        "migrated_verified_path_caps_multi_datagram_coalescing_and_fallback"
+      ],
+      "evidence": [
+        "production_internet_checksum_chunk_invariance",
+        "production_icmp_ptb_plan_safety",
+        "production_icmp_v6_error_and_redirect_suppression",
+        "production_icmp_ptb_encode_never_panics",
+        "production_icmp_ptb_encode_and_no_loop",
+        "connect_ip_mtu_and_ptb_limiter",
+        "connect_ip_ipv6_pmtud_state_machine",
+        "h2_ip_fin_drains_ptb_control_closed_first",
+        "h2_ip_fin_drains_ptb_ptb_closed_first",
+        "verification/models/limits.smt2"
+      ],
+      "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains including explicit RFC 4443 §2.4(e.2) Redirect type 137 suppression) and full symbolic addresses/gateways, total panic-freedom of encode_packet_too_big over arbitrary raw PacketTooBigPlan fields and slice bounds, compositional IPv4/IPv6 PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop, plus saturating/burst-bounded ptb_limiter_step, effective_h3_ip_mtu, validated_h3_ip_mtu (clamping dgram_max_writable_len by active PathStats::pmtu so unvalidated in-flight PMTU probe candidates cannot reach ConfirmedSufficient), validated_forwarding_h3_ip_mtu (bounding migrated-path forwarding MTU to verified_inner_mtu and verified_outer_mtu once probed and to QUIC's 1200-byte baseline while unverified/failed), effective_quic_write_caps / migrated_ordinary_outer_udp_cap / migrated_send_outer_udp_cap / max_dgram_payload_for_outer_udp_cap (proving ordinary QUIC serialization and BufferTooShort fallback caps on migrated paths never exceed verified_outer_mtu or 1200 B when unverified/failed, preventing multi-DATAGRAM coalescing overflow with front_probe_cap allowing extra space only for the next DATAGRAM ordinal), max_probable_h3_ip_mtu, 3-state DPLPMTUD IPv6 classification (ConfirmedSufficient/Probing/ConfirmedInsufficient via classify_h3_ipv6_mtu with symbolic PathMtuValidation forbidding unverified server-created migrated paths lacking native Pmtud from reaching ConfirmedSufficient solely from send ceiling), evaluate_migrated_probe_step, migrated_probe_loss_window_ms, and advance_probe_recheck_deadline_us (strict forward recheck timer progress before hard deadline), RFC 9484 §7.2 should_abort_h3_ipv6_tunnel, H2IpDrainState, validate_pmtud_max_probes, and should_revalidate_pmtu_on_migration helpers; Loom checks H2 FIN + control/PTB draining orderings; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests (plus isolated Linux real-TUN E2E with default accept_local=0 across Tokio and io_uring) verify native QUIC DATAGRAM and capsule PTB responses, non-local reverse PTB source selection, H3 IP capsule oversize separation, IPv6 min-MTU deferral while probing vs stream termination before 200 on initial and migrated 1200-byte blackhole paths/narrow paths/deadline expiry (5s cap), verified-MTU forwarding and outer-UDP coalescing caps with ICMP PTB and 16-packet bursts on intermediate-MTU migrated paths, secondary-path validation after a short initial challenge, ordinary DATAGRAM and STREAM traffic ahead of the independent probe, H2 FIN PTB draining, and PMTU migration revalidation."
     }
   ],
   "concurrency": [
+    {
+      "source": "src/tunnel/ip_mtu.rs",
+      "component": "H2IpDrainState",
+      "contract": "Drain all queued control replies and accepted PTB frames across both closure orderings before finishing response stream, without pulling new TUN returns after request FIN.",
+      "tests": [
+        "h2_ip_fin_drains_ptb_control_closed_first",
+        "h2_ip_fin_drains_ptb_ptb_closed_first"
+      ],
+      "scope": "bounded Loom"
+    },
     {
       "source": "src/auth.rs",
       "component": "CachedSuccess",

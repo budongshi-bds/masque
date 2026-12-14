@@ -1,5 +1,7 @@
 //! HTTP/3 shard tunnels operations.
 
+use std::net::IpAddr;
+
 use super::*;
 use crate::connection::streams::PendingIpResponse;
 use crate::server::tun_dispatch::{
@@ -17,6 +19,130 @@ use crate::tunnel::udp::{UdpTunnel, spawn_udp_setup};
 
 const TCP_UPLOAD_SCRATCH_SIZE: usize = 16 * 1024;
 const TCP_UPLOAD_POOL_SLOTS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ipv6MtuPolicy {
+    pub(super) discover_pmtu: bool,
+    pub(super) pmtud_max_probes: u8,
+    pub(super) local_max_datagram_size: usize,
+    pub(super) probe_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct QuicIpv6MtuSnapshot {
+    pub(super) native_datagrams: bool,
+    pub(super) dgram_max_writable_len: Option<usize>,
+    pub(super) active_path_pmtu: Option<usize>,
+    pub(super) dcid_len: usize,
+    pub(super) on_initial_path: bool,
+    pub(super) pmtu_confirmed: bool,
+    pub(super) migrated_validation: crate::connection::migrated_probe::MigratedValidationState,
+    pub(super) peer_max_udp_payload_size: Option<u64>,
+    pub(super) peer_max_datagram_frame_size: Option<u64>,
+}
+
+impl QuicIpv6MtuSnapshot {
+    pub(super) fn from_client(client: &ClientConnection) -> Self {
+        let peer_params = client.quic.peer_transport_params();
+        let active_path = client.quic.path_stats().find(|p| p.active);
+        let active_tuple = active_path.as_ref().map(|p| (p.local_addr, p.peer_addr));
+        let on_initial_path = active_tuple.is_some() && active_tuple == client.initial_path;
+        Self {
+            native_datagrams: client.native_datagrams(),
+            dgram_max_writable_len: client.quic.dgram_max_writable_len(),
+            active_path_pmtu: active_path.map(|p| p.pmtu),
+            dcid_len: client.quic.destination_id().len(),
+            on_initial_path,
+            pmtu_confirmed: client.quic.pmtu().is_some(),
+            migrated_validation: client.migrated_path_probe.validation_for(active_tuple),
+            peer_max_udp_payload_size: peer_params.map(|p| p.max_udp_payload_size),
+            peer_max_datagram_frame_size: peer_params.and_then(|p| p.max_datagram_frame_size),
+        }
+    }
+
+    pub(super) fn path_validation(
+        self,
+        discover_pmtu: bool,
+    ) -> crate::tunnel::ip_mtu::PathMtuValidation {
+        if !discover_pmtu {
+            crate::tunnel::ip_mtu::PathMtuValidation::DiscoveryDisabled
+        } else if self.on_initial_path {
+            crate::tunnel::ip_mtu::PathMtuValidation::NativePmtud {
+                confirmed: self.pmtu_confirmed,
+            }
+        } else {
+            self.migrated_validation.into_path_validation()
+        }
+    }
+
+    pub(super) fn classify(
+        self,
+        has_ipv6: bool,
+        datagram_header_len: usize,
+        policy: Ipv6MtuPolicy,
+        probe_deadline_expired: bool,
+    ) -> (Option<usize>, crate::tunnel::ip_mtu::Ipv6MtuStatus) {
+        let path_validation = self.path_validation(policy.discover_pmtu);
+        let candidate_mtu = if self.native_datagrams {
+            crate::tunnel::ip_mtu::validated_h3_ip_mtu(
+                self.dgram_max_writable_len,
+                self.active_path_pmtu,
+                self.dcid_len,
+                datagram_header_len,
+            )
+        } else {
+            None
+        };
+        let max_probable = crate::tunnel::ip_mtu::max_probable_h3_ip_mtu(
+            policy.local_max_datagram_size,
+            self.peer_max_udp_payload_size,
+            self.peer_max_datagram_frame_size,
+            datagram_header_len,
+        );
+        let forwarding_mtu = if self.native_datagrams {
+            crate::tunnel::ip_mtu::validated_forwarding_h3_ip_mtu(
+                self.dgram_max_writable_len,
+                self.active_path_pmtu,
+                self.dcid_len,
+                datagram_header_len,
+                path_validation,
+            )
+        } else {
+            None
+        };
+        let effective_for_status = match path_validation {
+            crate::tunnel::ip_mtu::PathMtuValidation::MigratedVerified { .. } => forwarding_mtu,
+            _ => candidate_mtu,
+        };
+        let status = crate::tunnel::ip_mtu::classify_h3_ipv6_mtu(
+            self.native_datagrams,
+            has_ipv6,
+            effective_for_status,
+            path_validation,
+            max_probable,
+            probe_deadline_expired,
+        );
+        (forwarding_mtu, status)
+    }
+}
+
+impl Ipv6MtuPolicy {
+    pub(super) fn from_config(config: &ServerConfig, local_max_datagram_size: usize) -> Self {
+        Self {
+            discover_pmtu: config.quic.discover_pmtu,
+            pmtud_max_probes: config.quic.pmtud_max_probes,
+            local_max_datagram_size,
+            probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS)
+                .min(Duration::from_secs(config.server.idle_timeout_secs.max(1))),
+        }
+    }
+}
+
+impl Shard {
+    pub(super) fn ipv6_mtu_policy(&self) -> Ipv6MtuPolicy {
+        Ipv6MtuPolicy::from_config(&self.config, self.max_datagram_size)
+    }
+}
 
 struct UploadReturnPool {
     returned: mpsc::Sender<Vec<u8>>,
@@ -339,6 +465,7 @@ impl Shard {
                 }
                 None => None,
             };
+            let mtu_policy = Ipv6MtuPolicy::from_config(&self.config, self.max_datagram_size);
             Self::setup_ip_tunnel(
                 &self.shared,
                 client,
@@ -349,6 +476,8 @@ impl Shard {
                 conn_idx,
                 self.config.ip_proxy.tun_mtu,
                 self.index,
+                mtu_policy,
+                false,
             );
         }
     }
@@ -365,6 +494,8 @@ impl Shard {
         conn_idx: u64,
         max_payload: usize,
         shard: usize,
+        mtu_policy: Ipv6MtuPolicy,
+        probe_deadline_expired: bool,
     ) {
         if !matches!(
             client.streams.phase(&stream_id),
@@ -425,6 +556,86 @@ impl Shard {
 
         for ip in &addresses {
             tunnel.assigned_addrs.push(*ip);
+        }
+
+        // RFC 9484 §7.2: if a CONNECT-IP tunnel using native QUIC DATAGRAMs carries
+        // IPv6 and cannot carry the 1280-byte IPv6 minimum MTU, defer while
+        // DPLPMTUD probing or independent migrated-path verification can still
+        // prove 1280 bytes (releasing temporary leases), or abort the request
+        // stream once confirmed below 1280.
+        client.sync_migrated_path_probe();
+        let mtu_snapshot = QuicIpv6MtuSnapshot::from_client(client);
+        let (effective_mtu, mut mtu_status) = mtu_snapshot.classify(
+            addresses.iter().any(IpAddr::is_ipv6),
+            tunnel.header.len(),
+            mtu_policy,
+            probe_deadline_expired,
+        );
+        if mtu_status == crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing
+            && mtu_policy.discover_pmtu
+            && !mtu_snapshot.on_initial_path
+            && client.ensure_migrated_path_probe(
+                stream_id,
+                mtu_policy.pmtud_max_probes,
+                Instant::now(),
+            ) == crate::connection::migrated_probe::MigratedValidationState::Failed
+        {
+            mtu_status = crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient;
+        }
+        match mtu_status {
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient => {}
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing => {
+                shared
+                    .address_pool
+                    .lock()
+                    .expect("address pool poisoned")
+                    .release_all(&addresses);
+                if client
+                    .streams
+                    .get::<PendingIpResponse>(&stream_id)
+                    .is_none()
+                {
+                    client.streams.insert(
+                        stream_id,
+                        PendingIpResponse {
+                            started: Instant::now(),
+                            scope,
+                            basic_account,
+                            account_guard,
+                            waiting_for_pmtu: true,
+                        },
+                    );
+                }
+                debug!(
+                    stream_id,
+                    effective_mtu = ?effective_mtu,
+                    "deferring IPv6 CONNECT-IP setup while DPLPMTUD probe is in progress"
+                );
+                return;
+            }
+            crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient => {
+                shared
+                    .address_pool
+                    .lock()
+                    .expect("address pool poisoned")
+                    .release_all(&addresses);
+                client.streams.remove::<PendingIpResponse>(&stream_id);
+                client.request_datagrams.remove(&stream_id);
+                warn!(
+                    stream_id,
+                    effective_mtu = ?effective_mtu,
+                    probe_deadline_expired,
+                    "aborting CONNECT-IP setup: native QUIC DATAGRAM MTU below IPv6 minimum 1280"
+                );
+                let error = quiche::h3::WireErrorCode::ConnectError as u64;
+                let _ = client
+                    .quic
+                    .stream_shutdown(stream_id, quiche::Shutdown::Read, error);
+                let _ = client
+                    .quic
+                    .stream_shutdown(stream_id, quiche::Shutdown::Write, error);
+                return;
+            }
         }
 
         // Validate family intersection and bounded route advertisement before
@@ -497,6 +708,7 @@ impl Shard {
                             scope,
                             basic_account,
                             account_guard,
+                            waiting_for_pmtu: false,
                         },
                     );
                 }
@@ -549,6 +761,8 @@ impl Shard {
     }
 
     pub(super) fn retry_ip_connect_responses(&mut self, dirty: &[u64]) {
+        let now = Instant::now();
+        let mtu_policy = self.ipv6_mtu_policy();
         for index in dirty {
             let Some(client) = self.connections.get_mut(index) else {
                 continue;
@@ -566,6 +780,8 @@ impl Shard {
                     .streams
                     .remove::<PendingIpResponse>(&stream_id)
                     .expect("pending response exists");
+                let probe_deadline_expired = pending.waiting_for_pmtu
+                    && now.saturating_duration_since(pending.started) >= mtu_policy.probe_timeout;
                 Self::setup_ip_tunnel(
                     &self.shared,
                     client,
@@ -576,12 +792,196 @@ impl Shard {
                     *index,
                     self.config.ip_proxy.tun_mtu,
                     self.index,
+                    mtu_policy,
+                    probe_deadline_expired,
                 );
                 if let Some(blocked) = client.streams.get_mut::<PendingIpResponse>(&stream_id) {
                     blocked.started = pending.started;
                 }
             }
         }
+    }
+
+    pub(super) fn abort_ip_tunnel(
+        shared: &Shared,
+        client: &mut ClientConnection,
+        stream_id: u64,
+        conn_idx: u64,
+        error: quiche::h3::WireErrorCode,
+    ) {
+        Self::teardown_ip_tunnel(shared, client, stream_id, conn_idx);
+        client.streams.remove::<PendingIpResponse>(&stream_id);
+        client.request_datagrams.remove(&stream_id);
+        let code = error as u64;
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Read, code);
+        let _ = client
+            .quic
+            .stream_shutdown(stream_id, quiche::Shutdown::Write, code);
+    }
+
+    /// Poll in-flight migrated-path IPv6 MTU probes on dirty connections and
+    /// enforce RFC 9484 §7.2 when a probe verifies or fails.
+    pub(super) fn poll_migrated_path_probes(&mut self, dirty: &[u64]) {
+        let mtu_policy = self.ipv6_mtu_policy();
+        if !mtu_policy.discover_pmtu {
+            return;
+        }
+        let now = Instant::now();
+        for index in dirty {
+            let Some(client) = self.connections.get_mut(index) else {
+                continue;
+            };
+            if client.quic.local_error().is_some()
+                || client.quic.is_draining()
+                || client.quic.is_closed()
+            {
+                continue;
+            }
+            if client.migrated_path_probe.is_active_probe()
+                && client.quic.timeout_instant().is_some_and(|t| t <= now)
+            {
+                client.quic.on_timeout();
+                if client.quic.local_error().is_some()
+                    || client.quic.is_draining()
+                    || client.quic.is_closed()
+                {
+                    continue;
+                }
+            }
+            if client.poll_migrated_path_probe(
+                mtu_policy.pmtud_max_probes,
+                mtu_policy.probe_timeout,
+                now,
+            ) {
+                Self::enforce_ipv6_min_datagram_mtu(&self.shared, client, mtu_policy, now);
+            }
+        }
+    }
+
+    /// Enforce RFC 9484 §7.2 on established and DPLPMTUD-deferred CONNECT-IP
+    /// streams when native QUIC DATAGRAMs are active: keep probing paths alive
+    /// within the bounded probe deadline and terminate paths whose confirmed or
+    /// expired effective inner IP MTU is below 1280 bytes.
+    pub(super) fn enforce_ipv6_min_datagram_mtu(
+        shared: &Shared,
+        client: &mut ClientConnection,
+        policy: Ipv6MtuPolicy,
+        now: Instant,
+    ) -> bool {
+        if !client.native_datagrams() {
+            return false;
+        }
+        client.sync_migrated_path_probe();
+        let mut aborted_any = false;
+        let mut queued_probe = false;
+        for attempt in 0..2 {
+            let snapshot = QuicIpv6MtuSnapshot::from_client(client);
+            let mut migrated_probe_stream: Option<u64> = None;
+            let mut doomed_tunnels: Vec<(u64, Option<usize>, bool)> = Vec::new();
+            for (stream_id, tunnel) in client.streams.iter_mut::<IpTunnel>() {
+                let probe_deadline_expired = tunnel.ipv6_mtu_probe_started.is_some_and(|started| {
+                    now.saturating_duration_since(started) >= policy.probe_timeout
+                });
+                let has_ipv6 = tunnel.assigned_addrs.iter().any(IpAddr::is_ipv6);
+                let (effective, status) = snapshot.classify(
+                    has_ipv6,
+                    tunnel.header.len(),
+                    policy,
+                    probe_deadline_expired,
+                );
+                match status {
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient => {
+                        tunnel.ipv6_mtu_probe_started = None;
+                    }
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing => {
+                        tunnel.ipv6_mtu_probe_started.get_or_insert(now);
+                        if migrated_probe_stream.is_none() {
+                            migrated_probe_stream = Some(*stream_id);
+                        }
+                    }
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient => {
+                        doomed_tunnels.push((*stream_id, effective, probe_deadline_expired));
+                    }
+                }
+            }
+            let mut doomed_pending: Vec<(u64, Option<usize>, bool)> = Vec::new();
+            for (stream_id, pending) in client.streams.rows::<PendingIpResponse>() {
+                if !pending.waiting_for_pmtu {
+                    continue;
+                }
+                let header_len =
+                    crate::datagram::DatagramHeader::new(*stream_id).map_or(2, |h| h.len());
+                let probe_deadline_expired =
+                    now.saturating_duration_since(pending.started) >= policy.probe_timeout;
+                let (effective, status) =
+                    snapshot.classify(true, header_len, policy, probe_deadline_expired);
+                match status {
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::Probing => {
+                        if migrated_probe_stream.is_none() {
+                            migrated_probe_stream = Some(*stream_id);
+                        }
+                    }
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedInsufficient => {
+                        doomed_pending.push((*stream_id, effective, probe_deadline_expired));
+                    }
+                    crate::tunnel::ip_mtu::Ipv6MtuStatus::ConfirmedSufficient => {}
+                }
+            }
+            let conn_idx = client.index;
+            for (stream_id, effective_mtu, probe_deadline_expired) in &doomed_tunnels {
+                warn!(
+                    stream_id = *stream_id,
+                    effective_mtu = ?effective_mtu,
+                    probe_deadline_expired = *probe_deadline_expired,
+                    "closing IPv6 CONNECT-IP tunnel: native QUIC DATAGRAM MTU below 1280"
+                );
+                Self::abort_ip_tunnel(
+                    shared,
+                    client,
+                    *stream_id,
+                    conn_idx,
+                    quiche::h3::WireErrorCode::ConnectError,
+                );
+                aborted_any = true;
+            }
+            for (stream_id, effective_mtu, probe_deadline_expired) in &doomed_pending {
+                warn!(
+                    stream_id = *stream_id,
+                    effective_mtu = ?effective_mtu,
+                    probe_deadline_expired = *probe_deadline_expired,
+                    "aborting deferred IPv6 CONNECT-IP request: native QUIC DATAGRAM MTU below 1280"
+                );
+                Self::abort_ip_tunnel(
+                    shared,
+                    client,
+                    *stream_id,
+                    conn_idx,
+                    quiche::h3::WireErrorCode::ConnectError,
+                );
+                aborted_any = true;
+            }
+
+            if attempt == 0
+                && policy.discover_pmtu
+                && !snapshot.on_initial_path
+                && let Some(probe_stream) = migrated_probe_stream
+            {
+                let was_active = client.migrated_path_probe.is_active_probe();
+                let validation =
+                    client.ensure_migrated_path_probe(probe_stream, policy.pmtud_max_probes, now);
+                if !was_active && client.migrated_path_probe.is_active_probe() {
+                    queued_probe = true;
+                }
+                if validation == crate::connection::migrated_probe::MigratedValidationState::Failed
+                {
+                    continue;
+                }
+            }
+            break;
+        }
+        aborted_any || queued_probe
     }
 
     /// Release addresses and remove routes for a closing IP tunnel.

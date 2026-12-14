@@ -500,6 +500,9 @@ pub struct QuicSection {
     /// value is also raised above the path MTU the server would otherwise
     /// assume (for example to 1500 on a network known to carry it).
     pub discover_pmtu: bool,
+    /// Maximum consecutive DPLPMTUD probe failures before narrowing the active
+    /// MTU bound (RFC 8899 §5.1.2, `1..=10`).
+    pub pmtud_max_probes: u8,
     /// Stateless address-validation policy for new HTTP/3 connections.
     pub retry_mode: QuicRetryMode,
     /// In adaptive mode, tokenless Initial packets stop allocating state when
@@ -1004,6 +1007,7 @@ impl Default for QuicSection {
             dgram_recv_queue_len: 2048,
             dgram_send_queue_len: 2048,
             discover_pmtu: false,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
             retry_mode: QuicRetryMode::Adaptive,
             retry_connection_threshold: 64,
             retry_token_ttl_secs: 30,
@@ -1152,6 +1156,7 @@ enabled = false
         assert!(cfg.quic.initial_max_stream_data <= cfg.quic.max_stream_window);
         assert!(cfg.quic.initial_max_data <= cfg.quic.max_connection_window);
         assert!(!cfg.quic.discover_pmtu);
+        assert_eq!(cfg.quic.pmtud_max_probes, 3);
         assert_eq!(cfg.http2.data_frame_budget, 256 * 1024);
         assert!(cfg.tcp_proxy.enabled);
         assert_eq!(cfg.tcp_proxy.connect_timeout_secs, 10);
@@ -1543,6 +1548,7 @@ max_stream_window = 1000000
 dgram_recv_queue_len = 512
 dgram_send_queue_len = 256
 discover_pmtu = true
+pmtud_max_probes = 5
 "#,
         );
         assert_eq!(cfg.quic.cc_algorithm, "cubic");
@@ -1554,6 +1560,7 @@ discover_pmtu = true
         assert_eq!(cfg.quic.dgram_recv_queue_len, 512);
         assert_eq!(cfg.quic.dgram_send_queue_len, 256);
         assert!(cfg.quic.discover_pmtu);
+        assert_eq!(cfg.quic.pmtud_max_probes, 5);
         // Untouched fields still come from the defaults.
         assert_eq!(cfg.quic.max_datagram_size, 1350);
     }

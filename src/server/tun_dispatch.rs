@@ -14,6 +14,7 @@ use crate::address_pool::PoolError;
 use crate::capsule::{AssignedAddress, CapsuleFrame, IpAddress};
 use crate::client_identity::ClientIdentity;
 use crate::config::ServerConfig;
+use crate::icmp::GatewayAddresses;
 use crate::ip_packet;
 use crate::policy::TargetPolicy;
 use crate::routing::{Http2TunRoute, RouteTarget, RoutingSnapshot, TunnelOwner};
@@ -292,13 +293,13 @@ pub(super) fn connect_ip_capability(config: &ServerConfig, tun_available: bool) 
         })
 }
 
-/// Create the TUN device if the IP proxy is enabled.
-pub(super) fn build_tun(config: &ServerConfig) -> anyhow::Result<Option<TunManager>> {
-    if !config.ip_proxy.enabled {
-        return Ok(None);
-    }
+type PoolGatewayPair = (
+    (Option<std::net::Ipv4Addr>, u8),
+    (Option<std::net::Ipv6Addr>, u8),
+);
 
-    let (v4_gw, v4_prefix) = if !config.ip_proxy.ipv4_pool.is_empty() {
+fn parse_pool_gateways(config: &ServerConfig) -> anyhow::Result<PoolGatewayPair> {
+    let v4 = if !config.ip_proxy.ipv4_pool.is_empty() {
         let net: ipnet::Ipv4Net = config
             .ip_proxy
             .ipv4_pool
@@ -310,7 +311,7 @@ pub(super) fn build_tun(config: &ServerConfig) -> anyhow::Result<Option<TunManag
         (None, 0)
     };
 
-    let (v6_gw, v6_prefix) = if !config.ip_proxy.ipv6_pool.is_empty() {
+    let v6 = if !config.ip_proxy.ipv6_pool.is_empty() {
         let net: ipnet::Ipv6Net = config
             .ip_proxy
             .ipv6_pool
@@ -321,6 +322,26 @@ pub(super) fn build_tun(config: &ServerConfig) -> anyhow::Result<Option<TunManag
     } else {
         (None, 0)
     };
+
+    Ok((v4, v6))
+}
+
+/// Compute the configured TUN gateway addresses used as ICMP PTB sources.
+pub(super) fn compute_tun_gateways(config: &ServerConfig) -> anyhow::Result<GatewayAddresses> {
+    if !config.ip_proxy.enabled {
+        return Ok(GatewayAddresses::default());
+    }
+    let ((ipv4, _), (ipv6, _)) = parse_pool_gateways(config)?;
+    Ok(GatewayAddresses { ipv4, ipv6 })
+}
+
+/// Create the TUN device if the IP proxy is enabled.
+pub(super) fn build_tun(config: &ServerConfig) -> anyhow::Result<Option<TunManager>> {
+    if !config.ip_proxy.enabled {
+        return Ok(None);
+    }
+
+    let ((v4_gw, v4_prefix), (v6_gw, v6_prefix)) = parse_pool_gateways(config)?;
 
     finish_tun_setup(
         config.ip_proxy.require_tun,

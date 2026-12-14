@@ -724,3 +724,433 @@ async fn scoped_connect_ip_enforces_target_protocol_and_ingress_over_tun() {
     driver.abort();
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_ip_oversized_egress_returns_rate_limited_icmp_ptb_on_both_capsule_modes() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn make_v4_udp(src: Ipv4Addr, dst: Ipv4Addr, df: bool, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x42u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&(if df { 0x4000u16 } else { 0 }).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn make_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x24u8; total_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    let files = TestFiles::new();
+    let mut config = http2_config(&files);
+    config.ip_proxy.enabled = true;
+    config.observability.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    let v4_net: ipnet::Ipv4Net = config.ip_proxy.ipv4_pool.parse().unwrap();
+    let v6_net: ipnet::Ipv6Net = config.ip_proxy.ipv6_pool.parse().unwrap();
+    let gw_v4 = Ipv4Addr::from(u32::from(v4_net.network()) | 1);
+    let gw_v6 = Ipv6Addr::from(u128::from(v6_net.network()) | 1);
+
+    let mut server = Server::bind(config).await.unwrap();
+    let addr = server.listen_addrs()[0];
+    let metrics_addr = server.observability_addr().unwrap();
+    let server_task = tokio::spawn(async move { server.run().await.unwrap() });
+    let (mut client, driver) = connect_h2(addr).await;
+
+    for context_free in [false, true] {
+        let request = if context_free {
+            legacy_h2_connect_ip_request()
+        } else {
+            ip_request("/.well-known/masque/ip/*/*/", "connect-ip")
+        };
+        let (response, mut request_body) = client.send_request(request, false).unwrap();
+        let (setup, mut response_body) = read_connect_ip_setup(response.await.unwrap()).await;
+        let CapsuleFrame::AddressAssign(assigned) = &setup[0] else {
+            panic!("expected ADDRESS_ASSIGN");
+        };
+        let client_v4 = assigned
+            .iter()
+            .find_map(|entry| match entry.ip {
+                IpAddress::V4(ip) => Some(ip),
+                IpAddress::V6(_) => None,
+            })
+            .unwrap();
+        let client_v6 = assigned
+            .iter()
+            .find_map(|entry| match entry.ip {
+                IpAddress::V6(ip) => Some(ip),
+                IpAddress::V4(_) => None,
+            })
+            .unwrap();
+
+        let encode_packet = |packet: &[u8]| {
+            let mut wire = Vec::new();
+            let mut payload = Vec::new();
+            if !context_free {
+                payload.push(0);
+            }
+            payload.extend_from_slice(packet);
+            encoder::encode(&CapsuleFrame::Datagram(payload), &mut wire);
+            Bytes::from(wire)
+        };
+
+        let remote_v4 = Ipv4Addr::new(198, 51, 100, 10);
+        let remote_v6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+
+        // Negative oversized cases must never emit PTB or count as valid oversized traffic:
+        // spoofed source, policy-denied destination, IPv4 DF=0, ICMPv4 error, ICMPv6 error.
+        let mut icmp4_err = vec![0u8; 1300];
+        icmp4_err[0] = 3;
+        let mut icmp4_err_pkt = make_v4_udp(client_v4, remote_v4, true, 1320);
+        icmp4_err_pkt[9] = 1;
+        icmp4_err_pkt[20..].copy_from_slice(&icmp4_err);
+
+        let mut icmp6_err_pkt = make_v6_udp(client_v6, remote_v6, 1320);
+        icmp6_err_pkt[6] = 58;
+        icmp6_err_pkt[40] = 2;
+
+        for bad in [
+            make_v4_udp(Ipv4Addr::new(198, 51, 100, 99), remote_v4, true, 1320),
+            make_v4_udp(client_v4, Ipv4Addr::new(127, 0, 0, 1), true, 1320),
+            make_v6_udp(client_v6, "::1".parse().unwrap(), 1320),
+            make_v4_udp(client_v4, remote_v4, false, 1320),
+            icmp4_err_pkt,
+            icmp6_err_pkt,
+        ] {
+            request_body.send_data(encode_packet(&bad), false).unwrap();
+        }
+
+        // Send 1 valid IPv4 (DF=1), 1 valid IPv6, and 10 more valid IPv4 (DF=1) packets
+        // -> burst token bucket caps replies at 8.
+        let valid_v4 = make_v4_udp(client_v4, remote_v4, true, 1320);
+        let valid_v6 = make_v6_udp(client_v6, remote_v6, 1320);
+        request_body
+            .send_data(encode_packet(&valid_v4), false)
+            .unwrap();
+        request_body
+            .send_data(encode_packet(&valid_v6), false)
+            .unwrap();
+        for _ in 0..10 {
+            request_body
+                .send_data(encode_packet(&valid_v4), false)
+                .unwrap();
+        }
+
+        let mut decoder = CapsuleDecoder::new();
+        let mut ptbs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let timeout = if ptbs.len() >= 8 {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_secs(2)
+            };
+            let Ok(Some(Ok(chunk))) = tokio::time::timeout(timeout, response_body.data()).await
+            else {
+                break;
+            };
+            response_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .unwrap();
+            for frame in decoder.decode(&chunk).unwrap() {
+                if let CapsuleFrame::Datagram(raw) = frame {
+                    let pkt = if context_free {
+                        raw.as_slice()
+                    } else if raw.first() == Some(&0) {
+                        &raw[1..]
+                    } else {
+                        continue;
+                    };
+                    ptbs.push(pkt.to_vec());
+                }
+            }
+        }
+        assert_eq!(ptbs.len(), 8, "context_free={context_free}");
+
+        let ptb4 = ptbs
+            .iter()
+            .find(|p| (p[0] >> 4) == 4)
+            .expect("missing ICMPv4 Frag Needed");
+        assert_eq!(masque::icmp::internet_checksum(&[&ptb4[..20]]), 0);
+        assert_eq!(masque::icmp::internet_checksum(&[&ptb4[20..]]), 0);
+        assert_eq!(ptb4[20], masque::icmp::ICMPV4_TYPE_DEST_UNREACHABLE);
+        assert_eq!(ptb4[21], masque::icmp::ICMPV4_CODE_FRAG_NEEDED);
+        assert_eq!(u16::from_be_bytes([ptb4[26], ptb4[27]]), 1280);
+        let emb4 = masque::ip_packet::parse_icmp_error_embedded(ptb4).unwrap();
+        assert_eq!(emb4.info.src, IpAddr::V4(client_v4));
+        assert_eq!(emb4.info.dst, IpAddr::V4(remote_v4));
+        assert_eq!(ptb4[12..16], gw_v4.octets());
+
+        let ptb6 = ptbs
+            .iter()
+            .find(|p| (p[0] >> 4) == 6)
+            .expect("missing ICMPv6 PTB");
+        let upper_len = ((ptb6.len() - 40) as u32).to_be_bytes();
+        assert_eq!(
+            masque::icmp::internet_checksum(&[
+                &ptb6[8..40],
+                &upper_len,
+                &[0, 0, 0, 58],
+                &ptb6[40..]
+            ]),
+            0
+        );
+        assert_eq!(ptb6[40], masque::icmp::ICMPV6_TYPE_PACKET_TOO_BIG);
+        assert_eq!(
+            u32::from_be_bytes([ptb6[44], ptb6[45], ptb6[46], ptb6[47]]),
+            1280
+        );
+        let emb6 = masque::ip_packet::parse_icmp_error_embedded(ptb6).unwrap();
+        assert_eq!(emb6.info.src, IpAddr::V6(client_v6));
+        assert_eq!(emb6.info.dst, IpAddr::V6(remote_v6));
+        assert_eq!(ptb6[8..24], gw_v6.octets());
+
+        request_body.send_reset(h2::Reason::CANCEL);
+    }
+
+    let rendered = support::scrape_metrics(metrics_addr);
+    assert!(
+        rendered.contains("reason=\"ip_tun_oversize\"} 30\n"),
+        "expected 30 counted valid oversized egress packets:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("masque_ip_icmp_ptb_sent_total")
+            && rendered.contains("direction=\"to_client\"} 16\n"),
+        "expected 16 PTBs sent across both capsule modes:\n{rendered}"
+    );
+
+    driver.abort();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_ip_final_oversized_frame_with_end_stream_delivers_ptb_before_response_fin() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn make_v4_udp(src: Ipv4Addr, dst: Ipv4Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x42u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn make_v6_udp(src: Ipv6Addr, dst: Ipv6Addr, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0x24u8; total_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((total_len - 40) as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    let files = TestFiles::new();
+    let mut config = http2_config(&files);
+    config.ip_proxy.enabled = true;
+    config.ip_proxy.tun_mtu = 1280;
+    config.http2.max_datagram_size = 65_527;
+    config.observability.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    let gw_v4: Ipv4Addr = {
+        let net: ipnet::Ipv4Net = config.ip_proxy.ipv4_pool.parse().unwrap();
+        Ipv4Addr::from(u32::from(net.network()) | 1)
+    };
+    let gw_v6: Ipv6Addr = {
+        let net: ipnet::Ipv6Net = config.ip_proxy.ipv6_pool.parse().unwrap();
+        Ipv6Addr::from(u128::from(net.network()) | 1)
+    };
+    let mut server = Server::bind(config).await.unwrap();
+    let addr = server.listen_addrs()[0];
+    let metrics_addr = server.observability_addr().unwrap();
+    let server_task = tokio::spawn(async move { server.run().await.unwrap() });
+    let (mut client, driver) = connect_h2(addr).await;
+
+    for (protocol, context_free) in [("connect-ip", false), ("cf-connect-ip", true)] {
+        let req = if context_free {
+            legacy_h2_connect_ip_request()
+        } else {
+            ip_request("/.well-known/masque/ip/*/*/", protocol)
+        };
+        let (response, mut request_body) = client.send_request(req, false).unwrap();
+        let (frames, mut response_body) = read_connect_ip_setup(response.await.unwrap()).await;
+        let CapsuleFrame::AddressAssign(assigned) = &frames[0] else {
+            panic!("expected ADDRESS_ASSIGN");
+        };
+        let client_v4 = assigned
+            .iter()
+            .find_map(|entry| match entry.ip {
+                IpAddress::V4(ip) => Some(ip),
+                IpAddress::V6(_) => None,
+            })
+            .unwrap();
+
+        let encode_packet = |pkt: &[u8]| -> Bytes {
+            let mut out = Vec::new();
+            let payload = if context_free {
+                pkt.to_vec()
+            } else {
+                [&[0u8][..], pkt].concat()
+            };
+            encoder::encode(&CapsuleFrame::Datagram(payload), &mut out);
+            Bytes::from(out)
+        };
+
+        // Case A: Single final DATA frame with END_STREAM = true carries an
+        // oversized IPv4 packet; response must deliver PTB before FIN.
+        let oversized_v4 = make_v4_udp(client_v4, Ipv4Addr::new(198, 51, 100, 30), 1350);
+        request_body
+            .send_data(encode_packet(&oversized_v4), true)
+            .unwrap();
+
+        let mut decoder = CapsuleDecoder::new();
+        let mut ptbs = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), response_body.data())
+                .await
+                .expect("timed out waiting for FIN after PTB")
+            {
+                Some(Ok(chunk)) => {
+                    response_body
+                        .flow_control()
+                        .release_capacity(chunk.len())
+                        .unwrap();
+                    for frame in decoder.decode(&chunk).unwrap() {
+                        if let CapsuleFrame::Datagram(raw) = frame {
+                            let pkt = if context_free {
+                                raw.as_slice()
+                            } else if raw.first() == Some(&0) {
+                                &raw[1..]
+                            } else {
+                                continue;
+                            };
+                            ptbs.push(pkt.to_vec());
+                        }
+                    }
+                }
+                Some(Err(err)) => panic!("unexpected H2 stream error on END_STREAM PTB: {err}"),
+                None => break,
+            }
+        }
+        assert_eq!(ptbs.len(), 1, "expected PTB before response END_STREAM");
+        assert_eq!(ptbs[0][12..16], gw_v4.octets());
+        assert_eq!(u16::from_be_bytes([ptbs[0][26], ptbs[0][27]]), 1280);
+        assert_eq!(masque::icmp::internet_checksum(&[&ptbs[0][..20]]), 0);
+        assert_eq!(masque::icmp::internet_checksum(&[&ptbs[0][20..]]), 0);
+
+        // Case B: Final DATA frame with END_STREAM = true carries BOTH an
+        // oversized IPv6 packet and an ADDRESS_REQUEST control capsule; BOTH
+        // replies must arrive before response END_STREAM.
+        let req2 = if context_free {
+            legacy_h2_connect_ip_request()
+        } else {
+            ip_request("/.well-known/masque/ip/*/*/", protocol)
+        };
+        let (response2, mut request_body2) = client.send_request(req2, false).unwrap();
+        let (frames2, mut response_body2) = read_connect_ip_setup(response2.await.unwrap()).await;
+        let CapsuleFrame::AddressAssign(assigned2) = &frames2[0] else {
+            panic!("expected ADDRESS_ASSIGN");
+        };
+        let client2_v6 = assigned2
+            .iter()
+            .find_map(|entry| match entry.ip {
+                IpAddress::V6(ip) => Some(ip),
+                IpAddress::V4(_) => None,
+            })
+            .unwrap();
+
+        let mut combined = encode_packet(&make_v6_udp(
+            client2_v6,
+            "2001:db8::30".parse().unwrap(),
+            1350,
+        ))
+        .to_vec();
+        encoder::encode(
+            &CapsuleFrame::AddressRequest(vec![masque::capsule::AssignedAddress {
+                request_id: 77,
+                ip: IpAddress::V6(Ipv6Addr::UNSPECIFIED),
+                prefix_len: 128,
+            }]),
+            &mut combined,
+        );
+        request_body2
+            .send_data(Bytes::from(combined), true)
+            .unwrap();
+
+        let mut decoder2 = CapsuleDecoder::new();
+        let mut saw_address_reply = false;
+        let mut v6_ptbs = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), response_body2.data())
+                .await
+                .expect("timed out waiting for response FIN")
+            {
+                Some(Ok(chunk)) => {
+                    response_body2
+                        .flow_control()
+                        .release_capacity(chunk.len())
+                        .unwrap();
+                    for frame in decoder2.decode(&chunk).unwrap() {
+                        match frame {
+                            CapsuleFrame::AddressAssign(_) => saw_address_reply = true,
+                            CapsuleFrame::Datagram(raw) => {
+                                let pkt = if context_free {
+                                    raw.as_slice()
+                                } else if raw.first() == Some(&0) {
+                                    &raw[1..]
+                                } else {
+                                    continue;
+                                };
+                                v6_ptbs.push(pkt.to_vec());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Err(err)) => panic!("unexpected H2 error on mixed final frame: {err}"),
+                None => break,
+            }
+        }
+        assert!(
+            saw_address_reply,
+            "ADDRESS_ASSIGN missing on mixed final frame"
+        );
+        assert_eq!(v6_ptbs.len(), 1, "IPv6 PTB missing on mixed final frame");
+        assert_eq!(v6_ptbs[0][8..24], gw_v6.octets());
+        assert_eq!(
+            u32::from_be_bytes([
+                v6_ptbs[0][44],
+                v6_ptbs[0][45],
+                v6_ptbs[0][46],
+                v6_ptbs[0][47]
+            ]),
+            1280
+        );
+        let emb6 = masque::ip_packet::parse_icmp_error_embedded(&v6_ptbs[0]).unwrap();
+        assert_eq!(emb6.info.src, IpAddr::V6(client2_v6));
+    }
+
+    let rendered = support::scrape_metrics(metrics_addr);
+    assert!(
+        rendered.contains("direction=\"to_client\"} 4\n"),
+        "expected 4 final-frame PTBs:\n{rendered}"
+    );
+
+    driver.abort();
+    server_task.abort();
+}

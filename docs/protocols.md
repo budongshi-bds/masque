@@ -128,6 +128,45 @@ IPv6 extension headers and failing closed on non-initial IPv6 fragments when
 unauthenticated requests receive an empty `404`, without exposing URI validation
 results.
 
+When a valid, policy-permitted, and in-scope CONNECT-IP packet exceeds the
+outgoing TUN MTU or the peer's negotiated HTTP/2 or native QUIC `DATAGRAM` payload
+ceiling (`dgram_max_writable_len` minus framing), it is dropped without tearing
+down the tunnel and—subject to RFC 791/1812/4443 eligibility (IPv4 `DF=1` and
+Next-Hop MTU `>= 68`, IPv6 Next-Hop MTU `>= 1280`, non-fragmented initial
+packet, non-error ICMP types and exclusion of ICMPv6 Redirect type 137 per RFC
+4443 §2.4(e.2)) and a per-tunnel per-direction burst-capped token bucket—the
+server returns an ICMPv4 Fragmentation Needed (`Type 3, Code 4`) or ICMPv6
+Packet Too Big (`Type 2, Code 0`) packet to the originating endpoint. Forward
+client-bound PTBs originate from the TUN gateway address; reverse TUN-bound PTBs
+originate from the validated leased client address (`orig_dst`) so Linux delivers
+them under default `accept_local = 0` and strict `rp_filter` without host sysctl
+changes or `CAP_NET_RAW`. For native HTTP/3 `DATAGRAM` tunnels carrying IPv6, if
+effective inner IP MTU is below `1280` bytes on setup, migration, PMTU updates,
+or forwarding (RFC 9484 §7.2): while `quic.discover_pmtu = true`, DPLPMTUD probing
+or migration revalidation is still in progress (`pmtu()` unset), and the
+negotiated ceiling permits >= `1280` bytes, effective inner MTU is clamped by the
+active path's validated `PathStats::pmtu` (so unvalidated in-flight probe
+candidates never admit an IPv6 tunnel prematurely), newly migrated server paths
+lacking native QUIC PMTUD state perform an independent bounded `>= 1280`-byte
+unreliable `DATAGRAM` probe (reserved Context ID `0x21`) before admitting or
+retaining IPv6 tunnels (conservatively capping both inner forwarding and outer
+QUIC UDP packet serialization — across single-packet and coalesced
+multi-`DATAGRAM` sends as well as `BufferTooShort` fallbacks — at the verified
+`1280`-byte inner size and verified outer probe wire size with ICMP PTB feedback
+for larger packets, while keeping ordinary sends on unverified/failed migrated
+paths within QUIC's 1200-byte baseline). The baseline also applies when
+quiche can send a validation packet on a new path, including after the peer
+has proved reachability but before it has proved the minimum MTU. Only a probe
+at the front of the DATAGRAM queue can request extra space. Ordinary STREAM
+and control data are drained at the baseline first.
+
+Setup waits without holding address leases, and live tunnels remain open
+for up to 5 seconds. If the ceiling is
+below `1280`, confirmed PMTU or migrated-path verification fails/converges below
+`1280`, or the 5-second deadline expires, the server aborts the affected request
+stream with `H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels
+intact.
+
 The configured `cf-connect-ip` compatibility dialect retains its deployed URI
 behavior. See [URI template configuration](configuration.md#connect-ip) for the
 supported template forms and the compatibility boundary.

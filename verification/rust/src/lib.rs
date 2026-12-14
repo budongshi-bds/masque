@@ -21,6 +21,10 @@ mod account;
 mod admission;
 #[cfg(feature = "concurrency")]
 #[allow(dead_code)]
+#[path = "../../../src/tunnel/ip_mtu.rs"]
+mod ip_mtu;
+#[cfg(feature = "concurrency")]
+#[allow(dead_code)]
 #[path = "../../../src/routing.rs"]
 mod routing;
 #[cfg(feature = "concurrency")]

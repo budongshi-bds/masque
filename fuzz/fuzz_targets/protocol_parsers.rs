@@ -3,6 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use masque_wire::capsule::{decoder::CapsuleDecoder, encoder};
 use masque_wire::dns;
+use masque_wire::icmp;
 use masque_wire::ip_packet;
 
 fuzz_target!(|data: &[u8]| {
@@ -19,12 +20,20 @@ fuzz_target!(|data: &[u8]| {
     if ip_packet::parse_and_check_egress(data).is_ok() {
         assert!(parsed.is_ok());
     }
+    let gateways = icmp::GatewayAddresses {
+        ipv4: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        ipv6: Some(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+    };
+    if let Ok(ptb) = icmp::build_packet_too_big(data, 1280, 1280, gateways) {
+        assert!(ptb.len() <= 1280);
+        assert!(ip_packet::parse(&ptb).is_ok());
+        assert!(icmp::build_packet_too_big(&ptb, 68, 1280, gateways).is_err());
+        assert!(icmp::build_packet_too_big(&ptb, 1280, 1280, gateways).is_err());
+    }
 
     // Exercise the incremental state machine across different split points,
     // not only the one-shot parser path.
-    let chunk_size = data
-        .first()
-        .map_or(1, |byte| usize::from(*byte % 32) + 1);
+    let chunk_size = data.first().map_or(1, |byte| usize::from(*byte % 32) + 1);
     let mut capsules = CapsuleDecoder::with_max_capsule_size(64 * 1024);
     let mut wire = Vec::new();
     let mut roundtrip = CapsuleDecoder::with_max_capsule_size(64 * 1024);
@@ -41,13 +50,17 @@ fuzz_target!(|data: &[u8]| {
 
     let mut datagrams = masque_wire::capsule::datagram::DatagramCapsules::new(64 * 1024);
     for chunk in data.chunks(chunk_size) {
-        if datagrams.decode(chunk).is_err() { break; }
+        if datagrams.decode(chunk).is_err() {
+            break;
+        }
     }
 
     let mut ip = masque_wire::capsule::ip::IpCapsules::new(64 * 1024);
     let mut requests = masque_wire::capsule::ip::AddressRequests::default();
     for chunk in data.chunks(chunk_size) {
-        let Ok(frames) = ip.decode(chunk) else { break; };
+        let Ok(frames) = ip.decode(chunk) else {
+            break;
+        };
         for frame in frames {
             if let masque_wire::capsule::CapsuleFrame::AddressRequest(addresses) = frame {
                 let _ = requests.respond(&addresses, &[]);
@@ -64,10 +77,7 @@ fuzz_target!(|data: &[u8]| {
             text,
             "/.well-known/masque/udp/{target_host}/{target_port}/",
         );
-        let _ = masque_wire::uri::parse_ip_path(
-            text,
-            "/.well-known/masque/ip/{target}/{ipproto}/",
-        );
+        let _ = masque_wire::uri::parse_ip_path(text, "/.well-known/masque/ip/{target}/{ipproto}/");
         let _ = masque_wire::uri::parse_ip_path(text, "/vpn{?target,ipproto}");
         let _ = masque_wire::uri::validate_ip_template(text);
         // An operator-provided template and a client-provided URI are separate

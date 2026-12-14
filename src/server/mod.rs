@@ -41,7 +41,8 @@ use self::reload::{ConfigReload, config_reload_settings};
 use self::request::{PendingAuth, PendingConnectSetups};
 use self::shard::Shard;
 use self::tun_dispatch::{
-    ForwardedTunBatch, PendingTunBatch, build_tun, connect_ip_capability, run_tun_dispatcher,
+    ForwardedTunBatch, PendingTunBatch, build_tun, compute_tun_gateways, connect_ip_capability,
+    run_tun_dispatcher,
 };
 use self::udp_response::UdpResponse;
 pub use self::validation::validate_config;
@@ -442,6 +443,7 @@ impl Server {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let config = Arc::new(config);
+        let tun_gateways = compute_tun_gateways(&config)?;
         let tun = build_tun(&config)?;
         let connect_ip_available = connect_ip_capability(&config, tun.is_some());
         let metrics = Arc::new(
@@ -548,6 +550,7 @@ impl Server {
                 config.server.max_pending_auth_per_ip,
             ),
             account_tunnels: crate::account::AccountTunnelLimiter::new(),
+            tun_gateways,
             tun,
             dedicated_tun_dispatcher,
             tun_readers_active: AtomicUsize::new(0),
@@ -1224,6 +1227,8 @@ struct Shared {
     auth_source_admissions: SourceAdmissionLimiter,
     /// Process-wide concurrent tunnel limiters keyed by authenticated account.
     account_tunnels: crate::account::AccountTunnelLimiter,
+    /// Configured TUN gateway addresses used as ICMP PTB sources.
+    tun_gateways: crate::icmp::GatewayAddresses,
     /// Shared TUN device for CONNECT-IP tunnels (None if IP proxy disabled).
     tun: Option<TunManager>,
     /// True when a dedicated Tokio task reads `tun` instead of shard 0 inline

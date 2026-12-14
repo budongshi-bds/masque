@@ -35,6 +35,10 @@ mod ip_uri;
 #[path = "http2_connect/ip_fragments.rs"]
 mod ip_fragments;
 
+#[cfg(target_os = "linux")]
+#[path = "http2_connect/ip_ptb.rs"]
+mod ip_ptb;
+
 #[path = "http2_connect/timeouts.rs"]
 mod timeouts;
 

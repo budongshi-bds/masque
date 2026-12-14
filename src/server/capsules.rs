@@ -22,6 +22,7 @@ const MAX_CONNECTION_SEND_PACKETS: usize = 256;
 const MAX_RECEIVED_PACKETS: usize = 64;
 const MAX_RECEIVED_BYTES: usize = 256 * 1024;
 pub(super) const MAX_UDP_PAYLOAD: usize = 65_527;
+const MAX_IP_CAPSULE_DECODE_PAYLOAD: usize = 64 * 1024;
 
 enum StreamDecoder {
     Datagram(DatagramCapsules),
@@ -57,7 +58,8 @@ pub(crate) struct CapsuleStream {
     send: VecDeque<Vec<u8>>,
     offset: usize,
     bytes: usize,
-    max_payload: usize,
+    pub(super) max_payload: usize,
+    max_decode_payload: usize,
     finished_at: Option<Instant>,
     // Keep the original shared budget charged until the first body read can
     // distinguish an open request from an unread body followed by FIN.
@@ -73,9 +75,11 @@ impl CapsuleStream {
     }
 
     pub(super) fn new_ip(max_payload: usize) -> Self {
+        let max_decode_payload = MAX_IP_CAPSULE_DECODE_PAYLOAD.max(max_payload);
         Self {
-            decoder: StreamDecoder::Ip(IpCapsules::new(max_payload + 8)),
+            decoder: StreamDecoder::Ip(IpCapsules::new(max_decode_payload + 8)),
             address_requests: Some(AddressRequests::default()),
+            max_decode_payload,
             ..Self::new(max_payload)
         }
     }
@@ -97,6 +101,7 @@ impl CapsuleStream {
             offset: 0,
             bytes: 0,
             max_payload,
+            max_decode_payload: max_payload,
             finished_at: None,
             early_udp_datagrams: None,
         }
@@ -319,7 +324,7 @@ impl Shard {
                 let mut control_frames = Vec::new();
                 {
                     let stream = client.capsule_streams.get_mut(&stream_id).unwrap();
-                    let max_payload = stream.max_payload;
+                    let max_decode_payload = stream.max_decode_payload;
                     let received_capsules = &mut client.received_capsules;
                     let received_capsule_bytes = &mut client.received_capsule_bytes;
                     let metrics = &self.metrics;
@@ -334,10 +339,10 @@ impl Shard {
                                 if context != 0 {
                                     return Ok(());
                                 }
-                                if payload.len() - context_len > max_payload {
+                                if payload.len() - context_len > max_decode_payload {
                                     return Err(DecodeError::TooLarge {
                                         length: (payload.len() - context_len) as u64,
-                                        max: max_payload,
+                                        max: max_decode_payload,
                                     });
                                 }
                                 if received_capsules.len() >= MAX_RECEIVED_PACKETS
@@ -683,6 +688,43 @@ mod tests {
         assert!(!client.queue_datagram_capsule(16, &[]));
         client.remove_capsule_stream(0);
         assert!(client.queue_datagram_capsule(16, &[]));
+    }
+
+    #[test]
+    fn ip_capsule_stream_separates_forwarding_mtu_from_decode_safety_cap() {
+        let mut stream = CapsuleStream::new_ip(1280);
+        assert_eq!(stream.max_payload, 1280);
+        assert_eq!(stream.max_decode_payload, MAX_IP_CAPSULE_DECODE_PAYLOAD);
+
+        let mut encoded = Vec::new();
+        let mut oversize_for_mtu = vec![0u8; 1351];
+        oversize_for_mtu[0] = 0; // Context ID 0
+        crate::capsule::encoder::encode(&CapsuleFrame::Datagram(oversize_for_mtu), &mut encoded);
+
+        let mut payloads = Vec::new();
+        stream
+            .decoder
+            .decode_with(
+                &encoded,
+                |payload| {
+                    payloads.push(payload.len());
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("1350-byte IP payload must decode cleanly at 1280 tun_mtu");
+        assert_eq!(payloads, [1351]);
+
+        let mut too_large = Vec::new();
+        let mut over_cap = vec![0u8; MAX_IP_CAPSULE_DECODE_PAYLOAD + 10];
+        over_cap[0] = 0;
+        crate::capsule::encoder::encode(&CapsuleFrame::Datagram(over_cap), &mut too_large);
+        assert!(matches!(
+            stream
+                .decoder
+                .decode_with(&too_large, |_| Ok(()), |_| Ok(())),
+            Err(DecodeError::TooLarge { .. })
+        ));
     }
 }
 

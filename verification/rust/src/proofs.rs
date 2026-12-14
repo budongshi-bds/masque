@@ -6,6 +6,9 @@ mod account_rules;
 
 #[path = "../../../src/policy/intervals.rs"]
 mod intervals;
+#[allow(dead_code)]
+#[path = "../../../src/tunnel/ip_mtu.rs"]
+mod ip_mtu;
 
 macro_rules! interval_proof {
     ($name:ident, $address:ty) => {
@@ -1634,4 +1637,557 @@ fn account_shared_cap_consistency() {
             assert_eq!(quota_release_step(next_a), active);
         }
     }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn connect_ip_mtu_and_ptb_limiter() {
+    use ip_mtu::{
+        H2IpDrainState, IPV6_MIN_TUNNEL_MTU, MAX_PMTUD_MAX_PROBES, MIN_PMTUD_MAX_PROBES,
+        effective_h3_ip_mtu, ptb_limiter_step, should_abort_h3_ipv6_tunnel,
+        should_revalidate_pmtu_on_migration, validate_pmtud_max_probes,
+    };
+
+    let probes: u8 = kani::any();
+    assert_eq!(
+        validate_pmtud_max_probes(probes),
+        (MIN_PMTUD_MAX_PROBES..=MAX_PMTUD_MAX_PROBES).contains(&probes)
+    );
+
+    let discover_pmtu: bool = kani::any();
+    let rebound: bool = kani::any();
+    assert_eq!(
+        should_revalidate_pmtu_on_migration(discover_pmtu, rebound),
+        discover_pmtu && rebound
+    );
+
+    let writable: Option<usize> = kani::any();
+    let hdr_len: usize = kani::any();
+    match (writable, effective_h3_ip_mtu(writable, hdr_len)) {
+        (None, None) => {}
+        (Some(w), Some(m)) => assert_eq!(m, w.saturating_sub(hdr_len)),
+        _ => panic!("effective_h3_ip_mtu diverged from Option::map"),
+    }
+
+    let native_datagrams: bool = kani::any();
+    let has_ipv6: bool = kani::any();
+    let effective_mtu: Option<usize> = kani::any();
+    assert_eq!(
+        should_abort_h3_ipv6_tunnel(native_datagrams, has_ipv6, effective_mtu),
+        native_datagrams && has_ipv6 && effective_mtu.is_none_or(|mtu| mtu < IPV6_MIN_TUNNEL_MTU)
+    );
+
+    let close_control_first: bool = kani::any();
+    let mut drain = H2IpDrainState::new();
+    assert!(!drain.is_finished() && drain.accepts_tun_returns());
+    if close_control_first {
+        drain.close_control();
+        assert!(!drain.is_finished());
+        assert!(!drain.accepts_tun_returns());
+        drain.close_ptb();
+    } else {
+        drain.close_ptb();
+        assert!(!drain.is_finished());
+        assert!(drain.accepts_tun_returns());
+        drain.close_control();
+    }
+    assert!(drain.is_finished() && !drain.accepts_tun_returns());
+
+    let tokens: u32 = kani::any();
+    let carry: u64 = kani::any();
+    let elapsed: u64 = kani::any();
+    let burst: u32 = kani::any();
+    let interval: u64 = kani::any();
+    kani::assume(burst <= 8);
+    let (allowed, next_tokens, next_carry) =
+        ptb_limiter_step(tokens, carry, elapsed, burst, interval);
+    assert!(next_tokens <= burst);
+    if burst == 0 {
+        assert!(!allowed);
+        assert_eq!(next_tokens, 0);
+        assert_eq!(next_carry, 0);
+    } else if interval > 0 {
+        assert!(next_carry < interval);
+    } else {
+        assert!(allowed);
+        assert_eq!(next_tokens, burst - 1);
+        assert_eq!(next_carry, 0);
+    }
+
+    // Over `burst + 1` zero-elapsed calls at most `burst` succeed.
+    if burst > 0 && interval > 0 {
+        let mut cur_tokens = burst;
+        let mut cur_carry = 0u64;
+        let mut admitted = 0u32;
+        for _ in 0..=burst {
+            let (ok, nt, nc) = ptb_limiter_step(cur_tokens, cur_carry, 0, burst, interval);
+            cur_tokens = nt;
+            cur_carry = nc;
+            if ok {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, burst);
+
+        // One refill interval recovers liveness from zero tokens.
+        let (recovered, _, _) = ptb_limiter_step(0, 0, interval, burst, interval);
+        assert!(recovered);
+    }
+}
+
+#[kani::proof]
+fn connect_ip_ipv6_pmtud_state_machine() {
+    use ip_mtu::{
+        IPV6_MIN_TUNNEL_MTU, Ipv6MtuStatus, MIGRATED_PROBE_CONFIRM_FLOOR_MS,
+        MIGRATED_PROBE_RECHECK_US, MIN_QUIC_DGRAM_FRAME_OVERHEAD, MIN_QUIC_PACKET_OVERHEAD,
+        MigratedProbeEvalInput, MigratedProbeOutcome, PathMtuValidation, QUIC_DGRAM_FRAME_OVERHEAD,
+        QUIC_MIN_UDP_PAYLOAD_SIZE, advance_probe_recheck_deadline_us, classify_h3_ipv6_mtu,
+        effective_quic_write_caps, evaluate_migrated_probe_step, front_probe_cap,
+        max_dgram_payload_for_outer_udp_cap, max_probable_h3_ip_mtu,
+        migrated_ordinary_outer_udp_cap, migrated_probe_loss_window_ms,
+        migrated_send_outer_udp_cap, validated_forwarding_h3_ip_mtu, validated_h3_ip_mtu,
+    };
+
+    let local_max: usize = kani::any();
+    let has_peer_udp: bool = kani::any();
+    let peer_udp_raw: u64 = kani::any();
+    let peer_udp = has_peer_udp.then_some(peer_udp_raw);
+    let has_peer_frame: bool = kani::any();
+    let peer_frame_raw: u64 = kani::any();
+    let peer_frame = has_peer_frame.then_some(peer_frame_raw);
+    let hdr_len: usize = kani::any();
+
+    let ceiling = max_probable_h3_ip_mtu(local_max, peer_udp, peer_frame, hdr_len);
+    match (peer_frame, ceiling) {
+        (None, None) => {}
+        (Some(frame), Some(c)) => {
+            let udp_cap = match peer_udp {
+                Some(pu) => local_max.min(pu as usize),
+                None => local_max,
+            };
+            let max_expected = udp_cap
+                .saturating_sub(MIN_QUIC_PACKET_OVERHEAD)
+                .min(frame as usize)
+                .saturating_sub(MIN_QUIC_DGRAM_FRAME_OVERHEAD)
+                .saturating_sub(hdr_len);
+            assert_eq!(c, max_expected);
+            assert!(c <= local_max);
+            assert!(c <= frame as usize);
+        }
+        _ => panic!("max_probable_h3_ip_mtu Some/None mismatch with peer_max_datagram_frame_size"),
+    }
+
+    let native_datagrams: bool = kani::any();
+    let has_writable: bool = kani::any();
+    let writable_raw: usize = kani::any();
+    let dgram_writable = has_writable.then_some(writable_raw);
+    let has_active_pmtu: bool = kani::any();
+    let active_pmtu_raw: usize = kani::any();
+    let active_path_pmtu = has_active_pmtu.then_some(active_pmtu_raw);
+    let dcid_len: usize = kani::any();
+    let has_ipv6: bool = kani::any();
+    let pmtu_confirmed: bool = kani::any();
+    let probe_deadline_expired: bool = kani::any();
+
+    let verified_inner_mtu: usize = kani::any();
+    let verified_outer_mtu: usize = kani::any();
+    let validation_tag: u8 = kani::any();
+    kani::assume(validation_tag <= 4);
+    let path_validation = match validation_tag {
+        0 => PathMtuValidation::DiscoveryDisabled,
+        1 => PathMtuValidation::NativePmtud {
+            confirmed: pmtu_confirmed,
+        },
+        2 => PathMtuValidation::MigratedUnverified,
+        3 => PathMtuValidation::MigratedVerified {
+            verified_inner_mtu,
+            verified_outer_mtu,
+        },
+        _ => PathMtuValidation::MigratedFailed,
+    };
+
+    let effective_mtu = validated_h3_ip_mtu(dgram_writable, active_path_pmtu, dcid_len, hdr_len);
+    let path_overhead = MIN_QUIC_PACKET_OVERHEAD
+        .saturating_add(dcid_len)
+        .saturating_add(QUIC_DGRAM_FRAME_OVERHEAD)
+        .saturating_add(hdr_len);
+    match (dgram_writable, active_path_pmtu, effective_mtu) {
+        (None, _, None) | (_, None, None) => {}
+        (Some(writable), Some(path_pmtu), Some(mtu)) => {
+            let writable_inner = writable.saturating_sub(hdr_len);
+            let path_inner = path_pmtu.saturating_sub(path_overhead);
+            assert_eq!(mtu, writable_inner.min(path_inner));
+            assert!(mtu <= writable_inner);
+            assert!(mtu <= path_inner);
+        }
+        _ => panic!("validated_h3_ip_mtu Some/None mismatch"),
+    }
+
+    let status = classify_h3_ipv6_mtu(
+        native_datagrams,
+        has_ipv6,
+        effective_mtu,
+        path_validation,
+        ceiling,
+        probe_deadline_expired,
+    );
+    let forwarding_mtu = validated_forwarding_h3_ip_mtu(
+        dgram_writable,
+        active_path_pmtu,
+        dcid_len,
+        hdr_len,
+        path_validation,
+    );
+
+    // Migrated forwarding MTU upper-bound invariant:
+    // forwarding MTU never exceeds validated candidate MTU, never exceeds the
+    // independently verified inner size on MigratedVerified, and remains bounded
+    // to QUIC's 1200-byte baseline while unverified or failed.
+    match (effective_mtu, forwarding_mtu) {
+        (None, None) => {}
+        (Some(eff), Some(fwd)) => {
+            assert!(fwd <= eff);
+        }
+        _ => panic!("validated_forwarding_h3_ip_mtu Some/None mismatch"),
+    }
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => {
+            assert_eq!(forwarding_mtu, effective_mtu);
+        }
+        PathMtuValidation::MigratedVerified {
+            verified_inner_mtu,
+            verified_outer_mtu,
+        } => {
+            let outer_inner = max_dgram_payload_for_outer_udp_cap(verified_outer_mtu, dcid_len)
+                .saturating_sub(hdr_len);
+            assert!(
+                forwarding_mtu.is_none_or(|fwd| fwd <= verified_inner_mtu && fwd <= outer_inner)
+            );
+            assert!(
+                forwarding_mtu.is_none_or(|fwd| fwd.saturating_add(path_overhead)
+                    <= verified_outer_mtu
+                    || verified_outer_mtu < path_overhead)
+            );
+        }
+        PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+            let baseline_cap = QUIC_MIN_UDP_PAYLOAD_SIZE.saturating_sub(path_overhead);
+            assert!(forwarding_mtu.is_none_or(|fwd| fwd <= baseline_cap));
+        }
+    }
+
+    // Outer UDP serialization cap invariant across both primary write_cap and BufferTooShort fallback_cap:
+    // ordinary packets on migrated paths cannot coalesce past verified_outer_mtu (or 1200 B when
+    // unverified/failed), while only a probe at the head of the queue may use additional space.
+    let max_packet_size: usize = kani::any();
+    let listener_max_datagram_size: usize = kani::any();
+    let hard_max_datagram_size: usize = kani::any();
+    let has_queued_probe: bool = kani::any();
+    let queued_probe_outer_len_raw: usize = kani::any();
+    let sent: usize = kani::any();
+    let target: usize = kani::any();
+    let queued_probe_outer_len = if has_queued_probe {
+        front_probe_cap(target, sent, queued_probe_outer_len_raw)
+    } else {
+        None
+    };
+    if has_queued_probe && sent.checked_add(1) == Some(target) {
+        assert_eq!(queued_probe_outer_len, Some(queued_probe_outer_len_raw));
+    } else {
+        assert_eq!(queued_probe_outer_len, None);
+    }
+    let caps = effective_quic_write_caps(
+        max_packet_size,
+        listener_max_datagram_size,
+        hard_max_datagram_size,
+        path_validation,
+        queued_probe_outer_len,
+    );
+    let uncapped_write_cap = max_packet_size
+        .max(listener_max_datagram_size)
+        .min(hard_max_datagram_size);
+    assert!(caps.write_cap <= uncapped_write_cap);
+    assert!(caps.fallback_cap <= hard_max_datagram_size);
+    assert!(caps.write_cap <= caps.fallback_cap);
+
+    let ordinary_outer_cap = migrated_ordinary_outer_udp_cap(path_validation);
+    let send_outer_cap = migrated_send_outer_udp_cap(path_validation, queued_probe_outer_len);
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled | PathMtuValidation::NativePmtud { .. } => {
+            assert_eq!(ordinary_outer_cap, None);
+            assert_eq!(send_outer_cap, None);
+            assert_eq!(caps.write_cap, uncapped_write_cap);
+            assert_eq!(caps.fallback_cap, hard_max_datagram_size);
+        }
+        PathMtuValidation::MigratedVerified {
+            verified_outer_mtu, ..
+        } => {
+            assert_eq!(ordinary_outer_cap, Some(verified_outer_mtu));
+            if let Some(probe_outer) = queued_probe_outer_len {
+                let bound = verified_outer_mtu.max(probe_outer);
+                assert_eq!(send_outer_cap, Some(bound));
+                assert!(caps.write_cap <= bound);
+                assert!(caps.fallback_cap <= bound);
+                assert_eq!(caps.write_cap, uncapped_write_cap.min(bound));
+                assert_eq!(caps.fallback_cap, hard_max_datagram_size.min(bound));
+            } else {
+                assert_eq!(send_outer_cap, Some(verified_outer_mtu));
+                assert!(caps.write_cap <= verified_outer_mtu);
+                assert!(caps.fallback_cap <= verified_outer_mtu);
+            }
+        }
+        PathMtuValidation::MigratedUnverified | PathMtuValidation::MigratedFailed => {
+            assert_eq!(ordinary_outer_cap, Some(QUIC_MIN_UDP_PAYLOAD_SIZE));
+            if let Some(probe_outer) = queued_probe_outer_len {
+                let bound = QUIC_MIN_UDP_PAYLOAD_SIZE.max(probe_outer);
+                assert_eq!(send_outer_cap, Some(bound));
+                assert_eq!(caps.write_cap, uncapped_write_cap.min(bound));
+                assert_eq!(caps.fallback_cap, hard_max_datagram_size.min(bound));
+            } else {
+                assert_eq!(send_outer_cap, Some(QUIC_MIN_UDP_PAYLOAD_SIZE));
+                assert!(caps.write_cap <= QUIC_MIN_UDP_PAYLOAD_SIZE);
+                assert!(caps.fallback_cap <= QUIC_MIN_UDP_PAYLOAD_SIZE);
+            }
+        }
+    }
+
+    if !native_datagrams || !has_ipv6 {
+        assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+    } else {
+        let ceiling_ok = ceiling.is_some_and(|c| c >= IPV6_MIN_TUNNEL_MTU);
+        let effective_ok = effective_mtu.is_some_and(|m| m >= IPV6_MIN_TUNNEL_MTU);
+
+        // Anti-candidate-inflation invariant: an active path below 1280 (or unknown)
+        // or peer DATAGRAM framing below 1280 can NEVER reach ConfirmedSufficient.
+        if active_path_pmtu.is_none_or(|p| p.saturating_sub(path_overhead) < IPV6_MIN_TUNNEL_MTU)
+            || dgram_writable.is_none_or(|w| w.saturating_sub(hdr_len) < IPV6_MIN_TUNNEL_MTU)
+        {
+            assert_ne!(status, Ipv6MtuStatus::ConfirmedSufficient);
+        }
+
+        match path_validation {
+            PathMtuValidation::DiscoveryDisabled => {
+                if effective_ok {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+                } else {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+                }
+            }
+            PathMtuValidation::NativePmtud { confirmed } => {
+                if effective_ok {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+                } else if !confirmed && !probe_deadline_expired && ceiling_ok {
+                    assert_eq!(status, Ipv6MtuStatus::Probing);
+
+                    // Valid transitions out of NativePmtud::Probing:
+                    let raised_writable: usize = kani::any();
+                    let raised_path_pmtu: usize = kani::any();
+                    kani::assume(raised_writable.saturating_sub(hdr_len) >= IPV6_MIN_TUNNEL_MTU);
+                    kani::assume(
+                        raised_path_pmtu.saturating_sub(path_overhead) >= IPV6_MIN_TUNNEL_MTU,
+                    );
+                    let raised_effective = validated_h3_ip_mtu(
+                        Some(raised_writable),
+                        Some(raised_path_pmtu),
+                        dcid_len,
+                        hdr_len,
+                    );
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            raised_effective,
+                            PathMtuValidation::NativePmtud { confirmed: true },
+                            ceiling,
+                            false,
+                        ),
+                        Ipv6MtuStatus::ConfirmedSufficient
+                    );
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            effective_mtu,
+                            PathMtuValidation::NativePmtud { confirmed: true },
+                            ceiling,
+                            false,
+                        ),
+                        Ipv6MtuStatus::ConfirmedInsufficient
+                    );
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            effective_mtu,
+                            PathMtuValidation::NativePmtud { confirmed: false },
+                            ceiling,
+                            true,
+                        ),
+                        Ipv6MtuStatus::ConfirmedInsufficient
+                    );
+                } else {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+                }
+            }
+            PathMtuValidation::MigratedUnverified => {
+                // Key invariant: an unverified migrated path lacking native Pmtud
+                // NEVER reaches ConfirmedSufficient regardless of recovery.max_datagram_size()
+                // or dgram_max_writable_len().
+                assert_ne!(status, Ipv6MtuStatus::ConfirmedSufficient);
+                if !probe_deadline_expired && effective_ok && ceiling_ok {
+                    assert_eq!(status, Ipv6MtuStatus::Probing);
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            effective_mtu,
+                            PathMtuValidation::MigratedVerified {
+                                verified_inner_mtu: IPV6_MIN_TUNNEL_MTU,
+                                verified_outer_mtu: 1326,
+                            },
+                            ceiling,
+                            false,
+                        ),
+                        Ipv6MtuStatus::ConfirmedSufficient
+                    );
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            effective_mtu,
+                            PathMtuValidation::MigratedFailed,
+                            ceiling,
+                            false,
+                        ),
+                        Ipv6MtuStatus::ConfirmedInsufficient
+                    );
+                    assert_eq!(
+                        classify_h3_ipv6_mtu(
+                            true,
+                            true,
+                            effective_mtu,
+                            PathMtuValidation::MigratedUnverified,
+                            ceiling,
+                            true,
+                        ),
+                        Ipv6MtuStatus::ConfirmedInsufficient
+                    );
+                } else {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+                }
+            }
+            PathMtuValidation::MigratedVerified {
+                verified_inner_mtu,
+                verified_outer_mtu,
+            } => {
+                if effective_ok
+                    && verified_inner_mtu >= IPV6_MIN_TUNNEL_MTU
+                    && verified_outer_mtu >= IPV6_MIN_TUNNEL_MTU
+                {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedSufficient);
+                } else {
+                    assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+                }
+            }
+            PathMtuValidation::MigratedFailed => {
+                assert_eq!(status, Ipv6MtuStatus::ConfirmedInsufficient);
+            }
+        }
+    }
+
+    // Verify pure migrated-path probe evaluation state machine and loss window calculation.
+    let eval_input = MigratedProbeEvalInput {
+        attempts: kani::any(),
+        max_probes: kani::any(),
+        probe_wire_len: kani::any(),
+        in_flight_before_ub: kani::any(),
+        sent_after: kani::any(),
+        acked_since_before: kani::any(),
+        acked_since_send: kani::any(),
+        dgram_lost_increased: kani::any(),
+        path_lost_bytes_delta: kani::any(),
+        spurious_lost_increased: kani::any(),
+        pto_fired: kani::any(),
+        loss_window_elapsed: kani::any(),
+        quic_timeout_due: kani::any(),
+        probe_deadline_expired: kani::any(),
+    };
+    let outcome = evaluate_migrated_probe_step(eval_input);
+    let lost_detected = eval_input.dgram_lost_increased
+        || (eval_input.probe_wire_len > 0
+            && eval_input.path_lost_bytes_delta >= eval_input.probe_wire_len);
+    if lost_detected {
+        if !eval_input.probe_deadline_expired && eval_input.attempts < eval_input.max_probes {
+            assert_eq!(outcome, MigratedProbeOutcome::ProbeLost);
+        } else {
+            assert_eq!(outcome, MigratedProbeOutcome::Failed);
+        }
+    }
+    if eval_input.probe_wire_len == 0 || eval_input.spurious_lost_increased {
+        assert_ne!(outcome, MigratedProbeOutcome::Verified);
+    }
+    if outcome == MigratedProbeOutcome::Verified {
+        assert!(!lost_detected);
+        assert!(!eval_input.spurious_lost_increased);
+        assert!(eval_input.probe_wire_len > 0);
+        let fast_path = eval_input.acked_since_before >= eval_input.probe_wire_len
+            && eval_input.acked_since_before
+                > eval_input
+                    .in_flight_before_ub
+                    .saturating_add(eval_input.sent_after);
+        let slow_path = eval_input.loss_window_elapsed
+            && !eval_input.quic_timeout_due
+            && !eval_input.pto_fired
+            && eval_input.acked_since_send >= eval_input.probe_wire_len;
+        assert!(fast_path || slow_path);
+    }
+    if eval_input.probe_deadline_expired {
+        assert_ne!(outcome, MigratedProbeOutcome::Pending);
+        assert_ne!(outcome, MigratedProbeOutcome::ProbeLost);
+    }
+    if eval_input.loss_window_elapsed && !eval_input.quic_timeout_due {
+        assert_ne!(outcome, MigratedProbeOutcome::Pending);
+    }
+
+    let rtt_ms: u64 = kani::any();
+    let max_rtt_ms: u64 = kani::any();
+    let rttvar_ms: u64 = kani::any();
+    let max_ack_delay_ms: u64 = kani::any();
+    let window_ms = migrated_probe_loss_window_ms(rtt_ms, max_rtt_ms, rttvar_ms, max_ack_delay_ms);
+    let expected_rttvar = rttvar_ms.saturating_mul(4).max(1);
+    let expected_pto = rtt_ms
+        .saturating_add(expected_rttvar)
+        .saturating_add(max_ack_delay_ms);
+    let expected_loss = rtt_ms.max(max_rtt_ms).saturating_mul(2).max(1);
+    assert!(window_ms >= MIGRATED_PROBE_CONFIRM_FLOOR_MS);
+    assert!(window_ms >= expected_pto);
+    assert!(window_ms >= expected_loss);
+
+    // Verify timer progress invariant: while before hard_deadline_us, advancing
+    // recheck deadline always yields Some(t) strictly > now_us and <= hard_deadline_us.
+    let now_us: u64 = kani::any();
+    let next_recheck_us: u64 = kani::any();
+    let hard_deadline_us: u64 = kani::any();
+    let recheck_interval_us: u64 = kani::any();
+    let advanced = advance_probe_recheck_deadline_us(
+        now_us,
+        next_recheck_us,
+        hard_deadline_us,
+        recheck_interval_us,
+    );
+    if now_us >= hard_deadline_us {
+        assert_eq!(advanced, None);
+    } else {
+        let Some(next) = advanced else {
+            panic!("unexpired probe timer must remain armed");
+        };
+        assert!(next > now_us);
+        assert!(next <= hard_deadline_us);
+    }
+    let default_advanced = advance_probe_recheck_deadline_us(
+        now_us,
+        next_recheck_us,
+        hard_deadline_us,
+        MIGRATED_PROBE_RECHECK_US,
+    );
+    assert_eq!(default_advanced.is_some(), now_us < hard_deadline_us);
 }

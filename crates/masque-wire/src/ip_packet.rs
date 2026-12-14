@@ -209,7 +209,7 @@ fn safe_v4_options(packet: &[u8], header_len: usize) -> bool {
     true
 }
 
-fn resolve_v6_extensions(packet: &[u8]) -> Result<(Option<u8>, usize), ParseError> {
+pub(crate) fn resolve_v6_extensions(packet: &[u8]) -> Result<(Option<u8>, usize), ParseError> {
     let mut next = packet[6];
     let mut offset = 40;
     loop {

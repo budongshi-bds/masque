@@ -198,3 +198,96 @@ pub fn account_tunnel_quota_shared_account_id_concurrency(cap: usize) {
         drop((drained, g0, g1));
     });
 }
+
+pub fn h2_ip_fin_drains_accepted_ptb_before_close(close_control_first: bool) {
+    use crate::ip_mtu::H2IpDrainState;
+    use loom::sync::Mutex;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct H2Queues {
+        control: VecDeque<u8>,
+        control_closed: bool,
+        ptb: VecDeque<u8>,
+        ptb_closed: bool,
+        tun_returns: VecDeque<u8>,
+        response_fin: bool,
+        sent_control: usize,
+        sent_ptb: usize,
+    }
+
+    explore(move || {
+        let state = Arc::new(Mutex::new(H2Queues::default()));
+        let producer = Arc::clone(&state);
+        let prod_thread = loom::thread::spawn(move || {
+            {
+                let mut q = producer.lock().unwrap();
+                q.control.push_back(1);
+                q.ptb.push_back(2);
+                q.ptb.push_back(3);
+            }
+            if close_control_first {
+                producer.lock().unwrap().control_closed = true;
+                loom::thread::yield_now();
+                producer.lock().unwrap().ptb_closed = true;
+            } else {
+                producer.lock().unwrap().ptb_closed = true;
+                loom::thread::yield_now();
+                producer.lock().unwrap().control_closed = true;
+            }
+        });
+
+        let tun = Arc::clone(&state);
+        let tun_thread = loom::thread::spawn(move || {
+            let mut q = tun.lock().unwrap();
+            if !q.control_closed {
+                q.tun_returns.push_back(9);
+            }
+        });
+
+        let mut drain = H2IpDrainState::new();
+        loop {
+            if drain.is_finished() {
+                state.lock().unwrap().response_fin = true;
+                break;
+            }
+            let mut q = state.lock().unwrap();
+            if drain.control_open {
+                if let Some(_frame) = q.control.pop_front() {
+                    q.sent_control += 1;
+                    continue;
+                }
+                if q.control_closed {
+                    drain.close_control();
+                    continue;
+                }
+            }
+            if drain.ptb_open {
+                if let Some(_frame) = q.ptb.pop_front() {
+                    q.sent_ptb += 1;
+                    continue;
+                }
+                if q.ptb_closed {
+                    drain.close_ptb();
+                    continue;
+                }
+            }
+            if drain.accepts_tun_returns()
+                && let Some(_pkt) = q.tun_returns.pop_front()
+            {
+                continue;
+            }
+            drop(q);
+            loom::thread::yield_now();
+        }
+
+        prod_thread.join().unwrap();
+        tun_thread.join().unwrap();
+        let final_state = state.lock().unwrap();
+        assert!(final_state.response_fin);
+        assert_eq!(final_state.sent_control, 1);
+        assert_eq!(final_state.sent_ptb, 2);
+        assert!(final_state.control.is_empty());
+        assert!(final_state.ptb.is_empty());
+    });
+}

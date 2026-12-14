@@ -11,6 +11,7 @@ use crate::account::AccountTunnelGuard;
 use crate::auth::BasicAccount;
 use crate::datagram::DatagramHeader;
 use crate::policy::TargetPolicy;
+use crate::tunnel::ip_mtu::PacketTooBigLimiter;
 use crate::tunnel::ip_scope::ConnectIpScope;
 
 /// State for a single CONNECT-IP tunnel.
@@ -29,6 +30,9 @@ pub struct IpTunnel {
     pub header: DatagramHeader,
     pub(crate) basic_account: Option<Arc<BasicAccount>>,
     pub(crate) account_guard: Option<AccountTunnelGuard>,
+    pub(crate) egress_ptb_limiter: PacketTooBigLimiter,
+    pub(crate) ingress_ptb_limiter: PacketTooBigLimiter,
+    pub(crate) ipv6_mtu_probe_started: Option<Instant>,
 }
 
 impl IpTunnel {
@@ -49,12 +53,13 @@ impl IpTunnel {
 
     /// Create a scoped CONNECT-IP tunnel with its effective destination policy.
     pub fn new_with_policy(stream_id: u64, scope: ConnectIpScope, ip_policy: TargetPolicy) -> Self {
+        let now = Instant::now();
         Self {
             stream_id,
             assigned_addrs: Vec::new(),
             scope,
             ip_policy,
-            last_activity: Instant::now(),
+            last_activity: now,
             // Stream IDs come from quiche's request streams, which are always
             // client-initiated bidi; fall back to stream 0's framing rather
             // than panicking if that ever changes.
@@ -62,6 +67,9 @@ impl IpTunnel {
                 .unwrap_or_else(|_| DatagramHeader::new(0).unwrap()),
             basic_account: None,
             account_guard: None,
+            egress_ptb_limiter: PacketTooBigLimiter::new(now),
+            ingress_ptb_limiter: PacketTooBigLimiter::new(now),
+            ipv6_mtu_probe_started: None,
         }
     }
 

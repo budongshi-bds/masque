@@ -660,10 +660,29 @@ impl ListenerMetrics {
                 &*shard.dropped_udp_target_oversize
             }),
             ("tun_queue", |shard| &*shard.dropped_tun_queue),
+            ("ip_tunnel_oversize", |shard| {
+                &*shard.dropped_ip_tunnel_oversize
+            }),
+            ("ip_tun_oversize", |shard| &*shard.dropped_ip_tun_oversize),
         ] {
             writeln!(
                 out,
                 "masque_packets_dropped_total{{{label},reason=\"{reason}\"}} {}",
+                self.sum(field)
+            )
+            .unwrap();
+        }
+        for (direction, field) in [
+            (
+                "to_client",
+                (|shard: &ShardMetrics| &*shard.ip_icmp_ptb_to_client)
+                    as fn(&ShardMetrics) -> &AtomicU64,
+            ),
+            ("to_tun", |shard| &*shard.ip_icmp_ptb_to_tun),
+        ] {
+            writeln!(
+                out,
+                "masque_ip_icmp_ptb_sent_total{{{label},direction=\"{direction}\"}} {}",
                 self.sum(field)
             )
             .unwrap();
@@ -763,6 +782,10 @@ define_shard_metrics! {
         dropped_shard_queue,
         dropped_tun_queue,
         dropped_udp_target_oversize,
+        dropped_ip_tunnel_oversize,
+        dropped_ip_tun_oversize,
+        ip_icmp_ptb_to_client,
+        ip_icmp_ptb_to_tun,
     ],
 }
 
@@ -1032,6 +1055,34 @@ impl ShardMetrics {
             return;
         }
         self.dropped_tun_queue.fetch_add(packets as u64, RELAXED);
+    }
+
+    pub(crate) fn record_ip_tunnel_oversize(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.dropped_ip_tunnel_oversize
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_ip_tun_oversize(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.dropped_ip_tun_oversize
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_icmp_ptb_to_client(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.ip_icmp_ptb_to_client
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn record_icmp_ptb_to_tun(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.ip_icmp_ptb_to_tun.fetch_add(packets as u64, RELAXED);
+        }
     }
 
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -1333,6 +1384,11 @@ const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
         "Packets dropped due to queue capacity or datagram size limits.",
         "counter"
     ),
+    (
+        "masque_ip_icmp_ptb_sent_total",
+        "ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big errors emitted for oversized CONNECT-IP traffic.",
+        "counter"
+    ),
 ];
 
 fn escape_label(value: &str) -> String {
@@ -1395,6 +1451,10 @@ mod tests {
         listener.record_udp_target_oversize(3);
         listener.record_udp_target_send_oversize(7);
         listener.record_udp_quic_oversize(5);
+        listener.record_ip_tunnel_oversize(4);
+        listener.record_ip_tun_oversize(6);
+        listener.record_icmp_ptb_to_client(2);
+        listener.record_icmp_ptb_to_tun(1);
         listener.record_tcp_relay_batch(4, 256 * 1024);
         listener.update_tunnels([0, 0, 0], [1, 2, 1]);
         listener.record_auth_success();
@@ -1468,6 +1528,18 @@ mod tests {
         ));
         assert!(rendered.contains(
             "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"udp_quic_datagram_oversize\"} 5"
+        ));
+        assert!(rendered.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"ip_tunnel_oversize\"} 4"
+        ));
+        assert!(rendered.contains(
+            "masque_packets_dropped_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",reason=\"ip_tun_oversize\"} 6"
+        ));
+        assert!(rendered.contains(
+            "masque_ip_icmp_ptb_sent_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",direction=\"to_client\"} 2"
+        ));
+        assert!(rendered.contains(
+            "masque_ip_icmp_ptb_sent_total{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",direction=\"to_tun\"} 1"
         ));
         assert!(rendered.contains(
             "masque_tunnels_active{listener=\"127.0.0.1:8449\",transport=\"http3\",auth=\"basic\",protocol=\"udp\"} 2"
