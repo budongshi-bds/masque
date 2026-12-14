@@ -611,6 +611,7 @@ impl Shard {
             self.dirty.take_into(&mut serviced);
 
             if !shutting_down {
+                self.retry_error_responses(&serviced);
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
                 self.retry_udp_connect_responses(&serviced);
@@ -1308,6 +1309,7 @@ impl Shard {
             self.dirty.take_into(&mut serviced);
 
             if !shutting_down {
+                self.retry_error_responses(&serviced);
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
                 self.retry_udp_connect_responses_uring(&serviced, uring);

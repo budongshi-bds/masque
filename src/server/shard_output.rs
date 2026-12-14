@@ -64,6 +64,26 @@ impl Shard {
         pending_errors.send(h3, quic, stream_id, status);
     }
 
+    /// Retry blocked HTTP/3 error responses before bulk TCP response bodies
+    /// consume freshly arrived `MAX_DATA` connection flow-control credit.
+    pub(super) fn retry_error_responses(&mut self, dirty: &[u64]) {
+        for index in dirty {
+            let Some(client) = self.connections.get_mut(index) else {
+                continue;
+            };
+            if client.pending_error_responses.is_empty()
+                || client.quic.local_error().is_some()
+                || client.quic.is_draining()
+                || client.quic.is_closed()
+            {
+                continue;
+            }
+            if let Some(h3) = client.h3.as_mut() {
+                client.pending_error_responses.retry(h3, &mut client.quic);
+            }
+        }
+    }
+
     /// Drive the connections with work pending: handle timers, flush outgoing
     /// packets, and queue each one's next wakeup.
     pub(super) async fn drive_connections(
