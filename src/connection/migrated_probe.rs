@@ -1,0 +1,466 @@
+// Independent QUIC DATAGRAM probe tracker for server-created migrated paths.
+//
+// In quiche 0.30.1, only the initial path created during handshake attaches a
+// `Pmtud` state machine; replacement paths created via `create_path_on_server`
+// leave `pmtud == None` and report `recovery.max_datagram_size()` as
+// `PathStats::pmtu`. Before an unverified migrated path may admit or keep an
+// IPv6 CONNECT-IP tunnel under RFC 9484 §7.2, this tracker sends a bounded
+// unreliable >= 1280-byte QUIC DATAGRAM carrying a reserved odd Context ID so
+// its delivery or loss is established independently of Path 0.
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use crate::connection::ServerQuic;
+use crate::tunnel::ip_mtu::{
+    IPV6_MIN_TUNNEL_MTU, MIGRATED_PROBE_CONTEXT_ID, MigratedProbeEvalInput, MigratedProbeOutcome,
+    PathMtuValidation, evaluate_migrated_probe_step, migrated_probe_loss_window_ms,
+};
+
+pub(crate) type PathTuple = (SocketAddr, SocketAddr);
+
+const QUEUED_PROBE_RECHECK_DELAY: Duration = Duration::from_millis(25);
+const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MigratedValidationState {
+    Unverified,
+    Verified,
+    Failed,
+}
+
+impl MigratedValidationState {
+    #[inline]
+    pub(crate) const fn into_path_validation(self) -> PathMtuValidation {
+        match self {
+            Self::Unverified => PathMtuValidation::MigratedUnverified,
+            Self::Verified => PathMtuValidation::MigratedVerified,
+            Self::Failed => PathMtuValidation::MigratedFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbePreSendSnapshot {
+    conn_sent_bytes: u64,
+    conn_acked_bytes: u64,
+    conn_lost_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    None,
+    Unverified {
+        path: PathTuple,
+    },
+    Queued {
+        path: PathTuple,
+        stream_id: u64,
+        attempts: u8,
+        started_at: Instant,
+        queued_at: Instant,
+        target_dgram_sent: usize,
+        probe_payload_len: usize,
+    },
+    InFlight {
+        path: PathTuple,
+        stream_id: u64,
+        attempts: u8,
+        started_at: Instant,
+        sent_at: Instant,
+        loss_window: Duration,
+        probe_wire_len: u64,
+        sent_bytes_before: u64,
+        sent_bytes_with_probe: u64,
+        acked_bytes_before: u64,
+        acked_bytes_at_send: u64,
+        lost_bytes_before: u64,
+        spurious_lost_at_send: usize,
+        dgram_lost_at_send: usize,
+        path_lost_bytes_at_send: u64,
+        pto_count_at_send: usize,
+    },
+    Verified {
+        path: PathTuple,
+    },
+    Failed {
+        path: PathTuple,
+    },
+}
+
+/// Per-connection verification state for non-initial active QUIC paths.
+#[derive(Debug, Default)]
+pub(crate) struct MigratedPathProbe {
+    state: State,
+}
+
+#[inline]
+pub(crate) fn active_path_tuple(quic: &ServerQuic) -> Option<PathTuple> {
+    quic.path_stats()
+        .find(|p| p.active)
+        .map(|p| (p.local_addr, p.peer_addr))
+}
+
+/// Encode an RFC 9297/9484 HTTP Datagram payload carrying `MIGRATED_PROBE_CONTEXT_ID`
+/// and `IPV6_MIN_TUNNEL_MTU` (1280) zero bytes for `stream_id`.
+///
+/// The resulting QUIC DATAGRAM wire size equals that of a minimum 1280-byte
+/// inner IPv6 CONNECT-IP packet while unknown Context ID `0x21` is ignored by
+/// compliant clients without affecting tunnel data.
+pub(crate) fn build_migrated_ipv6_mtu_probe(stream_id: u64) -> Option<Vec<u8>> {
+    if !stream_id.is_multiple_of(4) {
+        return None;
+    }
+    let qsid = stream_id / 4;
+    if qsid > masque_wire::datagram::MAX_QUARTER_STREAM_ID {
+        return None;
+    }
+    let qsid_len = masque_wire::varint::encoded_len(qsid).ok()?;
+    let ctx_len = masque_wire::varint::encoded_len(MIGRATED_PROBE_CONTEXT_ID).ok()?;
+    let mut payload = Vec::with_capacity(qsid_len + ctx_len + IPV6_MIN_TUNNEL_MTU);
+    masque_wire::varint::encode_to_vec(qsid, &mut payload).ok()?;
+    masque_wire::varint::encode_to_vec(MIGRATED_PROBE_CONTEXT_ID, &mut payload).ok()?;
+    payload.resize(payload.len() + IPV6_MIN_TUNNEL_MTU, 0);
+    Some(payload)
+}
+
+fn duration_ms_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl MigratedPathProbe {
+    fn tracked_path(&self) -> Option<PathTuple> {
+        match self.state {
+            State::None => None,
+            State::Unverified { path }
+            | State::Queued { path, .. }
+            | State::InFlight { path, .. }
+            | State::Verified { path }
+            | State::Failed { path } => Some(path),
+        }
+    }
+
+    pub(crate) fn sync_active_path(
+        &mut self,
+        initial_path: Option<PathTuple>,
+        active_path: Option<PathTuple>,
+    ) {
+        if active_path.is_none() || active_path == initial_path {
+            self.state = State::None;
+            return;
+        }
+        let Some(active) = active_path else {
+            return;
+        };
+        if self.tracked_path() != Some(active) {
+            self.state = State::Unverified { path: active };
+        }
+    }
+
+    pub(crate) fn validation_for(&self, active_path: Option<PathTuple>) -> MigratedValidationState {
+        match self.state {
+            State::Verified { path } if Some(path) == active_path => {
+                MigratedValidationState::Verified
+            }
+            State::Failed { path } if Some(path) == active_path => MigratedValidationState::Failed,
+            _ => MigratedValidationState::Unverified,
+        }
+    }
+
+    pub(crate) fn is_queued(&self) -> bool {
+        matches!(self.state, State::Queued { .. })
+    }
+
+    pub(crate) fn is_active_probe(&self) -> bool {
+        matches!(self.state, State::Queued { .. } | State::InFlight { .. })
+    }
+
+    pub(crate) fn next_deadline(&self, probe_timeout: Duration) -> Option<Instant> {
+        match self.state {
+            State::Queued {
+                started_at,
+                queued_at,
+                ..
+            } => Some((queued_at + QUEUED_PROBE_RECHECK_DELAY).min(started_at + probe_timeout)),
+            State::InFlight {
+                started_at,
+                sent_at,
+                loss_window,
+                ..
+            } => Some((sent_at + loss_window).min(started_at + probe_timeout)),
+            State::None
+            | State::Unverified { .. }
+            | State::Verified { .. }
+            | State::Failed { .. } => None,
+        }
+    }
+
+    pub(crate) fn ensure_probe_started(
+        &mut self,
+        quic: &mut ServerQuic,
+        initial_path: Option<PathTuple>,
+        stream_id: u64,
+        max_probes: u8,
+        now: Instant,
+    ) -> MigratedValidationState {
+        let active_path = active_path_tuple(quic);
+        self.sync_active_path(initial_path, active_path);
+        if let State::Unverified { path } = self.state {
+            self.queue_attempt(quic, path, stream_id, 0, now, max_probes, now);
+        }
+        self.validation_for(active_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_attempt(
+        &mut self,
+        quic: &mut ServerQuic,
+        path: PathTuple,
+        stream_id: u64,
+        attempts: u8,
+        started_at: Instant,
+        max_probes: u8,
+        now: Instant,
+    ) {
+        if attempts >= max_probes {
+            self.state = State::Failed { path };
+            return;
+        }
+        let Some(probe) = build_migrated_ipv6_mtu_probe(stream_id) else {
+            self.state = State::Failed { path };
+            return;
+        };
+        let Some(active_stats) = quic
+            .path_stats()
+            .find(|p| p.active && (p.local_addr, p.peer_addr) == path)
+        else {
+            self.state = State::Unverified { path };
+            return;
+        };
+        match quic.dgram_send(&probe) {
+            Ok(()) => {
+                let target_dgram_sent = active_stats
+                    .dgram_sent
+                    .saturating_add(quic.dgram_send_queue_len());
+                self.state = State::Queued {
+                    path,
+                    stream_id,
+                    attempts: attempts.saturating_add(1),
+                    started_at,
+                    queued_at: now,
+                    target_dgram_sent,
+                    probe_payload_len: probe.len(),
+                };
+            }
+            Err(quiche::Error::Done) => {
+                self.state = State::Unverified { path };
+            }
+            Err(_) => {
+                self.state = State::Failed { path };
+            }
+        }
+    }
+
+    pub(crate) fn capture_send_snapshot(&self, quic: &ServerQuic) -> Option<ProbePreSendSnapshot> {
+        if !self.is_queued() {
+            return None;
+        }
+        let stats = quic.stats();
+        Some(ProbePreSendSnapshot {
+            conn_sent_bytes: stats.sent_bytes,
+            conn_acked_bytes: stats.acked_bytes,
+            conn_lost_bytes: stats.lost_bytes,
+        })
+    }
+
+    pub(crate) fn observe_wire_send(
+        &mut self,
+        quic: &mut ServerQuic,
+        pre_send: ProbePreSendSnapshot,
+        write_len: usize,
+        send_info: Option<quiche::SendInfo>,
+        now: Instant,
+    ) {
+        let State::Queued {
+            path,
+            stream_id,
+            attempts,
+            started_at,
+            target_dgram_sent,
+            probe_payload_len,
+            ..
+        } = self.state
+        else {
+            return;
+        };
+
+        let active = active_path_tuple(quic);
+        if active != Some(path) {
+            if let Some(new_path) = active {
+                self.state = State::Unverified { path: new_path };
+            } else {
+                self.state = State::None;
+            }
+            return;
+        }
+
+        let Some(p) = quic
+            .path_stats()
+            .find(|p| p.active && (p.local_addr, p.peer_addr) == path)
+        else {
+            return;
+        };
+
+        if p.dgram_sent < target_dgram_sent {
+            return;
+        }
+
+        let wire_time = send_info.map_or(now, |info| info.at.max(now));
+        let max_ack_delay_ms = quic
+            .peer_transport_params()
+            .map_or(DEFAULT_MAX_ACK_DELAY_MS, |tp| tp.max_ack_delay);
+        let loss_window_ms = migrated_probe_loss_window_ms(
+            duration_ms_u64(p.rtt),
+            duration_ms_u64(p.max_rtt.unwrap_or(p.rtt)),
+            duration_ms_u64(p.rttvar),
+            max_ack_delay_ms,
+        );
+        let probe_wire_len = u64::try_from(write_len.max(probe_payload_len)).unwrap_or(u64::MAX);
+        let post_conn = quic.stats();
+
+        self.state = State::InFlight {
+            path,
+            stream_id,
+            attempts,
+            started_at,
+            sent_at: wire_time,
+            loss_window: Duration::from_millis(loss_window_ms),
+            probe_wire_len,
+            sent_bytes_before: pre_send.conn_sent_bytes,
+            sent_bytes_with_probe: post_conn.sent_bytes,
+            acked_bytes_before: pre_send.conn_acked_bytes,
+            acked_bytes_at_send: post_conn.acked_bytes,
+            lost_bytes_before: pre_send.conn_lost_bytes,
+            spurious_lost_at_send: post_conn.spurious_lost,
+            dgram_lost_at_send: p.dgram_lost,
+            path_lost_bytes_at_send: p.lost_bytes,
+            pto_count_at_send: p.total_pto_count,
+        };
+        // Emit an immediate tiny ack-eliciting packet on the same active path
+        // so that if the >= 1280-byte probe is blackholed, the client's ACK of
+        // this follow-up packet triggers rapid RFC 9002 loss detection.
+        let _ = quic.send_ack_eliciting();
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        quic: &mut ServerQuic,
+        initial_path: Option<PathTuple>,
+        max_probes: u8,
+        probe_timeout: Duration,
+        retry_stream_id: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let active_path = active_path_tuple(quic);
+        self.sync_active_path(initial_path, active_path);
+
+        match self.state {
+            State::Queued {
+                path, started_at, ..
+            } => {
+                if now.saturating_duration_since(started_at) >= probe_timeout {
+                    self.state = State::Failed { path };
+                    return true;
+                }
+                false
+            }
+            State::InFlight {
+                path,
+                stream_id,
+                attempts,
+                started_at,
+                sent_at,
+                loss_window,
+                probe_wire_len,
+                sent_bytes_before,
+                sent_bytes_with_probe,
+                acked_bytes_before,
+                acked_bytes_at_send,
+                lost_bytes_before,
+                spurious_lost_at_send,
+                dgram_lost_at_send,
+                path_lost_bytes_at_send,
+                pto_count_at_send,
+            } => {
+                let Some(p) = quic
+                    .path_stats()
+                    .find(|p| p.active && (p.local_addr, p.peer_addr) == path)
+                else {
+                    self.state = State::Unverified { path };
+                    return false;
+                };
+                let conn_stats = quic.stats();
+                let in_flight_before_ub = sent_bytes_before
+                    .saturating_sub(acked_bytes_before)
+                    .saturating_sub(lost_bytes_before);
+                let sent_after = conn_stats.sent_bytes.saturating_sub(sent_bytes_with_probe);
+                let acked_since_before = conn_stats.acked_bytes.saturating_sub(acked_bytes_before);
+                let acked_since_send = conn_stats.acked_bytes.saturating_sub(acked_bytes_at_send);
+                let dgram_lost_increased = p.dgram_lost > dgram_lost_at_send;
+                let path_lost_bytes_delta = p.lost_bytes.saturating_sub(path_lost_bytes_at_send);
+                let spurious_lost_increased = conn_stats.spurious_lost > spurious_lost_at_send;
+                let pto_fired = p.total_pto_count > pto_count_at_send;
+                let loss_window_elapsed = now.saturating_duration_since(sent_at) >= loss_window;
+                let quic_timeout_due = quic.timeout_instant().is_some_and(|t| t <= now);
+                let probe_deadline_expired =
+                    now.saturating_duration_since(started_at) >= probe_timeout;
+
+                let outcome = evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                    attempts,
+                    max_probes,
+                    probe_wire_len,
+                    in_flight_before_ub,
+                    sent_after,
+                    acked_since_before,
+                    acked_since_send,
+                    dgram_lost_increased,
+                    path_lost_bytes_delta,
+                    spurious_lost_increased,
+                    pto_fired,
+                    loss_window_elapsed,
+                    quic_timeout_due,
+                    probe_deadline_expired,
+                });
+
+                match outcome {
+                    MigratedProbeOutcome::Pending => false,
+                    MigratedProbeOutcome::Verified => {
+                        self.state = State::Verified { path };
+                        true
+                    }
+                    MigratedProbeOutcome::Failed => {
+                        self.state = State::Failed { path };
+                        true
+                    }
+                    MigratedProbeOutcome::ProbeLost => {
+                        if let Some(sid) = retry_stream_id {
+                            self.queue_attempt(
+                                quic, path, sid, attempts, started_at, max_probes, now,
+                            );
+                            true
+                        } else {
+                            let _ = stream_id;
+                            self.state = State::Unverified { path };
+                            false
+                        }
+                    }
+                }
+            }
+            State::None
+            | State::Unverified { .. }
+            | State::Verified { .. }
+            | State::Failed { .. } => false,
+        }
+    }
+}

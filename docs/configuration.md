@@ -882,8 +882,10 @@ Important relationships:
   controls consecutive probe failures per candidate size per RFC 8899 §5.1.2,
   and an accepted `PeerMigrated` path change revalidates the active path's
   PMTU when `discover_pmtu = true` (resetting cached PMTU state on paths with
-  active PMTUD state, such as returning to a previously probed path, while
-  newly created server paths in quiche 0.30 start without per-path PMTUD state).
+  active PMTUD state, while newly created server migrated paths without native
+  PMTUD state perform an independent bounded `>= 1280`-byte QUIC `DATAGRAM`
+  verification using reserved Context ID `0x21` before admitting or retaining
+  IPv6 CONNECT-IP tunnels).
 - `quic.max_datagram_size` remains the default for every HTTP/3 listener. An
   individual listener may override it in its own block:
 

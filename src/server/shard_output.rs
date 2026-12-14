@@ -208,84 +208,101 @@ impl Shard {
                     && generated_bytes < send_quantum
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
-                    let quic = &mut client.quic;
-                    let deferred = &mut client.deferred_send;
-                    let mut handle_packet = |packet: &[u8], send_info: quiche::SendInfo| -> bool {
-                        // Serialize a bounded group ahead of its release time.
-                        // Pure TCP connections may prefetch across one horizon;
-                        // datagram/mixed connections hold at most one boundary packet.
-                        let immediate = deferred.len() == 0 && {
-                            let cached = *quantum_now.get_or_insert_with(&mut clock);
-                            crate::connection::within_pacing_horizon(
-                                cached,
-                                send_info.at,
-                                pacing_horizon,
-                            ) || {
-                                let fresh = clock();
-                                quantum_now = Some(fresh);
-                                crate::connection::within_pacing_horizon(
-                                    fresh,
-                                    send_info.at,
-                                    pacing_horizon,
-                                )
-                            }
-                        };
-                        if immediate {
-                            true
-                        } else {
-                            deferred.schedule(packet, send_info);
-                            if !allow_deferred_prefetch || !deferred.can_prefetch(pacing_horizon) {
-                                pacing_blocked = true;
-                            }
-                            false
-                        }
-                    };
-
-                    let write = match batch.try_write_in_place(
-                        write_cap,
-                        socket.udp_gso_enabled(),
-                        send_quantum,
-                        |buf| quic.send(buf),
-                        |packet, send_info| handle_packet(packet, send_info),
-                    ) {
-                        Ok((write, _accepted)) => write,
-                        Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
-                            let (write, send_info) = match quic.send(out) {
-                                Ok(v) => v,
-                                Err(quiche::Error::Done) => {
-                                    quiche_done = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    error!(%e, "quiche send error");
-                                    quic.close(false, 0x1, b"send error").ok();
-                                    deferred.discard();
-                                    quiche_done = true;
-                                    break;
+                    let probe_pre_send = client.capture_migrated_probe_send_snapshot();
+                    let mut probe_send_info: Option<quiche::SendInfo> = None;
+                    let write = {
+                        let quic = &mut client.quic;
+                        let deferred = &mut client.deferred_send;
+                        let mut handle_packet =
+                            |packet: &[u8], send_info: quiche::SendInfo| -> bool {
+                                probe_send_info = Some(send_info);
+                                // Serialize a bounded group ahead of its release time.
+                                // Pure TCP connections may prefetch across one horizon;
+                                // datagram/mixed connections hold at most one boundary packet.
+                                let immediate = deferred.len() == 0 && {
+                                    let cached = *quantum_now.get_or_insert_with(&mut clock);
+                                    crate::connection::within_pacing_horizon(
+                                        cached,
+                                        send_info.at,
+                                        pacing_horizon,
+                                    ) || {
+                                        let fresh = clock();
+                                        quantum_now = Some(fresh);
+                                        crate::connection::within_pacing_horizon(
+                                            fresh,
+                                            send_info.at,
+                                            pacing_horizon,
+                                        )
+                                    }
+                                };
+                                if immediate {
+                                    true
+                                } else {
+                                    deferred.schedule(packet, send_info);
+                                    if !allow_deferred_prefetch
+                                        || !deferred.can_prefetch(pacing_horizon)
+                                    {
+                                        pacing_blocked = true;
+                                    }
+                                    false
                                 }
                             };
-                            if handle_packet(&out[..write], send_info) {
-                                batch.push(
-                                    &out[..write],
-                                    send_info,
-                                    socket.udp_gso_enabled(),
-                                    send_quantum,
-                                );
+
+                        match batch.try_write_in_place(
+                            write_cap,
+                            socket.udp_gso_enabled(),
+                            send_quantum,
+                            |buf| quic.send(buf),
+                            |packet, send_info| handle_packet(packet, send_info),
+                        ) {
+                            Ok((write, _accepted)) => write,
+                            Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
+                                let (write, send_info) = match quic.send(out) {
+                                    Ok(v) => v,
+                                    Err(quiche::Error::Done) => {
+                                        quiche_done = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        error!(%e, "quiche send error");
+                                        quic.close(false, 0x1, b"send error").ok();
+                                        deferred.discard();
+                                        quiche_done = true;
+                                        break;
+                                    }
+                                };
+                                if handle_packet(&out[..write], send_info) {
+                                    batch.push(
+                                        &out[..write],
+                                        send_info,
+                                        socket.udp_gso_enabled(),
+                                        send_quantum,
+                                    );
+                                }
+                                write
                             }
-                            write
-                        }
-                        Err(quiche::Error::Done) => {
-                            quiche_done = true;
-                            break;
-                        }
-                        Err(e) => {
-                            error!(%e, "quiche send error");
-                            quic.close(false, 0x1, b"send error").ok();
-                            client.deferred_send.discard();
-                            quiche_done = true;
-                            break;
+                            Err(quiche::Error::Done) => {
+                                quiche_done = true;
+                                break;
+                            }
+                            Err(e) => {
+                                error!(%e, "quiche send error");
+                                quic.close(false, 0x1, b"send error").ok();
+                                deferred.discard();
+                                quiche_done = true;
+                                break;
+                            }
                         }
                     };
+                    if let Some(pre_send) = probe_pre_send {
+                        let send_now = *quantum_now.get_or_insert_with(&mut clock);
+                        client.observe_migrated_probe_send(
+                            pre_send,
+                            write,
+                            probe_send_info,
+                            send_now,
+                        );
+                    }
 
                     generated_bytes += write;
                 }
@@ -466,93 +483,110 @@ impl Shard {
                     && generated_bytes < send_quantum
                     && client.deferred_send.has_capacity(max_packet_size)
                 {
-                    let quic = &mut client.quic;
-                    let deferred = &mut client.deferred_send;
-                    let mut handle_packet = |packet: &[u8], send_info: quiche::SendInfo| -> bool {
-                        let immediate = deferred.len() == 0 && {
-                            let cached = *quantum_now.get_or_insert_with(Instant::now);
-                            crate::connection::within_pacing_horizon(
-                                cached,
-                                send_info.at,
-                                pacing_horizon,
-                            ) || {
-                                let fresh = Instant::now();
-                                quantum_now = Some(fresh);
-                                crate::connection::within_pacing_horizon(
-                                    fresh,
-                                    send_info.at,
-                                    pacing_horizon,
-                                )
-                            }
-                        };
-                        if immediate {
-                            true
-                        } else {
-                            deferred.schedule(packet, send_info);
-                            if !allow_deferred_prefetch || !deferred.can_prefetch(pacing_horizon) {
-                                pacing_blocked = true;
-                            }
-                            false
-                        }
-                    };
-
-                    let write = match uring.try_write_quic_in_place(
-                        write_cap,
-                        send_quantum,
-                        true,
-                        std_socket,
-                        metrics,
-                        |buf| quic.send(buf),
-                        |packet, send_info| handle_packet(packet, send_info),
-                    ) {
-                        Ok((write, accepted)) => {
-                            if accepted {
-                                batch_packets += 1;
-                                batch_bytes += write;
-                            }
-                            write
-                        }
-                        Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
-                            let (write, send_info) = match quic.send(out) {
-                                Ok(v) => v,
-                                Err(quiche::Error::Done) => {
-                                    quiche_done = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    error!(%e, "quiche send error");
-                                    quic.close(false, 0x1, b"send error").ok();
-                                    deferred.discard();
-                                    quiche_done = true;
-                                    break;
+                    let probe_pre_send = client.capture_migrated_probe_send_snapshot();
+                    let mut probe_send_info: Option<quiche::SendInfo> = None;
+                    let write = {
+                        let quic = &mut client.quic;
+                        let deferred = &mut client.deferred_send;
+                        let mut handle_packet =
+                            |packet: &[u8], send_info: quiche::SendInfo| -> bool {
+                                probe_send_info = Some(send_info);
+                                let immediate = deferred.len() == 0 && {
+                                    let cached = *quantum_now.get_or_insert_with(Instant::now);
+                                    crate::connection::within_pacing_horizon(
+                                        cached,
+                                        send_info.at,
+                                        pacing_horizon,
+                                    ) || {
+                                        let fresh = Instant::now();
+                                        quantum_now = Some(fresh);
+                                        crate::connection::within_pacing_horizon(
+                                            fresh,
+                                            send_info.at,
+                                            pacing_horizon,
+                                        )
+                                    }
+                                };
+                                if immediate {
+                                    true
+                                } else {
+                                    deferred.schedule(packet, send_info);
+                                    if !allow_deferred_prefetch
+                                        || !deferred.can_prefetch(pacing_horizon)
+                                    {
+                                        pacing_blocked = true;
+                                    }
+                                    false
                                 }
                             };
-                            if handle_packet(&out[..write], send_info) {
-                                uring.push_quic_packet(
-                                    &out[..write],
-                                    send_info,
-                                    send_quantum,
-                                    true,
-                                    std_socket,
-                                    metrics,
-                                );
-                                batch_packets += 1;
-                                batch_bytes += write;
+
+                        match uring.try_write_quic_in_place(
+                            write_cap,
+                            send_quantum,
+                            true,
+                            std_socket,
+                            metrics,
+                            |buf| quic.send(buf),
+                            |packet, send_info| handle_packet(packet, send_info),
+                        ) {
+                            Ok((write, accepted)) => {
+                                if accepted {
+                                    batch_packets += 1;
+                                    batch_bytes += write;
+                                }
+                                write
                             }
-                            write
-                        }
-                        Err(quiche::Error::Done) => {
-                            quiche_done = true;
-                            break;
-                        }
-                        Err(e) => {
-                            error!(%e, "quiche send error");
-                            quic.close(false, 0x1, b"send error").ok();
-                            client.deferred_send.discard();
-                            quiche_done = true;
-                            break;
+                            Err(quiche::Error::BufferTooShort) if write_cap < MAX_DATAGRAM_SIZE => {
+                                let (write, send_info) = match quic.send(out) {
+                                    Ok(v) => v,
+                                    Err(quiche::Error::Done) => {
+                                        quiche_done = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        error!(%e, "quiche send error");
+                                        quic.close(false, 0x1, b"send error").ok();
+                                        deferred.discard();
+                                        quiche_done = true;
+                                        break;
+                                    }
+                                };
+                                if handle_packet(&out[..write], send_info) {
+                                    uring.push_quic_packet(
+                                        &out[..write],
+                                        send_info,
+                                        send_quantum,
+                                        true,
+                                        std_socket,
+                                        metrics,
+                                    );
+                                    batch_packets += 1;
+                                    batch_bytes += write;
+                                }
+                                write
+                            }
+                            Err(quiche::Error::Done) => {
+                                quiche_done = true;
+                                break;
+                            }
+                            Err(e) => {
+                                error!(%e, "quiche send error");
+                                quic.close(false, 0x1, b"send error").ok();
+                                deferred.discard();
+                                quiche_done = true;
+                                break;
+                            }
                         }
                     };
+                    if let Some(pre_send) = probe_pre_send {
+                        let send_now = *quantum_now.get_or_insert_with(Instant::now);
+                        client.observe_migrated_probe_send(
+                            pre_send,
+                            write,
+                            probe_send_info,
+                            send_now,
+                        );
+                    }
 
                     generated_bytes += write;
                 }

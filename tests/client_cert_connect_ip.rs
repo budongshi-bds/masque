@@ -312,6 +312,36 @@ impl Client {
         Self::connect_with_mtu(peer, None, max_udp_payload)
     }
 
+    fn connect_anonymous_with_send_recv_mtu(
+        peer: SocketAddr,
+        send_mtu: usize,
+        recv_mtu: usize,
+    ) -> anyhow::Result<Self> {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+        config.verify_peer(false);
+        config.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
+        config.set_max_idle_timeout(10_000);
+        config.set_max_recv_udp_payload_size(recv_mtu);
+        config.set_max_send_udp_payload_size(send_mtu);
+        config.set_initial_max_data(1_048_576);
+        config.set_initial_max_stream_data_bidi_local(262_144);
+        config.set_initial_max_stream_data_bidi_remote(262_144);
+        config.set_initial_max_stream_data_uni(262_144);
+        config.set_initial_max_streams_bidi(16);
+        config.set_initial_max_streams_uni(16);
+        config.set_active_connection_id_limit(4);
+        config.set_disable_active_migration(false);
+        config.enable_dgram(true, 256, 256);
+
+        Self::connect_with_config(
+            peer,
+            "127.0.0.1".parse().unwrap(),
+            "masque.example",
+            config,
+            None,
+        )
+    }
+
     #[cfg(target_os = "linux")]
     fn connect_from(
         peer: SocketAddr,

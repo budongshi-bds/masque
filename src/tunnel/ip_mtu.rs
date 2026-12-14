@@ -30,6 +30,61 @@ pub const QUIC_DGRAM_FRAME_OVERHEAD: usize = 3;
 /// Maximum seconds to wait for DPLPMTUD probing or migration revalidation
 /// before aborting an IPv6 CONNECT-IP tunnel whose effective MTU stays below 1280.
 pub const IPV6_PMTUD_PROBE_WAIT_SECS: u64 = 5;
+/// Server-allocated RFC 9484 HTTP Datagram Context ID reserved for independent
+/// migrated-path IPv6 MTU probes (odd varint per RFC 9484 §4 / RFC 9297).
+pub const MIGRATED_PROBE_CONTEXT_ID: u64 = 0x21;
+/// Minimum additional confirmation delay (in milliseconds) beyond QUIC's
+/// theoretical PTO/time-loss threshold before slow-path probe verification.
+pub const MIGRATED_PROBE_CONFIRM_FLOOR_MS: u64 = 25;
+
+/// Path-level PMTU validation state distinguishing native `quiche` DPLPMTUD on
+/// the initial path from server-created migrated paths that lack `Pmtud`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMtuValidation {
+    /// DPLPMTUD discovery is disabled; rely directly on static configured MTU bounds.
+    DiscoveryDisabled,
+    /// Active path owns a native `quiche` `Pmtud` state machine (initial path).
+    NativePmtud { confirmed: bool },
+    /// Newly migrated path without native `Pmtud`; must prove >= 1280-byte delivery
+    /// before admitting or keeping IPv6 tunnels.
+    MigratedUnverified,
+    /// Migrated path has independently verified >= 1280-byte QUIC DATAGRAM delivery.
+    MigratedVerified,
+    /// Migrated path failed independent >= 1280-byte verification or timed out.
+    MigratedFailed,
+}
+
+/// Pure step outcome for evaluating an in-flight migrated-path IPv6 MTU probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigratedProbeOutcome {
+    /// Waiting for ACK, loss detection, or probe confirmation window.
+    Pending,
+    /// Probe delivery confirmed at >= 1280-byte inner IP payload size.
+    Verified,
+    /// Probe loss detected with remaining probe attempts allowed.
+    ProbeLost,
+    /// Probe budget exhausted or overall verification deadline expired.
+    Failed,
+}
+
+/// Deterministic inputs to [`evaluate_migrated_probe_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigratedProbeEvalInput {
+    pub attempts: u8,
+    pub max_probes: u8,
+    pub probe_wire_len: u64,
+    pub in_flight_before_ub: u64,
+    pub sent_after: u64,
+    pub acked_since_before: u64,
+    pub acked_since_send: u64,
+    pub dgram_lost_increased: bool,
+    pub path_lost_bytes_delta: u64,
+    pub spurious_lost_increased: bool,
+    pub pto_fired: bool,
+    pub loss_window_elapsed: bool,
+    pub quic_timeout_due: bool,
+    pub probe_deadline_expired: bool,
+}
 
 /// Classification of whether an HTTP/3 native-DATAGRAM CONNECT-IP tunnel can
 /// satisfy RFC 9484 §7.2's 1280-byte minimum IPv6 MTU requirement.
@@ -98,32 +153,130 @@ pub const fn max_probable_h3_ip_mtu(
 }
 
 /// Classify whether a native HTTP/3 DATAGRAM IPv6 tunnel is sufficient, still
-/// waiting on DPLPMTUD probing/revalidation, or confirmed below RFC 9484 §7.2's
-/// 1280-byte minimum MTU.
+/// waiting on DPLPMTUD probing/migrated-path verification, or confirmed below
+/// RFC 9484 §7.2's 1280-byte minimum MTU.
 #[inline]
 pub const fn classify_h3_ipv6_mtu(
     native_datagrams: bool,
     has_ipv6: bool,
     effective_mtu: Option<usize>,
-    discover_pmtu: bool,
-    pmtu_confirmed: bool,
+    path_validation: PathMtuValidation,
     max_probable_mtu: Option<usize>,
     probe_deadline_expired: bool,
 ) -> Ipv6MtuStatus {
     if !native_datagrams || !has_ipv6 {
         return Ipv6MtuStatus::ConfirmedSufficient;
     }
-    match effective_mtu {
-        Some(mtu) if mtu >= IPV6_MIN_TUNNEL_MTU => Ipv6MtuStatus::ConfirmedSufficient,
-        _ => {
-            if !discover_pmtu || pmtu_confirmed || probe_deadline_expired {
-                return Ipv6MtuStatus::ConfirmedInsufficient;
-            }
-            match max_probable_mtu {
-                Some(ceiling) if ceiling >= IPV6_MIN_TUNNEL_MTU => Ipv6MtuStatus::Probing,
-                _ => Ipv6MtuStatus::ConfirmedInsufficient,
+    let ceiling_sufficient = match max_probable_mtu {
+        Some(ceiling) => ceiling >= IPV6_MIN_TUNNEL_MTU,
+        None => false,
+    };
+    let effective_sufficient = match effective_mtu {
+        Some(mtu) => mtu >= IPV6_MIN_TUNNEL_MTU,
+        None => false,
+    };
+    match path_validation {
+        PathMtuValidation::DiscoveryDisabled => {
+            if effective_sufficient {
+                Ipv6MtuStatus::ConfirmedSufficient
+            } else {
+                Ipv6MtuStatus::ConfirmedInsufficient
             }
         }
+        PathMtuValidation::NativePmtud { confirmed } => {
+            if effective_sufficient {
+                Ipv6MtuStatus::ConfirmedSufficient
+            } else if !confirmed && !probe_deadline_expired && ceiling_sufficient {
+                Ipv6MtuStatus::Probing
+            } else {
+                Ipv6MtuStatus::ConfirmedInsufficient
+            }
+        }
+        PathMtuValidation::MigratedUnverified => {
+            if !probe_deadline_expired && effective_sufficient && ceiling_sufficient {
+                Ipv6MtuStatus::Probing
+            } else {
+                Ipv6MtuStatus::ConfirmedInsufficient
+            }
+        }
+        PathMtuValidation::MigratedVerified => {
+            if effective_sufficient {
+                Ipv6MtuStatus::ConfirmedSufficient
+            } else {
+                Ipv6MtuStatus::ConfirmedInsufficient
+            }
+        }
+        PathMtuValidation::MigratedFailed => Ipv6MtuStatus::ConfirmedInsufficient,
+    }
+}
+
+/// Compute the loss-confirmation window (in milliseconds) after sending a
+/// migrated-path probe before slow-path confirmation may conclude it was not dropped.
+#[inline]
+pub const fn migrated_probe_loss_window_ms(
+    rtt_ms: u64,
+    max_rtt_ms: u64,
+    rttvar_ms: u64,
+    max_ack_delay_ms: u64,
+) -> u64 {
+    let rttvar_four = rttvar_ms.saturating_mul(4);
+    let rttvar_term = if rttvar_four < 1 { 1 } else { rttvar_four };
+    let pto_ms = rtt_ms
+        .saturating_add(rttvar_term)
+        .saturating_add(max_ack_delay_ms);
+    let max_rtt_eff = if max_rtt_ms > rtt_ms {
+        max_rtt_ms
+    } else {
+        rtt_ms
+    };
+    let time_loss_two = max_rtt_eff.saturating_mul(2);
+    let time_loss_ms = if time_loss_two < 1 { 1 } else { time_loss_two };
+    let base = if pto_ms > time_loss_ms {
+        pto_ms
+    } else {
+        time_loss_ms
+    };
+    base.saturating_add(MIGRATED_PROBE_CONFIRM_FLOOR_MS)
+}
+
+/// Evaluate one step of an in-flight migrated-path >= 1280-byte probe.
+#[inline]
+pub const fn evaluate_migrated_probe_step(input: MigratedProbeEvalInput) -> MigratedProbeOutcome {
+    let probe_lost = input.dgram_lost_increased
+        || (input.probe_wire_len > 0 && input.path_lost_bytes_delta >= input.probe_wire_len);
+    if probe_lost {
+        if !input.probe_deadline_expired && input.attempts < input.max_probes {
+            return MigratedProbeOutcome::ProbeLost;
+        }
+        return MigratedProbeOutcome::Failed;
+    }
+
+    let fast_path_verified = !input.spurious_lost_increased
+        && input.probe_wire_len > 0
+        && input.acked_since_before >= input.probe_wire_len
+        && input.acked_since_before > input.in_flight_before_ub.saturating_add(input.sent_after);
+    if fast_path_verified {
+        return MigratedProbeOutcome::Verified;
+    }
+
+    if input.probe_deadline_expired {
+        return MigratedProbeOutcome::Failed;
+    }
+
+    if input.loss_window_elapsed && !input.quic_timeout_due {
+        if !input.spurious_lost_increased
+            && !input.pto_fired
+            && input.probe_wire_len > 0
+            && input.acked_since_send >= input.probe_wire_len
+        {
+            MigratedProbeOutcome::Verified
+        } else if input.attempts < input.max_probes {
+            MigratedProbeOutcome::ProbeLost
+        } else {
+            MigratedProbeOutcome::Failed
+        }
+    } else {
+        MigratedProbeOutcome::Pending
     }
 }
 
@@ -203,8 +356,7 @@ pub const fn should_abort_h3_ipv6_tunnel(
             native_datagrams,
             has_ipv6,
             effective_mtu,
-            false,
-            true,
+            PathMtuValidation::DiscoveryDisabled,
             None,
             false,
         ),
@@ -438,49 +590,187 @@ mod tests {
 
         // Non-native-datagram or IPv4-only tunnels are always sufficient.
         assert_eq!(
-            classify_h3_ipv6_mtu(false, true, Some(1154), true, false, low_ceiling, true),
+            classify_h3_ipv6_mtu(
+                false,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: false },
+                low_ceiling,
+                true,
+            ),
             Ipv6MtuStatus::ConfirmedSufficient
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, false, Some(1154), true, false, low_ceiling, true),
+            classify_h3_ipv6_mtu(
+                true,
+                false,
+                Some(1154),
+                PathMtuValidation::MigratedUnverified,
+                low_ceiling,
+                true,
+            ),
             Ipv6MtuStatus::ConfirmedSufficient
         );
 
-        // Server-created migrated paths can have pmtu() == None while effective_mtu >= 1280.
+        // Migrated path without verification NEVER reaches ConfirmedSufficient even if effective_mtu >= 1280.
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1280), true, false, None, true),
-            Ipv6MtuStatus::ConfirmedSufficient
-        );
-
-        // Transient 1200-byte probing window with sufficient ceiling waits in Probing.
-        assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, high_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedUnverified,
+                high_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::Probing
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, None, true, false, high_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedUnverified,
+                high_ceiling,
+                true,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedUnverified,
+                low_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::MigratedUnverified,
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        // Once independently verified, MigratedVerified reaches ConfirmedSufficient (when effective_mtu >= 1280).
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedVerified,
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedSufficient
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::MigratedVerified,
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+        // MigratedFailed always aborts regardless of effective_mtu or ceiling.
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1404),
+                PathMtuValidation::MigratedFailed,
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::ConfirmedInsufficient
+        );
+
+        // Transient 1200-byte probing window on NativePmtud with sufficient ceiling waits in Probing.
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: false },
+                high_ceiling,
+                false,
+            ),
+            Ipv6MtuStatus::Probing
+        );
+        assert_eq!(
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                None,
+                PathMtuValidation::NativePmtud { confirmed: false },
+                high_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::Probing
         );
 
         // Confirmed < 1280, disabled discovery, expired probe deadline, or narrow ceiling aborts.
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), true, true, high_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: true },
+                high_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), false, false, high_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::DiscoveryDisabled,
+                high_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, high_ceiling, true),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: false },
+                high_ceiling,
+                true,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, low_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: false },
+                low_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, Some(1154), true, false, None, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                Some(1154),
+                PathMtuValidation::NativePmtud { confirmed: false },
+                None,
+                false,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
 
@@ -493,10 +783,9 @@ mod tests {
                 true,
                 true,
                 candidate_clamped,
-                true,
-                false,
+                PathMtuValidation::NativePmtud { confirmed: false },
                 high_ceiling,
-                false
+                false,
             ),
             Ipv6MtuStatus::Probing
         );
@@ -505,10 +794,9 @@ mod tests {
                 true,
                 true,
                 candidate_clamped,
-                true,
-                true,
+                PathMtuValidation::NativePmtud { confirmed: true },
                 high_ceiling,
-                false
+                false,
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
@@ -517,19 +805,25 @@ mod tests {
                 true,
                 true,
                 candidate_clamped,
-                true,
-                false,
+                PathMtuValidation::NativePmtud { confirmed: false },
                 high_ceiling,
-                true
+                true,
             ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
 
-        // Once active_path_pmtu confirms 1450, validated_h3_ip_mtu yields 1404 -> ConfirmedSufficient.
+        // Once active_path_pmtu confirms 1450 on NativePmtud, validated_h3_ip_mtu yields 1404 -> ConfirmedSufficient.
         let validated_1450 = validated_h3_ip_mtu(Some(1406), Some(1450), 20, 2);
         assert_eq!(validated_1450, Some(1404));
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, validated_1450, true, false, high_ceiling, true),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                validated_1450,
+                PathMtuValidation::NativePmtud { confirmed: false },
+                high_ceiling,
+                true,
+            ),
             Ipv6MtuStatus::ConfirmedSufficient
         );
 
@@ -537,12 +831,136 @@ mod tests {
         let peer_limited = validated_h3_ip_mtu(Some(1200), Some(1450), 20, 2);
         assert_eq!(peer_limited, Some(1198));
         assert_eq!(
-            classify_h3_ipv6_mtu(true, true, peer_limited, true, true, high_ceiling, false),
+            classify_h3_ipv6_mtu(
+                true,
+                true,
+                peer_limited,
+                PathMtuValidation::NativePmtud { confirmed: true },
+                high_ceiling,
+                false,
+            ),
             Ipv6MtuStatus::ConfirmedInsufficient
         );
 
         // Missing active_path_pmtu or dgram_max_writable_len fails closed (None).
         assert_eq!(validated_h3_ip_mtu(Some(1406), None, 20, 2), None);
         assert_eq!(validated_h3_ip_mtu(None, Some(1450), 20, 2), None);
+    }
+
+    #[test]
+    fn migrated_probe_evaluator_covers_loss_fast_path_and_slow_path() {
+        assert_eq!(
+            migrated_probe_loss_window_ms(10, 20, 2, 25),
+            43 + MIGRATED_PROBE_CONFIRM_FLOOR_MS
+        );
+        assert_eq!(
+            migrated_probe_loss_window_ms(0, 0, 0, 0),
+            1 + MIGRATED_PROBE_CONFIRM_FLOOR_MS
+        );
+
+        let base = MigratedProbeEvalInput {
+            attempts: 1,
+            max_probes: 2,
+            probe_wire_len: 1326,
+            in_flight_before_ub: 200,
+            sent_after: 40,
+            acked_since_before: 0,
+            acked_since_send: 0,
+            dgram_lost_increased: false,
+            path_lost_bytes_delta: 0,
+            spurious_lost_increased: false,
+            pto_fired: false,
+            loss_window_elapsed: false,
+            quic_timeout_due: false,
+            probe_deadline_expired: false,
+        };
+
+        assert_eq!(
+            evaluate_migrated_probe_step(base),
+            MigratedProbeOutcome::Pending
+        );
+
+        // Probe lost triggers retry while attempts < max_probes, else Failed.
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                dgram_lost_increased: true,
+                ..base
+            }),
+            MigratedProbeOutcome::ProbeLost
+        );
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                path_lost_bytes_delta: 1326,
+                attempts: 2,
+                ..base
+            }),
+            MigratedProbeOutcome::Failed
+        );
+
+        // Pigeonhole fast-path confirms when acked bytes exceed prior in-flight + later sent.
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                acked_since_before: 1326 + 200 + 41,
+                acked_since_send: 1326 + 41,
+                ..base
+            }),
+            MigratedProbeOutcome::Verified
+        );
+
+        // Spurious loss blocks fast-path confirmation.
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                acked_since_before: 1326 + 200 + 41,
+                acked_since_send: 1326 + 41,
+                spurious_lost_increased: true,
+                ..base
+            }),
+            MigratedProbeOutcome::Pending
+        );
+
+        // Slow-path requires loss_window_elapsed && !quic_timeout_due && !pto_fired && !spurious && acked_since_send >= probe_wire_len.
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                acked_since_send: 1326,
+                loss_window_elapsed: true,
+                quic_timeout_due: true,
+                ..base
+            }),
+            MigratedProbeOutcome::Pending
+        );
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                acked_since_send: 1326,
+                loss_window_elapsed: true,
+                pto_fired: true,
+                ..base
+            }),
+            MigratedProbeOutcome::ProbeLost
+        );
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                acked_since_send: 1326,
+                loss_window_elapsed: true,
+                ..base
+            }),
+            MigratedProbeOutcome::Verified
+        );
+
+        // Expired deadline always fails unless fast-path already proved ACK (even when loss coincides).
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                probe_deadline_expired: true,
+                ..base
+            }),
+            MigratedProbeOutcome::Failed
+        );
+        assert_eq!(
+            evaluate_migrated_probe_step(MigratedProbeEvalInput {
+                dgram_lost_increased: true,
+                probe_deadline_expired: true,
+                ..base
+            }),
+            MigratedProbeOutcome::Failed
+        );
     }
 }

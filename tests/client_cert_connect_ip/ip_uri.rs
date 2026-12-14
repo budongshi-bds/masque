@@ -1559,3 +1559,275 @@ fn dplpmtud_1200_byte_blackhole_path_aborts_ipv6_before_200() {
     stop.store(true, Ordering::Relaxed);
     relay_thread.join().unwrap();
 }
+
+fn migrate_to_peer_socket(
+    client: &mut Client,
+    replacement: std::net::UdpSocket,
+    timeout: Duration,
+) -> std::net::UdpSocket {
+    let new_local = replacement.local_addr().unwrap();
+    let new_peer = replacement.peer_addr().unwrap();
+    client.publish_spare_connection_id().unwrap();
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match client.quic.migrate(new_local, new_peer) {
+            Ok(_) => {
+                client.quic.probe_path(new_local, new_peer).unwrap();
+                client.quic.send_ack_eliciting().unwrap();
+                break;
+            }
+            Err(quiche::Error::OutOfIdentifiers) if Instant::now() < deadline => {
+                client.drive().unwrap();
+            }
+            Err(error) => panic!("cannot migrate QUIC peer path: {error}"),
+        }
+    }
+
+    let previous = std::mem::replace(&mut client.socket, replacement);
+    while Instant::now() < deadline {
+        client.drive().unwrap();
+        if client.quic.is_path_validated(new_local, new_peer) == Ok(true) {
+            return previous;
+        }
+        assert!(
+            !client.quic.is_closed(),
+            "connection closed during peer path migration"
+        );
+    }
+    panic!("migrated peer path did not validate within {timeout:?}");
+}
+
+fn spawn_switchable_1200_blackhole_relay(
+    target: SocketAddr,
+    cap_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(25)))
+        .unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut client_addr: Option<SocketAddr> = None;
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((len, src)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            let max_len = if cap_enabled.load(Ordering::Acquire) {
+                1200
+            } else {
+                1450
+            };
+            if src == target {
+                if len <= max_len
+                    && let Some(peer) = client_addr
+                {
+                    let _ = relay.send_to(&buf[..len], peer);
+                }
+            } else {
+                client_addr = Some(src);
+                if len <= max_len {
+                    let _ = relay.send_to(&buf[..len], target);
+                }
+            }
+        }
+    });
+    (relay_addr, stop, handle)
+}
+
+#[test]
+fn dplpmtud_migrated_1200_byte_blackhole_path_aborts_ipv6_before_200() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("h3-dplpmtud-migrated-1200-blackhole");
+    let key = p256_key();
+    let (cert_path, key_path) = write_pem(
+        dir.path(),
+        "server",
+        &key,
+        &self_signed(&key, Some("localhost")),
+    );
+    let mut config = server_config(cert_path, key_path, ephemeral_addr(), vec![]);
+    config.listeners[0].auth.enabled = false;
+    config.quic.discover_pmtu = true;
+    config.quic.pmtud_max_probes = 2;
+    config.quic.max_datagram_size = 1450;
+    config.server.max_connections_per_ip = 32;
+    config.ip_proxy.ipv4_pool = "192.0.2.0/24".into();
+    config.ip_proxy.ipv6_pool = "fd00:97::/120".into();
+    let server = spawn_server(config);
+    let server_addr = server.addr();
+
+    // Part 1: 8 concurrent connections establish over a strict 1200-byte relay, confirm initial
+    // Path 0 rejects dual-stack CONNECT-IP once DPLPMTUD converges at 1200 bytes (`quic.pmtu() == Some(1200)`),
+    // then migrate to a brand-new 4-tuple (second strict 1200-byte relay where server path has
+    // pmtud == None and PathStats::pmtu == 1450), and request dual-stack CONNECT-IP -> 8/8 abort BEFORE 200.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(move || {
+                    let (relay_1, stop_1, thread_1) = spawn_1200_blackhole_relay(server_addr);
+                    let (relay_2, stop_2, thread_2) = spawn_1200_blackhole_relay(server_addr);
+                    let mut client =
+                        Client::connect_anonymous_with_send_recv_mtu(relay_1, 1200, 1450).unwrap();
+                    client.handshake(Duration::from_secs(5)).unwrap();
+                    client.init_h3().unwrap();
+
+                    let assert_aborts_before_200 = |client: &mut Client| {
+                        let stream = client.send_connect_ip("connect-ip").unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        let mut reset_code = None;
+                        while Instant::now() < deadline && reset_code.is_none() {
+                            loop {
+                                match client.h3.as_mut().unwrap().poll(&mut client.quic) {
+                                    Ok((id, quiche::h3::Event::Headers { list, .. }))
+                                        if id == stream =>
+                                    {
+                                        panic!(
+                                            "server must not send 200 headers on 1200-byte path: {list:?}"
+                                        );
+                                    }
+                                    Ok((id, quiche::h3::Event::Reset(code))) if id == stream => {
+                                        reset_code = Some(code);
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(quiche::h3::Error::Done) => break,
+                                    Err(e) => panic!("HTTP/3 poll error: {e}"),
+                                }
+                            }
+                            client.drive().unwrap();
+                        }
+                        assert_eq!(
+                            reset_code,
+                            Some(quiche::h3::WireErrorCode::ConnectError as u64),
+                            "1200-byte path must abort dual-stack CONNECT-IP with ConnectError"
+                        );
+                    };
+
+                    // First request on Path 0 converges server's native DPLPMTUD to 1200 bytes.
+                    assert_aborts_before_200(&mut client);
+
+                    let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    replacement.connect(relay_2).unwrap();
+                    replacement
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .unwrap();
+                    let _old =
+                        migrate_to_peer_socket(&mut client, replacement, Duration::from_secs(5));
+
+                    // Migrated Path 1 lacks Pmtud and reports PathStats::pmtu == 1450, yet must
+                    // still abort dual-stack CONNECT-IP BEFORE 200 via independent probe.
+                    assert_aborts_before_200(&mut client);
+
+                    stop_1.store(true, Ordering::Relaxed);
+                    stop_2.store(true, Ordering::Relaxed);
+                    thread_1.join().unwrap();
+                    thread_2.join().unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    // Part 2: A live IPv6 CONNECT-IP tunnel established on a healthy 1450-byte initial path is
+    // terminated with ConnectError once the connection migrates onto a 1200-byte blackhole path.
+    let cap_bh = Arc::new(AtomicBool::new(false));
+    let (relay_bh, stop_bh, thread_bh) =
+        spawn_switchable_1200_blackhole_relay(server_addr, Arc::clone(&cap_bh));
+    let mut live_client =
+        Client::connect_anonymous_with_send_recv_mtu(server_addr, 1200, 1450).unwrap();
+    live_client.handshake(Duration::from_secs(5)).unwrap();
+    live_client.init_h3().unwrap();
+    let live_stream = live_client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        live_client
+            .response_status(live_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let live_addrs = assigned_addresses(&mut live_client, live_stream);
+    assert!(live_addrs.iter().any(|ip| matches!(ip, IpAddress::V6(_))));
+
+    let bh_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    bh_sock.connect(relay_bh).unwrap();
+    bh_sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let _old = migrate_to_peer_socket(&mut live_client, bh_sock, Duration::from_secs(5));
+    cap_bh.store(true, Ordering::Release);
+    let _ = live_client.quic.send_ack_eliciting();
+
+    let reset_deadline = Instant::now() + Duration::from_secs(10);
+    let mut live_reset = None;
+    while Instant::now() < reset_deadline && live_reset.is_none() {
+        loop {
+            match live_client.h3.as_mut().unwrap().poll(&mut live_client.quic) {
+                Ok((id, quiche::h3::Event::Reset(code))) if id == live_stream => {
+                    live_reset = Some(code);
+                    break;
+                }
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => panic!("HTTP/3 poll error: {e}"),
+            }
+        }
+        live_client.drive().unwrap();
+    }
+    stop_bh.store(true, Ordering::Relaxed);
+    thread_bh.join().unwrap();
+    assert_eq!(
+        live_reset,
+        Some(quiche::h3::WireErrorCode::ConnectError as u64),
+        "live IPv6 tunnel migrating onto a 1200-byte blackhole path must abort with ConnectError"
+    );
+
+    // Part 3: IPv4-only CONNECT-IP after migrating onto a 1200-byte blackhole path still succeeds.
+    let (relay_v4_1, stop_v4_1, thread_v4_1) = spawn_1200_blackhole_relay(server_addr);
+    let (relay_v4_2, stop_v4_2, thread_v4_2) = spawn_1200_blackhole_relay(server_addr);
+    let mut v4_client =
+        Client::connect_anonymous_with_send_recv_mtu(relay_v4_1, 1200, 1450).unwrap();
+    v4_client.handshake(Duration::from_secs(5)).unwrap();
+    v4_client.init_h3().unwrap();
+    // Converge Path 0 before strict 1200-byte migration.
+    let v4_probe_stream = v4_client.send_connect_ip("connect-ip").unwrap();
+    assert_eq!(
+        v4_client.stream_reset(v4_probe_stream),
+        quiche::h3::WireErrorCode::ConnectError as u64
+    );
+    let v4_replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    v4_replacement.connect(relay_v4_2).unwrap();
+    v4_replacement
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let _old_v4 = migrate_to_peer_socket(&mut v4_client, v4_replacement, Duration::from_secs(5));
+    let v4_stream = v4_client
+        .send_connect_ip_path("connect-ip", "/.well-known/masque/ip/0.0.0.0%2F0/*/", None)
+        .unwrap();
+    assert_eq!(
+        v4_client
+            .response_status(v4_stream, Duration::from_secs(5))
+            .unwrap(),
+        200
+    );
+    let v4_addrs = assigned_addresses(&mut v4_client, v4_stream);
+    assert_eq!(v4_addrs.len(), 1);
+    assert!(matches!(v4_addrs[0], IpAddress::V4(_)));
+    stop_v4_1.store(true, Ordering::Relaxed);
+    stop_v4_2.store(true, Ordering::Relaxed);
+    thread_v4_1.join().unwrap();
+    thread_v4_2.join().unwrap();
+}

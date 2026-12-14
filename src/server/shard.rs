@@ -615,6 +615,7 @@ impl Shard {
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
                 self.retry_udp_connect_responses(&serviced);
+                self.poll_migrated_path_probes(&serviced);
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);
@@ -1313,6 +1314,7 @@ impl Shard {
                 self.retry_tcp_connect_responses(&serviced);
                 self.retry_tcp_request_bodies(&serviced);
                 self.retry_udp_connect_responses_uring(&serviced, uring);
+                self.poll_migrated_path_probes(&serviced);
                 self.retry_ip_connect_responses(&serviced);
                 self.flush_tcp_responses(&serviced);
                 self.read_capsule_bodies(&serviced);

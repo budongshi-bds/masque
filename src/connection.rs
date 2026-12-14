@@ -2,6 +2,7 @@
 
 pub(crate) mod datagram_input;
 mod error_responses;
+pub(crate) mod migrated_probe;
 pub(crate) mod streams;
 
 pub(crate) use error_responses::PendingErrorResponses;
@@ -307,6 +308,12 @@ pub struct ClientConnection {
     /// The deadline this connection currently holds in the server's timer
     /// queue, used to tell a live wakeup from one a later deadline superseded.
     pub(crate) scheduled_deadline: Option<std::time::Instant>,
+    /// Active QUIC 4-tuple recorded at connection initialization (the only path
+    /// carrying native `quiche` DPLPMTUD state when `discover_pmtu` is enabled).
+    pub(crate) initial_path: Option<migrated_probe::PathTuple>,
+    /// Independent >= 1280-byte QUIC DATAGRAM probe tracker for server-created
+    /// migrated paths lacking native `quiche` PMTUD state.
+    pub(crate) migrated_path_probe: migrated_probe::MigratedPathProbe,
     /// Tracks the currently validated peer in the process-wide source budget
     /// and releases it on drop.
     source_admission: SourceAdmission,
@@ -325,6 +332,7 @@ impl ClientConnection {
         resolver: TargetResolver,
     ) -> Self {
         metrics.connection_opened();
+        let initial_path = migrated_probe::active_path_tuple(&quic);
         Self {
             resolver,
             capsule_streams: FxHashMap::default(),
@@ -349,6 +357,8 @@ impl ClientConnection {
             identity: None,
             deferred_send: DeferredSend::default(),
             scheduled_deadline: None,
+            initial_path,
+            migrated_path_probe: migrated_probe::MigratedPathProbe::default(),
             source_admission,
             published_cids: PublishedCids::new(initial_connection_id),
             metrics,
@@ -494,6 +504,12 @@ impl ClientConnection {
             .into_iter()
             .chain(self.deferred_send.deadline())
             .chain(self.first_auth_deadline)
+            .chain(
+                self.migrated_path_probe
+                    .next_deadline(std::time::Duration::from_secs(
+                        crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS,
+                    )),
+            )
             .min()
     }
 
@@ -546,6 +562,81 @@ impl ClientConnection {
             }
             _ => PACING_HORIZON,
         }
+    }
+
+    pub(crate) fn migrated_probe_stream_id(&self) -> Option<u64> {
+        if let Some((stream_id, _)) = self
+            .streams
+            .rows::<IpTunnel>()
+            .iter()
+            .find(|(_, tunnel)| tunnel.assigned_addrs.iter().any(std::net::IpAddr::is_ipv6))
+        {
+            return Some(*stream_id);
+        }
+        self.streams
+            .rows::<streams::PendingIpResponse>()
+            .iter()
+            .find_map(|(stream_id, pending)| pending.waiting_for_pmtu.then_some(*stream_id))
+    }
+
+    pub(crate) fn sync_migrated_path_probe(&mut self) {
+        let active = migrated_probe::active_path_tuple(&self.quic);
+        self.migrated_path_probe
+            .sync_active_path(self.initial_path, active);
+    }
+
+    pub(crate) fn ensure_migrated_path_probe(
+        &mut self,
+        stream_id: u64,
+        max_probes: u8,
+        now: std::time::Instant,
+    ) -> migrated_probe::MigratedValidationState {
+        self.migrated_path_probe.ensure_probe_started(
+            &mut self.quic,
+            self.initial_path,
+            stream_id,
+            max_probes,
+            now,
+        )
+    }
+
+    pub(crate) fn poll_migrated_path_probe(
+        &mut self,
+        max_probes: u8,
+        probe_timeout: std::time::Duration,
+        now: std::time::Instant,
+    ) -> bool {
+        let retry_stream_id = self.migrated_probe_stream_id();
+        self.migrated_path_probe.poll(
+            &mut self.quic,
+            self.initial_path,
+            max_probes,
+            probe_timeout,
+            retry_stream_id,
+            now,
+        )
+    }
+
+    pub(crate) fn capture_migrated_probe_send_snapshot(
+        &self,
+    ) -> Option<migrated_probe::ProbePreSendSnapshot> {
+        self.migrated_path_probe.capture_send_snapshot(&self.quic)
+    }
+
+    pub(crate) fn observe_migrated_probe_send(
+        &mut self,
+        pre_send: migrated_probe::ProbePreSendSnapshot,
+        write_len: usize,
+        send_info: Option<quiche::SendInfo>,
+        now: std::time::Instant,
+    ) {
+        self.migrated_path_probe.observe_wire_send(
+            &mut self.quic,
+            pre_send,
+            write_len,
+            send_info,
+            now,
+        );
     }
 
     /// Publish tunnel gauges once after this connection's event-loop work.

@@ -174,6 +174,15 @@ impl Shard {
         let dirty = &mut self.dirty;
 
         for (conn_id, client) in &mut self.connections {
+            if mtu_policy.discover_pmtu
+                && client.poll_migrated_path_probe(
+                    mtu_policy.pmtud_max_probes,
+                    mtu_policy.probe_timeout,
+                    now,
+                )
+            {
+                dirty.mark(client.index);
+            }
             if Self::enforce_ipv6_min_datagram_mtu(shared, client, mtu_policy, now) {
                 dirty.mark(client.index);
             }

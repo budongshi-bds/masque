@@ -1394,11 +1394,13 @@ mod tests {
         let now = Instant::now();
         let default_policy = super::shard_tunnels::Ipv6MtuPolicy {
             discover_pmtu: false,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
             local_max_datagram_size: 1350,
             probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
         };
         let narrow_policy = super::shard_tunnels::Ipv6MtuPolicy {
             discover_pmtu: false,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
             local_max_datagram_size: 1200,
             probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
         };
@@ -1587,6 +1589,7 @@ mod tests {
         //    the bounded probe deadline expires.
         let probing_policy = super::shard_tunnels::Ipv6MtuPolicy {
             discover_pmtu: true,
+            pmtud_max_probes: crate::tunnel::ip_mtu::DEFAULT_PMTUD_MAX_PROBES,
             local_max_datagram_size: 1450,
             probe_timeout: Duration::from_secs(crate::tunnel::ip_mtu::IPV6_PMTUD_PROBE_WAIT_SECS),
         };
