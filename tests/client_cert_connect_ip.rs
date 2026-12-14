@@ -3,8 +3,6 @@
 //! The fixtures use self-signed certificates with enrolled public keys. They
 //! exercise standard and legacy CONNECT-IP request framing and address leases.
 
-use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +15,7 @@ use quiche::h3::NameValue as _;
 
 #[path = "support/mod.rs"]
 mod support;
+use support::{metric_total, scrape_metrics};
 
 use masque::capsule::decoder::{CapsuleDecoder, DecodeError};
 use masque::capsule::{CapsuleFrame, IpAddress};
@@ -275,28 +274,6 @@ fn spawn_server_configured(
         stop: Some(stop_tx),
         thread: Some(thread),
     }
-}
-
-fn scrape_metrics(addr: SocketAddr) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    response
-}
-
-fn metric_total(rendered: &str, name: &str) -> u64 {
-    rendered
-        .lines()
-        .filter(|line| line.starts_with(name))
-        .filter_map(|line| line.rsplit_once(' '))
-        .filter_map(|(_, value)| value.parse::<u64>().ok())
-        .sum()
 }
 
 // ── Client ───────────────────────────────────────────────────────────

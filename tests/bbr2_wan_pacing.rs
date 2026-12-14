@@ -5,8 +5,8 @@
 //! or BBRv2 bandwidth estimation via cross-test thread contention.
 
 use std::collections::VecDeque;
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::io::Write as _;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use quiche::h3::NameValue as _;
 
 #[path = "support/mod.rs"]
 mod support;
+use support::{metric_total, scrape_metrics};
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
 const ONE_WAY_DELAY: Duration = Duration::from_millis(75);
@@ -89,28 +90,6 @@ impl Drop for RunningServer {
             let _ = handle.join();
         }
     }
-}
-
-fn scrape_metrics(addr: SocketAddr) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    response
-}
-
-fn metric_total(rendered: &str, name: &str) -> u64 {
-    rendered
-        .lines()
-        .filter(|line| line.starts_with(name))
-        .filter_map(|line| line.rsplit_once(' '))
-        .filter_map(|(_, value)| value.parse::<u64>().ok())
-        .sum()
 }
 
 struct Client {

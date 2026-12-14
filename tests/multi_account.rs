@@ -60,6 +60,7 @@ fn basic_header(user: &str, password: &str) -> String {
 
 struct RunningServer {
     addrs: Vec<SocketAddr>,
+    observability: Option<SocketAddr>,
     runtime: tokio::runtime::Handle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -97,7 +98,10 @@ fn spawn_server(config: ServerConfig, config_path: Option<PathBuf>) -> RunningSe
                 Server::bind(config).await.expect("bind")
             };
             let addrs = server.listen_addrs();
-            if bound_tx.send((addrs, handle)).is_err() {
+            if bound_tx
+                .send((addrs, handle, server.observability_addr()))
+                .is_err()
+            {
                 return;
             }
             tokio::select! {
@@ -107,7 +111,7 @@ fn spawn_server(config: ServerConfig, config_path: Option<PathBuf>) -> RunningSe
         });
     });
 
-    let (addrs, runtime) = bound_rx
+    let (addrs, runtime, observability) = bound_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("server bind timeout");
     if has_reload {
@@ -115,6 +119,7 @@ fn spawn_server(config: ServerConfig, config_path: Option<PathBuf>) -> RunningSe
     }
     RunningServer {
         addrs,
+        observability,
         runtime,
         stop: Some(stop_tx),
         thread: Some(thread),
@@ -2353,6 +2358,7 @@ fn shared_account_id_rejects_mismatched_max_tunnels_on_startup_and_sighup() {
         let h3_max = h3_cap.map_or(String::new(), |n| format!("max_tunnels = {n}\n"));
         format!(
             "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
+             [observability]\nlisten_addr = \"127.0.0.1:0\"\n\n\
              [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
              [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http2\"\nshards = 1\n\
              [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
@@ -2412,10 +2418,37 @@ fn shared_account_id_rejects_mismatched_max_tunnels_on_startup_and_sighup() {
 
     // Attempt conflicting SIGHUP reloads: (2 vs 3) and (2 vs None). Both must fail
     // transactionally, preserving active tunnels and enforcing the original cap = 2.
+    let metrics_addr = srv.observability.unwrap();
+    let reload_counts = || {
+        let metrics = support::scrape_metrics(metrics_addr);
+        let count = |result: &str| {
+            let prefix = format!("masque_tls_reloads_total{{result=\"{result}\"}} ");
+            metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .expect("missing reload counter")
+                .parse::<u64>()
+                .unwrap()
+        };
+        (count("success"), count("failure"))
+    };
     for bad_h3_cap in [Some(3), None] {
+        let (successes, failures) = reload_counts();
         std::fs::write(&files.config_path, make_toml(Some(2), bad_h3_cap, true)).unwrap();
         raise_sighup();
-        std::thread::sleep(Duration::from_millis(150));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (ok, failed) = reload_counts();
+            assert_eq!(ok, successes, "accepted conflicting cap {bad_h3_cap:?}");
+            if failed == failures + 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no rejection recorded for cap {bad_h3_cap:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let h3_third = h3.send_connect_tcp(tcp_addr, Some(&h3_auth));
         assert_eq!(h3.wait_status(h3_third).unwrap(), 503);
@@ -2523,6 +2556,7 @@ fn sighup_revokes_http3_tunnels_promptly_without_waiting_for_idle_sweep() {
             format!(
                 "[tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n\n\
                  [quic]\nenable_io_uring = {enable_io_uring}\n\n\
+                 [observability]\nlisten_addr = \"127.0.0.1:0\"\n\n\
                  [tcp_proxy]\nenabled = true\nallow_targets = [\"127.0.0.0/8\"]\ndeny_targets = []\n\n\
                  [[listeners]]\nlisten_addr = \"127.0.0.1:0\"\ntransport = \"http3\"\nshards = 1\n\
                  [listeners.auth]\nenabled = true\nmode = \"basic\"\n\
@@ -2585,6 +2619,20 @@ fn sighup_revokes_http3_tunnels_promptly_without_waiting_for_idle_sweep() {
         h3_cb.handshake().unwrap();
         let h3_cb_s = h3_cb.send_connect_tcp(tcp_addr, None);
         assert_eq!(h3_cb.wait_status(h3_cb_s).unwrap(), 200);
+
+        // Each H3 listener has one shard. A kernel probe alone cannot rule out
+        // fallback to Tokio while initializing either shard.
+        let metrics = support::scrape_metrics(srv.observability.unwrap());
+        let active: Vec<u64> = metrics
+            .lines()
+            .filter(|line| line.starts_with("masque_quic_io_uring_shards{"))
+            .map(|line| line.rsplit_once(' ').unwrap().1.parse().unwrap())
+            .collect();
+        assert_eq!(
+            active,
+            [u64::from(enable_io_uring); 2],
+            "unexpected H3 backend"
+        );
 
         // Two revocations separated by ~450ms cannot both coincide with a 1s periodic sweep tick.
         // Phase 1: disable alice & client-a -> both H3 tunnels close within 450ms!
