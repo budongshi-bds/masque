@@ -235,13 +235,20 @@ impl MigratedPathProbe {
         }
     }
 
-    pub(crate) fn queued_probe_outer_cap(&self, active_path: Option<PathTuple>) -> Option<usize> {
+    pub(crate) fn front_probe_outer_cap(
+        &self,
+        active_path: PathTuple,
+        sent: usize,
+    ) -> Option<usize> {
         match self.state {
             State::Queued {
                 path,
                 probe_outer_cap,
+                target_dgram_sent,
                 ..
-            } if Some(path) == active_path => Some(probe_outer_cap),
+            } if path == active_path => {
+                crate::tunnel::ip_mtu::front_probe_cap(target_dgram_sent, sent, probe_outer_cap)
+            }
             _ => None,
         }
     }

@@ -154,9 +154,14 @@ QUIC UDP packet serialization — across single-packet and coalesced
 multi-`DATAGRAM` sends as well as `BufferTooShort` fallbacks — at the verified
 `1280`-byte inner size and verified outer probe wire size with ICMP PTB feedback
 for larger packets, while keeping ordinary sends on unverified/failed migrated
-paths within QUIC's 1200-byte baseline), setup is boundedly deferred (without
-retaining address
-leases), and live tunnels remain open for up to 5 seconds; if the ceiling is
+paths within QUIC's 1200-byte baseline). The baseline also applies when
+quiche can send a validation packet on a new path, including after the peer
+has proved reachability but before it has proved the minimum MTU. Only a probe
+at the front of the DATAGRAM queue can request extra space. Ordinary STREAM
+and control data are drained at the baseline first.
+
+Setup waits without holding address leases, and live tunnels remain open
+for up to 5 seconds. If the ceiling is
 below `1280`, confirmed PMTU or migrated-path verification fails/converges below
 `1280`, or the 5-second deadline expires, the server aborts the affected request
 stream with `H3_CONNECT_ERROR` while leaving IPv4-only and capsule-mode tunnels

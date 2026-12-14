@@ -1742,7 +1742,7 @@ fn connect_ip_ipv6_pmtud_state_machine() {
         MIGRATED_PROBE_RECHECK_US, MIN_QUIC_DGRAM_FRAME_OVERHEAD, MIN_QUIC_PACKET_OVERHEAD,
         MigratedProbeEvalInput, MigratedProbeOutcome, PathMtuValidation, QUIC_DGRAM_FRAME_OVERHEAD,
         QUIC_MIN_UDP_PAYLOAD_SIZE, advance_probe_recheck_deadline_us, classify_h3_ipv6_mtu,
-        effective_quic_write_caps, evaluate_migrated_probe_step,
+        effective_quic_write_caps, evaluate_migrated_probe_step, front_probe_cap,
         max_dgram_payload_for_outer_udp_cap, max_probable_h3_ip_mtu,
         migrated_ordinary_outer_udp_cap, migrated_probe_loss_window_ms,
         migrated_send_outer_udp_cap, validated_forwarding_h3_ip_mtu, validated_h3_ip_mtu,
@@ -1877,13 +1877,24 @@ fn connect_ip_ipv6_pmtud_state_machine() {
 
     // Outer UDP serialization cap invariant across both primary write_cap and BufferTooShort fallback_cap:
     // ordinary packets on migrated paths cannot coalesce past verified_outer_mtu (or 1200 B when
-    // unverified/failed), while an actively queued probe may transmit at probe_outer_len.
+    // unverified/failed), while only a probe at the head of the queue may use additional space.
     let max_packet_size: usize = kani::any();
     let listener_max_datagram_size: usize = kani::any();
     let hard_max_datagram_size: usize = kani::any();
     let has_queued_probe: bool = kani::any();
     let queued_probe_outer_len_raw: usize = kani::any();
-    let queued_probe_outer_len = has_queued_probe.then_some(queued_probe_outer_len_raw);
+    let sent: usize = kani::any();
+    let target: usize = kani::any();
+    let queued_probe_outer_len = if has_queued_probe {
+        front_probe_cap(target, sent, queued_probe_outer_len_raw)
+    } else {
+        None
+    };
+    if has_queued_probe && sent.checked_add(1) == Some(target) {
+        assert_eq!(queued_probe_outer_len, Some(queued_probe_outer_len_raw));
+    } else {
+        assert_eq!(queued_probe_outer_len, None);
+    }
     let caps = effective_quic_write_caps(
         max_packet_size,
         listener_max_datagram_size,

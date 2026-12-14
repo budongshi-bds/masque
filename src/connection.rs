@@ -617,26 +617,49 @@ impl ClientConnection {
         listener_max_datagram_size: usize,
         hard_max_datagram_size: usize,
     ) -> crate::tunnel::ip_mtu::QuicWriteCaps {
-        let active = migrated_probe::active_path_tuple(&self.quic);
-        // Any unvalidated non-initial path receiving PATH_CHALLENGE/PATH_RESPONSE
-        // probing must stay bounded at QUIC's 1200-byte baseline while `quiche`
-        // prioritizes its probe packets (`get_send_path_id`).
-        let has_unvalidated_migrated = discover_pmtu
-            && self.quic.path_stats().any(|p| {
-                Some((p.local_addr, p.peer_addr)) != self.initial_path
-                    && self.quic.is_path_validated(p.local_addr, p.peer_addr) == Ok(false)
-                    && is_probing_or_unknown_path_state(p.validation_state)
-            });
-        let (path_validation, queued_probe) = if has_unvalidated_migrated {
-            (
-                crate::tunnel::ip_mtu::PathMtuValidation::MigratedUnverified,
-                None,
-            )
+        use crate::tunnel::ip_mtu::PathMtuValidation;
+        let (path_validation, queued_probe) = if !discover_pmtu {
+            (PathMtuValidation::DiscoveryDisabled, None)
         } else {
-            (
-                self.path_mtu_validation(discover_pmtu),
-                self.migrated_path_probe.queued_probe_outer_cap(active),
-            )
+            // quiche prioritizes probing paths over the active path. paths_iter
+            // includes paths with pending validation traffic and omits dormant
+            // failed paths, even when their PathStats entries still exist.
+            let mut active = None;
+            let mut validating = false;
+            for p in self.quic.path_stats() {
+                let tuple = (p.local_addr, p.peer_addr);
+                if Some(tuple) != self.initial_path
+                    && self.quic.is_path_validated(tuple.0, tuple.1) == Ok(false)
+                    && self.quic.paths_iter(tuple.0).any(|peer| peer == tuple.1)
+                {
+                    validating = true;
+                    break;
+                }
+                if p.active {
+                    active = Some((tuple, p.dgram_sent));
+                }
+            }
+            if validating {
+                (PathMtuValidation::MigratedUnverified, None)
+            } else if let Some((path, sent)) = active {
+                if Some(path) == self.initial_path {
+                    (
+                        PathMtuValidation::NativePmtud {
+                            confirmed: self.quic.pmtu().is_some(),
+                        },
+                        None,
+                    )
+                } else {
+                    (
+                        self.migrated_path_probe
+                            .validation_for(Some(path))
+                            .into_path_validation(),
+                        self.migrated_path_probe.front_probe_outer_cap(path, sent),
+                    )
+                }
+            } else {
+                (PathMtuValidation::MigratedUnverified, None)
+            }
         };
         crate::tunnel::ip_mtu::effective_quic_write_caps(
             self.quic.max_send_udp_payload_size(),
@@ -736,44 +759,6 @@ impl Drop for ClientConnection {
         self.metrics.update_tunnels(self.published_tunnels, [0; 3]);
         self.metrics.connection_closed();
     }
-}
-
-#[inline]
-fn is_probing_or_unknown_path_state(state: impl std::fmt::Debug) -> bool {
-    struct Prefix<'a> {
-        expected: &'a [u8],
-        pos: usize,
-        matched: bool,
-    }
-    impl std::fmt::Write for Prefix<'_> {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            for &b in s.as_bytes() {
-                if self.expected.get(self.pos) != Some(&b) {
-                    self.matched = false;
-                }
-                self.pos = self.pos.saturating_add(1);
-            }
-            Ok(())
-        }
-    }
-    use std::fmt::Write as _;
-    // Match `Validating` / `ValidatingMTU` without matching `Failed` or `Validated`.
-    let mut validating = Prefix {
-        expected: b"Validating",
-        pos: 0,
-        matched: true,
-    };
-    let _ = write!(validating, "{state:?}");
-    if validating.matched && validating.pos >= b"Validating".len() {
-        return true;
-    }
-    let mut unknown = Prefix {
-        expected: b"Unknown",
-        pos: 0,
-        matched: true,
-    };
-    let _ = write!(unknown, "{state:?}");
-    unknown.matched && unknown.pos == b"Unknown".len()
 }
 
 #[cfg(test)]

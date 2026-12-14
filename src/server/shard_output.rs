@@ -41,6 +41,25 @@ fn effective_send_quantum(
     quantum
 }
 
+/// quiche can prefer STREAM data over the DATAGRAM at the head of the queue.
+/// Drain any ordinary packet at the baseline limit before giving a pending
+/// probe extra space. Only retry when quiche serialized nothing.
+#[inline]
+fn send_quic_packet(
+    quic: &mut crate::connection::ServerQuic,
+    out: &mut [u8],
+    probe_queued: bool,
+) -> Result<(usize, quiche::SendInfo), quiche::Error> {
+    use crate::tunnel::ip_mtu::QUIC_MIN_UDP_PAYLOAD_SIZE;
+    if probe_queued && out.len() > QUIC_MIN_UDP_PAYLOAD_SIZE {
+        match quic.send(&mut out[..QUIC_MIN_UDP_PAYLOAD_SIZE]) {
+            Err(quiche::Error::Done) => {}
+            result => return result,
+        }
+    }
+    quic.send(out)
+}
+
 impl Shard {
     /// Reject unverified Basic credentials with the same empty 404 as an
     /// unsupported request, including when verification is overloaded.
@@ -264,7 +283,7 @@ impl Shard {
                             caps.write_cap,
                             socket.udp_gso_enabled(),
                             send_quantum,
-                            |buf| quic.send(buf),
+                            |buf| send_quic_packet(quic, buf, probe_pre_send.is_some()),
                             |packet, send_info| handle_packet(packet, send_info),
                         ) {
                             Ok((write, _accepted)) => write,
@@ -272,7 +291,11 @@ impl Shard {
                                 if caps.write_cap < caps.fallback_cap =>
                             {
                                 let fallback_len = caps.fallback_cap.min(out.len());
-                                let (write, send_info) = match quic.send(&mut out[..fallback_len]) {
+                                let (write, send_info) = match send_quic_packet(
+                                    quic,
+                                    &mut out[..fallback_len],
+                                    probe_pre_send.is_some(),
+                                ) {
                                     Ok(v) => v,
                                     Err(quiche::Error::Done) => {
                                         quiche_done = true;
@@ -552,7 +575,7 @@ impl Shard {
                             true,
                             std_socket,
                             metrics,
-                            |buf| quic.send(buf),
+                            |buf| send_quic_packet(quic, buf, probe_pre_send.is_some()),
                             |packet, send_info| handle_packet(packet, send_info),
                         ) {
                             Ok((write, accepted)) => {
@@ -566,7 +589,11 @@ impl Shard {
                                 if caps.write_cap < caps.fallback_cap =>
                             {
                                 let fallback_len = caps.fallback_cap.min(out.len());
-                                let (write, send_info) = match quic.send(&mut out[..fallback_len]) {
+                                let (write, send_info) = match send_quic_packet(
+                                    quic,
+                                    &mut out[..fallback_len],
+                                    probe_pre_send.is_some(),
+                                ) {
                                     Ok(v) => v,
                                     Err(quiche::Error::Done) => {
                                         quiche_done = true;
@@ -1328,6 +1355,61 @@ mod tests {
             deliver_c2s(&mut conn, &mut quic_cli);
         }
 
+        // Probe a second path while the validated original path is still active.
+        // A 340-byte first flight leaves a 1020-byte amplification budget. The
+        // peer's reply validates reachability, but a second challenge is needed
+        // to validate the minimum MTU (quiche's ValidatingMTU state).
+        quic_cli.probe_path(relay_addr, server_addr).unwrap();
+        let mut wire = [0u8; 2048];
+        for (flight, expected_len) in [(340, 1020), (1200, 1200)] {
+            while let Ok((len, info)) = quic_cli.send(&mut wire[..flight]) {
+                conn.quic
+                    .recv(
+                        &mut wire[..len],
+                        quiche::RecvInfo {
+                            from: info.from,
+                            to: info.to,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert!(
+                !conn
+                    .quic
+                    .is_path_validated(server_addr, relay_addr)
+                    .unwrap()
+            );
+            let caps = conn.quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE);
+            assert_eq!((caps.write_cap, caps.fallback_cap), (1200, 1200));
+            let mut challenge = None;
+            while let Ok((len, info)) = conn.quic.send(&mut wire[..caps.write_cap]) {
+                if info.to == relay_addr {
+                    challenge = Some(len);
+                }
+                quic_cli
+                    .recv(
+                        &mut wire[..len],
+                        quiche::RecvInfo {
+                            from: info.from,
+                            to: info.to,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(challenge, Some(expected_len));
+        }
+        deliver_c2s(&mut conn, &mut quic_cli);
+        assert!(
+            conn.quic
+                .is_path_validated(server_addr, relay_addr)
+                .unwrap()
+        );
+        assert_eq!(
+            conn.quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE)
+                .write_cap,
+            1450
+        );
+
         // Migrate client to `relay_addr` so the server switches to Path 1 without native Pmtud.
         quic_cli.migrate(relay_addr, server_addr).unwrap();
         let _ = quic_cli.probe_path(relay_addr, server_addr);
@@ -1360,6 +1442,16 @@ mod tests {
             }
         );
 
+        // Two ordinary DATAGRAMs fit together under the probe allowance but
+        // exceed 1200 bytes. A competing STREAM can also precede the probe.
+        let ordinary = DatagramHeader::new(4).unwrap();
+        for seq in 0..2 {
+            conn.quic
+                .dgram_send_buf(ordinary.encode_bytes(&[seq; 610]))
+                .unwrap();
+        }
+        conn.quic.stream_send(3, &[0x5a; 1800], true).unwrap();
+
         let shard = &mut server.shards[0];
         shard.connections.insert(7, conn);
 
@@ -1377,9 +1469,9 @@ mod tests {
                 .get(&7)
                 .unwrap()
                 .quic_write_caps(true, 1450, MAX_DATAGRAM_SIZE);
-        assert!(
-            (1320..=1340).contains(&queued_caps.write_cap),
-            "expected bounded queued probe cap, got {queued_caps:?}"
+        assert_eq!(
+            (queued_caps.write_cap, queued_caps.fallback_cap),
+            (1200, 1200)
         );
 
         let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
@@ -1401,18 +1493,42 @@ mod tests {
             "once probe moves InFlight, ordinary send cap must return to 1200 B immediately"
         );
 
-        // Feed the probe packet from peer_rx into quic_cli and ACK back to verify Path 1.
-        std::thread::sleep(Duration::from_millis(20));
+        // Decode each packet separately so that only a packet actually
+        // carrying the independent probe may exceed the baseline.
+        let mut ordinary_seen = 0;
+        let mut probe_seen = false;
         let mut pkt_buf = [0u8; 4096];
-        while let Ok((len, _)) = peer_rx.recv_from(&mut pkt_buf) {
-            let _ = quic_cli.recv(
-                &mut pkt_buf[..len],
-                quiche::RecvInfo {
-                    from: server_addr,
-                    to: relay_addr,
-                },
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !probe_seen && Instant::now() < deadline {
+            let Ok((len, _)) = peer_rx.recv_from(&mut pkt_buf) else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            quic_cli
+                .recv(
+                    &mut pkt_buf[..len],
+                    quiche::RecvInfo {
+                        from: server_addr,
+                        to: relay_addr,
+                    },
+                )
+                .unwrap();
+            while let Ok(n) = quic_cli.dgram_recv(&mut wire) {
+                let frame = crate::datagram::decode_ref(&wire[..n]).unwrap();
+                if frame.context_id == crate::tunnel::ip_mtu::MIGRATED_PROBE_CONTEXT_ID {
+                    assert_eq!(ordinary_seen, 2);
+                    probe_seen = true;
+                } else {
+                    assert_eq!(frame.payload, &[ordinary_seen; 610]);
+                    ordinary_seen += 1;
+                }
+            }
+            assert!(
+                len <= 1200 || probe_seen,
+                "ordinary UDP packet was {len} bytes"
             );
         }
+        assert!(probe_seen);
         deliver_c2s(shard.connections.get_mut(&7).unwrap(), &mut quic_cli);
         assert!(
             shard

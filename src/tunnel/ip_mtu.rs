@@ -400,18 +400,29 @@ pub const fn migrated_ordinary_outer_udp_cap(path_validation: PathMtuValidation)
     }
 }
 
+/// The per-path counter is incremented once per serialized DATAGRAM frame.
+/// Only the next ordinal can use the probe allowance. Earlier frames still
+/// need the ordinary cap even if several of them fit into one QUIC packet.
+#[inline]
+pub const fn front_probe_cap(target: usize, sent: usize, outer: usize) -> Option<usize> {
+    match target.checked_sub(sent) {
+        Some(1) => Some(outer),
+        _ => None,
+    }
+}
+
 /// Outer UDP packet size cap applied to a single `quic.send()` call on
 /// `path_validation`, temporarily raising the limit to `probe_outer` when an
-/// independent >= 1280-byte migrated-path probe sits queued to transmit.
+/// independent >= 1280-byte migrated-path probe is first in the DATAGRAM queue.
 #[inline]
 pub const fn migrated_send_outer_udp_cap(
     path_validation: PathMtuValidation,
-    queued_probe_outer_len: Option<usize>,
+    front_probe_outer_len: Option<usize>,
 ) -> Option<usize> {
     let Some(ordinary_cap) = migrated_ordinary_outer_udp_cap(path_validation) else {
         return None;
     };
-    match queued_probe_outer_len {
+    match front_probe_outer_len {
         Some(probe_outer) => Some(if probe_outer > ordinary_cap {
             probe_outer
         } else {
@@ -430,7 +441,7 @@ pub const fn effective_quic_write_caps(
     listener_max_datagram_size: usize,
     hard_max_datagram_size: usize,
     path_validation: PathMtuValidation,
-    queued_probe_outer_len: Option<usize>,
+    front_probe_outer_len: Option<usize>,
 ) -> QuicWriteCaps {
     let preferred_write = if max_packet_size > listener_max_datagram_size {
         max_packet_size
@@ -443,7 +454,7 @@ pub const fn effective_quic_write_caps(
         hard_max_datagram_size
     };
     let uncapped_fallback_cap = hard_max_datagram_size;
-    match migrated_send_outer_udp_cap(path_validation, queued_probe_outer_len) {
+    match migrated_send_outer_udp_cap(path_validation, front_probe_outer_len) {
         Some(outer_cap) => QuicWriteCaps {
             write_cap: if uncapped_write_cap < outer_cap {
                 uncapped_write_cap
