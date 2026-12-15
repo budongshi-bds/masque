@@ -1073,6 +1073,57 @@
         "verification/models/limits.smt2"
       ],
       "scope": "Kani proves RFC 1071 chunk-split checksum invariance and receiver zero-sum self-cancellation (up to 8 symbolic bytes), plan_packet_too_big length/MTU/gateway/anti-loop safety over 64 symbolic prefix bytes (including all protocols 0..=255 and IPv6 extension-header chains including explicit RFC 4443 §2.4(e.2) Redirect type 137 suppression) and full symbolic addresses/gateways, total panic-freedom of encode_packet_too_big over arbitrary raw PacketTooBigPlan fields and slice bounds, compositional IPv4/IPv6 PTB encoding with DF=1, wire MTU, exact RFC 791/792/4443 checksum-slot equivalence, quoted-payload preservation, embedded-header roundtrip, and IcmpErrorLoop anti-loop, plus saturating/burst-bounded ptb_limiter_step, effective_h3_ip_mtu, validated_h3_ip_mtu (clamping dgram_max_writable_len by active PathStats::pmtu so unvalidated in-flight PMTU probe candidates cannot reach ConfirmedSufficient), validated_forwarding_h3_ip_mtu (bounding migrated-path forwarding MTU to verified_inner_mtu and verified_outer_mtu once probed and to QUIC's 1200-byte baseline while unverified/failed), effective_quic_write_caps / migrated_ordinary_outer_udp_cap / migrated_send_outer_udp_cap / max_dgram_payload_for_outer_udp_cap (proving ordinary QUIC serialization and BufferTooShort fallback caps on migrated paths never exceed verified_outer_mtu or 1200 B when unverified/failed, preventing multi-DATAGRAM coalescing overflow with front_probe_cap allowing extra space only for the next DATAGRAM ordinal), max_probable_h3_ip_mtu, 3-state DPLPMTUD IPv6 classification (ConfirmedSufficient/Probing/ConfirmedInsufficient via classify_h3_ipv6_mtu with symbolic PathMtuValidation forbidding unverified server-created migrated paths lacking native Pmtud from reaching ConfirmedSufficient solely from send ceiling), evaluate_migrated_probe_step, migrated_probe_loss_window_ms, and advance_probe_recheck_deadline_us (strict forward recheck timer progress before hard deadline), RFC 9484 §7.2 should_abort_h3_ipv6_tunnel, H2IpDrainState, validate_pmtud_max_probes, and should_revalidate_pmtu_on_migration helpers; Loom checks H2 FIN + control/PTB draining orderings; Z3 checks token-bucket refill and burst invariants; unit and live HTTP/2 & HTTP/3 integration tests (plus isolated Linux real-TUN E2E with default accept_local=0 across Tokio and io_uring) verify native QUIC DATAGRAM and capsule PTB responses, non-local reverse PTB source selection, H3 IP capsule oversize separation, IPv6 min-MTU deferral while probing vs stream termination before 200 on initial and migrated 1200-byte blackhole paths/narrow paths/deadline expiry (5s cap), verified-MTU forwarding and outer-UDP coalescing caps with ICMP PTB and 16-packet bursts on intermediate-MTU migrated paths, secondary-path validation after a short initial challenge, ordinary DATAGRAM and STREAM traffic ahead of the independent probe, H2 FIN PTB draining, and PMTU migration revalidation."
+    },
+    {
+      "id": "udp.bind.protocol",
+      "source": "draft-ietf-masque-connect-udp-listen §3 / §4 / §6 / §7",
+      "strength": "MUST",
+      "role": "UDP proxy",
+      "transport": [
+        "HTTP/2",
+        "HTTP/3"
+      ],
+      "precondition": "A client sends Extended CONNECT (:protocol = connect-udp) to */* or a concrete host/port with optional Connect-UDP-Bind and Capsule-Protocol Structured Field headers.",
+      "outcome": "Authenticate before feature gating or URI parsing (returning empty 404 under stealth Basic auth); treat non-boolean or duplicate Connect-UDP-Bind fields as absent per §6; gate */* with 501 when udp_proxy.enable_bind is false while falling back concrete requests to plain RFC 9298; bind local sockets to the selected non-wildcard IP (or configured bind_local_addresses) while advertising Proxy-Public-Address without leaking unconfigured listener IPs per §7; enforce even client Context ID parity, no reuse of closed Context IDs, no active-target duplicates, no Context ID 0 egress/ASSIGN in wildcard mode, uncompressed fallback vs compressed ingress precedence, close-time purging of queued unsent native datagrams and unstarted capsules per §3.3, exact max UDP payload enforcement, unicast and IPv4-mapped IPv6 policy checks, and bounded per-tunnel compression context tables across both HTTP/2 and HTTP/3 (Tokio and Linux io_uring).",
+      "owner": "UDP proxy",
+      "implementation": "src/tunnel/udp_bind/state.rs",
+      "tests": [
+        "bound_datagram_roundtrip_and_short_inputs",
+        "sf_boolean_parser_accepts_params_and_rejects_duplicates_or_invalid",
+        "proxy_public_address_formats_and_parses",
+        "bind_capsules_and_datagrams_preserve_order_across_all_splits",
+        "rejects_oversized_bind_control_and_zero_context_id",
+        "request_classification_matches_protocol_rules",
+        "context_table_enforces_parity_duplicates_capacity_close_and_precedence",
+        "resolve_egress_enforces_exact_udp_payload_limit_and_rejects_mapped_v6",
+        "select_bind_families_never_leaks_listener_ip_when_public_addresses_configured",
+        "close_purge_predicates_protect_partial_front_and_unrelated_entries",
+        "purge_bound_udp_context_output_drops_closed_native_and_unstarted_capsules_only",
+        "http3_udp_bind_wildcard_uncompressed_and_compressed_multiplexing",
+        "http3_udp_bind_concrete_target_fallback_and_request_gating",
+        "http3_udp_bind_policy_capacity_pipelining_and_protocol_aborts",
+        "http3_udp_bind_capsule_fallback_wire_order_and_fin_drain",
+        "http3_udp_bind_close_purges_queued_datagrams_under_backpressure",
+        "http3_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
+        "http3_udp_bind_account_narrowing_quota_and_revocation",
+        "http3_udp_bind_io_uring_roundtrip_and_policy_drop",
+        "http2_udp_bind_wildcard_uncompressed_and_compressed_multiplexing",
+        "http2_udp_bind_concrete_target_fallback_and_request_gating",
+        "http2_udp_bind_exact_payload_limit_pipelining_policy_and_fin_drain",
+        "http2_udp_bind_control_overflow_resets_only_the_blocked_stream",
+        "http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure",
+        "http2_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
+        "http2_udp_bind_account_narrowing_quota_and_revocation"
+      ],
+      "evidence": [
+        "production_udp_bind_capsule_roundtrip_and_rejection",
+        "production_udp_bind_datagram_codec_safety",
+        "production_udp_bind_header_and_uri_validation",
+        "udp_bind_request_classification",
+        "udp_bind_family_selection_invariants",
+        "udp_bind_context_table_invariants"
+      ],
+      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), HTTP/2 ASSIGN disposition at zero and positive control reply capacity, close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, stream-local reset on HTTP/2 control queue overflow with a zero response window, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
     }
   ],
   "concurrency": [

@@ -21,6 +21,15 @@ pub fn encode(frame: &CapsuleFrame, buf: &mut Vec<u8>) {
             let value = encode_address_ranges(ranges);
             encode_raw(CAPSULE_ROUTE_ADVERTISEMENT, &value, buf);
         }
+        CapsuleFrame::CompressionAssign(assign) => {
+            encode_compression_assign(assign, buf);
+        }
+        CapsuleFrame::CompressionAck(context_id) => {
+            encode_compression_ack(*context_id, buf);
+        }
+        CapsuleFrame::CompressionClose(context_id) => {
+            encode_compression_close(*context_id, buf);
+        }
         CapsuleFrame::Unknown {
             capsule_type,
             value,
@@ -28,6 +37,51 @@ pub fn encode(frame: &CapsuleFrame, buf: &mut Vec<u8>) {
             encode_raw(*capsule_type, value, buf);
         }
     }
+}
+
+/// Encode a `COMPRESSION_ASSIGN` capsule into `buf`.
+pub fn encode_compression_assign(assign: &CompressionAssign, buf: &mut impl bytes::BufMut) {
+    let context_len = varint::encoded_len(assign.context_id).expect("context_id fits varint");
+    let value_len = context_len
+        + 1
+        + match assign.target {
+            CompressionTarget::Uncompressed => 0,
+            CompressionTarget::V4(_, _) => 6,
+            CompressionTarget::V6(_, _) => 18,
+        };
+    varint::encode_to_buf(CAPSULE_COMPRESSION_ASSIGN, buf).expect("capsule type fits varint");
+    varint::encode_to_buf(value_len as u64, buf).expect("capsule length fits varint");
+    varint::encode_to_buf(assign.context_id, buf).expect("context_id fits varint");
+    match assign.target {
+        CompressionTarget::Uncompressed => buf.put_u8(0),
+        CompressionTarget::V4(ip, port) => {
+            buf.put_u8(4);
+            buf.put_slice(&ip.octets());
+            buf.put_u16(port);
+        }
+        CompressionTarget::V6(ip, port) => {
+            buf.put_u8(6);
+            buf.put_slice(&ip.octets());
+            buf.put_u16(port);
+        }
+    }
+}
+
+/// Encode a `COMPRESSION_ACK` capsule into `buf`.
+pub fn encode_compression_ack(context_id: u64, buf: &mut impl bytes::BufMut) {
+    encode_context_only_capsule(CAPSULE_COMPRESSION_ACK, context_id, buf);
+}
+
+/// Encode a `COMPRESSION_CLOSE` capsule into `buf`.
+pub fn encode_compression_close(context_id: u64, buf: &mut impl bytes::BufMut) {
+    encode_context_only_capsule(CAPSULE_COMPRESSION_CLOSE, context_id, buf);
+}
+
+fn encode_context_only_capsule(capsule_type: u64, context_id: u64, buf: &mut impl bytes::BufMut) {
+    let context_len = varint::encoded_len(context_id).expect("context_id fits varint");
+    varint::encode_to_buf(capsule_type, buf).expect("capsule type fits varint");
+    varint::encode_to_buf(context_len as u64, buf).expect("capsule length fits varint");
+    varint::encode_to_buf(context_id, buf).expect("context_id fits varint");
 }
 
 /// Encode a DATAGRAM capsule directly from its HTTP Datagram payload.

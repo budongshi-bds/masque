@@ -12,7 +12,7 @@ a staging environment.
 ## Features
 
 - Standard CONNECT for TCP streams
-- CONNECT-UDP ([RFC 9298]) using HTTP Datagrams
+- CONNECT-UDP ([RFC 9298]) and opt-in CONNECT-UDP Bind (`draft-ietf-masque-connect-udp-listen`) using HTTP Datagrams
 - CONNECT-IP ([RFC 9484]) with Linux TUN integration
 - HTTP/3 over UDP for performance, plus HTTP/2 Extended CONNECT and the
   `cf-connect-ip` CONNECT-IP dialect over TCP/TLS as compatibility fallbacks
@@ -323,7 +323,7 @@ upgrades, and diagnostics.
 | Protocol | Transport | Authentication | Verification evidence |
 | --- | --- | --- | --- |
 | CONNECT (TCP) | HTTP/3 or HTTP/2 | Basic or client certificate | HTTP/2 and HTTP/3 integration and probe tests. |
-| CONNECT-UDP | HTTP/3 datagrams or HTTP/2 capsules | Basic or client certificate | HTTP/2 and HTTP/3 integration and probe tests. |
+| CONNECT-UDP | HTTP/3 datagrams or HTTP/2 capsules | Basic or client certificate | HTTP/2 and HTTP/3 integration and probe tests; opt-in `CONNECT-UDP Bind` multiplexed socket & compression tests. |
 | CONNECT-IP (RFC 9484) | HTTP/3 datagrams or HTTP/2 capsules | Basic or client certificate | Protocol setup and address assignment are tested; forwarding requires Linux TUN and host routing. |
 | `cf-connect-ip` | HTTP/3 datagrams or HTTP/2 capsules | Basic or client certificate | Synthetic interoperability tests cover certificate authentication and address assignment; see [testing](docs/testing.md#connect-ip-interoperability). |
 

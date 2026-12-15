@@ -4,5 +4,6 @@ pub mod dns;
 pub mod icmp;
 pub mod ip_packet;
 pub mod retry;
+pub mod udp_bind;
 pub mod uri;
 pub mod varint;

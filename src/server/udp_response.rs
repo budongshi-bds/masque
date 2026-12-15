@@ -1,5 +1,7 @@
 //! Bounded HTTP/3 target UDP responses without cross-thread slab contention.
 
+use std::net::SocketAddr;
+
 use bytes::{Bytes, BytesMut};
 
 use crate::datagram::DatagramHeader;
@@ -8,7 +10,13 @@ use crate::net::target_udp::TargetRecvBatch;
 pub(super) struct UdpResponse {
     pub(super) connection_index: u64,
     pub(super) stream_id: u64,
-    pub(super) datagrams: std::io::Result<UdpDatagrams>,
+    pub(super) payload: std::io::Result<UdpResponsePayload>,
+}
+
+#[derive(Debug)]
+pub(super) enum UdpResponsePayload {
+    Connected(UdpDatagrams),
+    Bound { peer: SocketAddr, payload: Bytes },
 }
 
 #[derive(Debug, PartialEq, Eq)]

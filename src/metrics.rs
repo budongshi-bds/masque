@@ -687,6 +687,18 @@ impl ListenerMetrics {
             )
             .unwrap();
         }
+        render_value(
+            out,
+            "masque_udp_bind_policy_drops_total",
+            label,
+            self.sum(|shard| &*shard.udp_bind_policy_drops),
+        );
+        render_value(
+            out,
+            "masque_udp_bind_no_context_drops_total",
+            label,
+            self.sum(|shard| &*shard.udp_bind_no_context_drops),
+        );
     }
 }
 
@@ -786,6 +798,8 @@ define_shard_metrics! {
         dropped_ip_tun_oversize,
         ip_icmp_ptb_to_client,
         ip_icmp_ptb_to_tun,
+        udp_bind_policy_drops,
+        udp_bind_no_context_drops,
     ],
 }
 
@@ -1082,6 +1096,20 @@ impl ShardMetrics {
     pub(crate) fn record_icmp_ptb_to_tun(&self, packets: usize) {
         if self.enabled && packets != 0 {
             self.ip_icmp_ptb_to_tun.fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_udp_bind_policy_drop(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.udp_bind_policy_drops
+                .fetch_add(packets as u64, RELAXED);
+        }
+    }
+
+    pub(crate) fn record_udp_bind_no_context_drop(&self, packets: usize) {
+        if self.enabled && packets != 0 {
+            self.udp_bind_no_context_drops
+                .fetch_add(packets as u64, RELAXED);
         }
     }
 
@@ -1387,6 +1415,16 @@ const LISTENER_METRIC_HEADERS: &str = prometheus_headers![
     (
         "masque_ip_icmp_ptb_sent_total",
         "ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big errors emitted for oversized CONNECT-IP traffic.",
+        "counter"
+    ),
+    (
+        "masque_udp_bind_policy_drops_total",
+        "Bound CONNECT-UDP packets or context assignments dropped due to destination target policy.",
+        "counter"
+    ),
+    (
+        "masque_udp_bind_no_context_drops_total",
+        "Inbound bound CONNECT-UDP packets dropped without an active matching compressed or uncompressed context.",
         "counter"
     ),
 ];

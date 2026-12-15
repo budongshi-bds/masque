@@ -4,9 +4,18 @@ use std::borrow::Cow;
 
 use super::decoder::DecodeError;
 use super::{
-    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM, CAPSULE_ROUTE_ADVERTISEMENT,
+    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_COMPRESSION_ACK,
+    CAPSULE_COMPRESSION_ASSIGN, CAPSULE_COMPRESSION_CLOSE, CAPSULE_DATAGRAM,
+    CAPSULE_ROUTE_ADVERTISEMENT,
 };
 use crate::varint;
+
+#[derive(Clone, Copy)]
+enum ControlKind {
+    None,
+    Ip(usize),
+    UdpBind(usize),
+}
 
 /// A bounded DATAGRAM decoder that skips other capsule values without buffering.
 pub struct DatagramCapsules {
@@ -15,7 +24,7 @@ pub struct DatagramCapsules {
     remaining: u64,
     value: Option<Vec<u8>>,
     limit: usize,
-    control_limit: Option<usize>,
+    controls: ControlKind,
     kind: u64,
 }
 
@@ -28,14 +37,21 @@ impl DatagramCapsules {
             remaining: 0,
             value: None,
             limit,
-            control_limit: None,
+            controls: ControlKind::None,
             kind: CAPSULE_DATAGRAM,
         }
     }
 
     pub(super) fn with_ip_controls(limit: usize, control_limit: usize) -> Self {
         Self {
-            control_limit: Some(control_limit),
+            controls: ControlKind::Ip(control_limit),
+            ..Self::new(limit)
+        }
+    }
+
+    pub(crate) fn with_udp_bind_controls(limit: usize, control_limit: usize) -> Self {
+        Self {
+            controls: ControlKind::UdpBind(control_limit),
             ..Self::new(limit)
         }
     }
@@ -167,12 +183,17 @@ impl DatagramCapsules {
     }
 
     #[inline]
-    fn limit_for_kind(&self, kind: u64) -> Option<usize> {
-        match kind {
-            CAPSULE_DATAGRAM => Some(self.limit),
-            CAPSULE_ADDRESS_ASSIGN | CAPSULE_ADDRESS_REQUEST | CAPSULE_ROUTE_ADVERTISEMENT => {
-                self.control_limit
-            }
+    pub(crate) fn limit_for_kind(&self, kind: u64) -> Option<usize> {
+        match (kind, self.controls) {
+            (CAPSULE_DATAGRAM, _) => Some(self.limit),
+            (
+                CAPSULE_ADDRESS_ASSIGN | CAPSULE_ADDRESS_REQUEST | CAPSULE_ROUTE_ADVERTISEMENT,
+                ControlKind::Ip(limit),
+            ) => Some(limit),
+            (
+                CAPSULE_COMPRESSION_ASSIGN | CAPSULE_COMPRESSION_ACK | CAPSULE_COMPRESSION_CLOSE,
+                ControlKind::UdpBind(limit),
+            ) => Some(limit),
             _ => None,
         }
     }

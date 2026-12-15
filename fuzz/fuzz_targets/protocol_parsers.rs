@@ -68,6 +68,15 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    let mut udp_bind = masque_wire::capsule::udp_bind::UdpBindCapsules::new(64 * 1024);
+    for chunk in data.chunks(chunk_size) {
+        if udp_bind.decode(chunk).is_err() {
+            break;
+        }
+    }
+    let _ = masque_wire::udp_bind::decode_uncompressed_payload(data);
+    let _ = masque_wire::udp_bind::parse_sf_boolean_value(data);
+
     if let Ok(text) = std::str::from_utf8(data) {
         let mut dns_query = Vec::new();
         let _ = dns::encode_query(0, text, dns::RecordType::A, &mut dns_query);
@@ -77,6 +86,11 @@ fuzz_target!(|data: &[u8]| {
             text,
             "/.well-known/masque/udp/{target_host}/{target_port}/",
         );
+        let _ = masque_wire::uri::parse_udp_request_path(
+            text,
+            "/.well-known/masque/udp/{target_host}/{target_port}/",
+        );
+        let _ = masque_wire::udp_bind::parse_proxy_public_address(text);
         let _ = masque_wire::uri::parse_ip_path(text, "/.well-known/masque/ip/{target}/{ipproto}/");
         let _ = masque_wire::uri::parse_ip_path(text, "/vpn{?target,ipproto}");
         let _ = masque_wire::uri::validate_ip_template(text);

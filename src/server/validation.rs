@@ -359,6 +359,14 @@ pub(super) fn validate_server_config(
         MAX_TARGET_CONNECT_TIMEOUT_SECS,
         "",
     )?;
+    ensure_range(
+        "udp_proxy.bind_max_contexts",
+        config.udp_proxy.bind_max_contexts,
+        1,
+        crate::tunnel::udp_bind::state::MAX_BIND_MAX_CONTEXTS,
+        "",
+    )?;
+    validate_udp_bind_config(&config.udp_proxy, &listeners)?;
     if config.quic.retry_connection_threshold == 0 {
         anyhow::bail!("quic.retry_connection_threshold must be at least 1");
     }
@@ -664,6 +672,66 @@ pub(super) fn validate_server_config(
     })
 }
 
+fn validate_bind_address_list(field: &str, addrs: &[IpAddr]) -> anyhow::Result<(bool, bool)> {
+    let mut seen_v4 = false;
+    let mut seen_v6 = false;
+    for (index, &ip) in addrs.iter().enumerate() {
+        if let IpAddr::V6(v6) = ip
+            && v6.to_ipv4_mapped().is_some()
+        {
+            anyhow::bail!("{field}[{index}] ({ip}) must use native IPv4 or IPv6 syntax");
+        }
+        if ip.is_unspecified() || ip.is_multicast() {
+            anyhow::bail!("{field}[{index}] ({ip}) must not be unspecified or multicast");
+        }
+        match ip {
+            IpAddr::V4(_) => {
+                if seen_v4 {
+                    anyhow::bail!("{field} may specify at most one IPv4 address");
+                }
+                seen_v4 = true;
+            }
+            IpAddr::V6(_) => {
+                if seen_v6 {
+                    anyhow::bail!("{field} may specify at most one IPv6 address");
+                }
+                seen_v6 = true;
+            }
+        }
+    }
+    Ok((seen_v4, seen_v6))
+}
+
+fn validate_udp_bind_config(
+    udp: &crate::config::UdpProxySection,
+    listeners: &[ListenerPlan],
+) -> anyhow::Result<()> {
+    let (pub_v4, pub_v6) = validate_bind_address_list(
+        "udp_proxy.bind_public_addresses",
+        &udp.bind_public_addresses,
+    )?;
+    let (local_v4, local_v6) =
+        validate_bind_address_list("udp_proxy.bind_local_addresses", &udp.bind_local_addresses)?;
+    if (local_v4 && !pub_v4) || (local_v6 && !pub_v6) {
+        anyhow::bail!(
+            "udp_proxy.bind_local_addresses requires a matching address family in udp_proxy.bind_public_addresses"
+        );
+    }
+
+    if udp.enabled
+        && udp.enable_bind
+        && udp.bind_public_addresses.is_empty()
+        && listeners
+            .iter()
+            .any(|plan| plan.listener.listen_addr.ip().is_unspecified())
+    {
+        anyhow::bail!(
+            "udp_proxy.enable_bind requires udp_proxy.bind_public_addresses when any listener binds an unspecified address"
+        );
+    }
+    Ok(())
+}
+
 fn validate_dns_config(dns: &crate::config::DnsSection) -> anyhow::Result<()> {
     const MAX_DNS_TIMEOUT_SECS: u64 = 30;
     const MAX_DNS_CONCURRENT_LOOKUPS: usize = 4096;
@@ -871,6 +939,75 @@ mod tests {
                 )
                 .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn validates_udp_bind_config_bounds_and_public_addresses() {
+        let dir = crate::test_support::TempDir::new("validate-udp-bind");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let base = || {
+            let mut cfg = crate::config::ServerConfig::default();
+            cfg.tls.cert_path = cert.clone();
+            cfg.tls.key_path = key.clone();
+            cfg.listeners[0].auth.enabled = false;
+            cfg.ip_proxy.enabled = false;
+            cfg.listeners[0].listen_addr = "127.0.0.1:443".parse().unwrap();
+            cfg
+        };
+
+        for bad_ctx in [0, 257] {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_max_contexts = bad_ctx;
+            assert!(super::validate_server_config(&cfg).is_err(), "{bad_ctx}");
+        }
+        for bad_ip in ["0.0.0.0", "::", "224.0.0.1", "ff02::1", "::ffff:192.0.2.1"] {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_public_addresses = vec![bad_ip.parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err(), "{bad_ip}");
+
+            let mut local_cfg = base();
+            local_cfg.udp_proxy.bind_public_addresses =
+                vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+            local_cfg.udp_proxy.bind_local_addresses = vec![bad_ip.parse().unwrap()];
+            assert!(
+                super::validate_server_config(&local_cfg).is_err(),
+                "{bad_ip}"
+            );
+        }
+        {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_public_addresses = vec![
+                "192.0.2.1".parse().unwrap(),
+                "198.51.100.1".parse().unwrap(),
+            ];
+            assert!(super::validate_server_config(&cfg).is_err());
+        }
+        {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_public_addresses =
+                vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+            cfg.udp_proxy.bind_local_addresses =
+                vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+        }
+        {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_local_addresses = vec!["10.0.0.5".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+            cfg.udp_proxy.bind_public_addresses = vec!["2001:db8::1".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+            cfg.udp_proxy.bind_public_addresses = vec!["203.0.113.10".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_ok());
+        }
+        {
+            let mut cfg = base();
+            cfg.listeners[0].listen_addr = "0.0.0.0:443".parse().unwrap();
+            cfg.udp_proxy.enable_bind = true;
+            assert!(super::validate_server_config(&cfg).is_err());
+            cfg.udp_proxy.bind_public_addresses = vec!["192.0.2.1".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_ok());
         }
     }
 }

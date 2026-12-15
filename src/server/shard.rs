@@ -19,6 +19,8 @@ pub(super) struct Shard {
     pub(super) listener_shards: usize,
     pub(super) listener_cids: shard_packets::ListenerCids,
     pub(super) shared: Arc<Shared>,
+    /// Bound UDP listener socket address for this shard.
+    pub(super) listen_addr: SocketAddr,
     /// Counters owned by this shard and aggregated per listener while scraping.
     pub(super) metrics: Arc<ShardMetrics>,
     pub(super) socket: Option<QuicUdpSocket>,
@@ -204,6 +206,7 @@ impl Shard {
                 index - listener_shard_index,
             ),
             shared,
+            listen_addr: bound_addr,
             metrics,
             socket: Some(socket),
             quic_config,

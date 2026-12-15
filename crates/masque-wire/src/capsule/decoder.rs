@@ -103,7 +103,7 @@ impl Default for CapsuleDecoder {
 }
 
 /// Try to decode one capsule from `buf`. Returns `(frame, bytes_consumed)`.
-fn try_decode_one(
+pub(crate) fn try_decode_one(
     buf: &[u8],
     max_capsule_size: usize,
 ) -> Result<(CapsuleFrame, usize), DecodeError> {
@@ -158,11 +158,98 @@ pub(super) fn parse_capsule_value(
             Ok(CapsuleFrame::RouteAdvertisement(ranges))
         }
 
+        CAPSULE_COMPRESSION_ASSIGN => Ok(CapsuleFrame::CompressionAssign(
+            parse_compression_assign(value)?,
+        )),
+
+        CAPSULE_COMPRESSION_ACK => Ok(CapsuleFrame::CompressionAck(parse_nonzero_context_id(
+            value,
+            "COMPRESSION_ACK",
+        )?)),
+
+        CAPSULE_COMPRESSION_CLOSE => Ok(CapsuleFrame::CompressionClose(parse_nonzero_context_id(
+            value,
+            "COMPRESSION_CLOSE",
+        )?)),
+
         _ => Ok(CapsuleFrame::Unknown {
             capsule_type,
             value: value.to_vec(),
         }),
     }
+}
+
+/// Parse a `COMPRESSION_ASSIGN` value without allocating error strings.
+pub(crate) fn decode_compression_assign_payload(
+    buf: &[u8],
+) -> Result<CompressionAssign, &'static str> {
+    let (context_id, rlen) =
+        varint::decode(buf).map_err(|_| "truncated COMPRESSION_ASSIGN context_id")?;
+    if context_id == 0 {
+        return Err("COMPRESSION_ASSIGN context_id must be nonzero");
+    }
+    let rest = &buf[rlen..];
+    let (&ip_version, addr_and_port) = rest
+        .split_first()
+        .ok_or("missing COMPRESSION_ASSIGN ip_version")?;
+    let target = match ip_version {
+        0 => {
+            if !addr_and_port.is_empty() {
+                return Err("trailing bytes after uncompressed COMPRESSION_ASSIGN");
+            }
+            CompressionTarget::Uncompressed
+        }
+        4 => {
+            if addr_and_port.len() != 6 {
+                return Err("invalid IPv4 COMPRESSION_ASSIGN length");
+            }
+            let ip = Ipv4Addr::new(
+                addr_and_port[0],
+                addr_and_port[1],
+                addr_and_port[2],
+                addr_and_port[3],
+            );
+            let port = u16::from_be_bytes([addr_and_port[4], addr_and_port[5]]);
+            CompressionTarget::V4(ip, port)
+        }
+        6 => {
+            if addr_and_port.len() != 18 {
+                return Err("invalid IPv6 COMPRESSION_ASSIGN length");
+            }
+            let octets: [u8; 16] = addr_and_port[..16].try_into().unwrap();
+            let port = u16::from_be_bytes([addr_and_port[16], addr_and_port[17]]);
+            CompressionTarget::V6(Ipv6Addr::from(octets), port)
+        }
+        _ => return Err("invalid COMPRESSION_ASSIGN ip_version"),
+    };
+    Ok(CompressionAssign { context_id, target })
+}
+
+/// Parse a `COMPRESSION_ASSIGN` capsule payload (`Context ID || IP Version || [IP || Port]`).
+fn parse_compression_assign(buf: &[u8]) -> Result<CompressionAssign, DecodeError> {
+    decode_compression_assign_payload(buf).map_err(|msg| DecodeError::Malformed(msg.into()))
+}
+
+/// Parse a nonzero `Context ID` varint filling the exact slice without allocating.
+#[cfg_attr(not(kani), allow(dead_code))]
+pub(crate) fn decode_nonzero_context_id_payload(buf: &[u8]) -> Option<u64> {
+    let (context_id, rlen) = varint::decode(buf).ok()?;
+    (rlen == buf.len() && context_id != 0).then_some(context_id)
+}
+
+/// Parse a `COMPRESSION_ACK` or `COMPRESSION_CLOSE` payload (`Context ID` varint, exact length).
+fn parse_nonzero_context_id(buf: &[u8], name: &str) -> Result<u64, DecodeError> {
+    let (context_id, rlen) =
+        varint::decode(buf).map_err(|_| DecodeError::Malformed(format!("truncated {name}")))?;
+    if rlen != buf.len() {
+        return Err(DecodeError::Malformed(format!("trailing bytes in {name}")));
+    }
+    if context_id == 0 {
+        return Err(DecodeError::Malformed(format!(
+            "{name} context_id must be nonzero"
+        )));
+    }
+    Ok(context_id)
 }
 
 /// Parse an ADDRESS_REQUEST and its request-specific field constraints.

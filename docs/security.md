@@ -119,6 +119,8 @@ native and mapped spellings therefore share the same allow/deny decision.
 
 Disable TCP, UDP, or IP proxy sections that are not required.
 
+`CONNECT-UDP Bind` (`udp_proxy.enable_bind`) defaults to `false` (opt-in). Because request authentication always runs before header/URI feature checks, unauthenticated `*/*` or `Connect-UDP-Bind` probes under Basic mode continue returning the exact same empty `404` as unsupported requests. When enabled, per-tunnel compression context tables are bounded by `udp_proxy.bind_max_contexts` and monotonic seen-ID limits, non-unicast and loopback targets are filtered on both egress and unsolicited ingress paths, and configured `bind_public_addresses` never fall back to exposing an internal listener IP of the other family.
+
 Target DNS calls share a bounded global permit pool (`dns.max_concurrent_lookups`,
 default 128) across all listeners and eight permits per connection. In the
 default `dns.mode = "async"` path, DNS queries run over cancel-safe async

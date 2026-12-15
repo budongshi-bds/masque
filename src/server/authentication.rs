@@ -276,6 +276,7 @@ impl Shard {
                 auth: self.auth.as_deref(),
                 identity: client.identity.as_deref(),
                 first_auth_deadline: &mut client.first_auth_deadline,
+                enable_udp_bind: self.config.udp_proxy.enable_bind,
             };
             Self::dispatch_connect(
                 h3,
@@ -317,12 +318,26 @@ impl Shard {
                     pending.client_finished = true;
                 }
             }
-            if let Some((pending_stream, _, header, account)) = pending_setups.udp.last() {
+            if let Some((pending_stream, mode, header, account)) = pending_setups.udp.last() {
                 debug_assert_eq!(*pending_stream, stream_id);
-                let mut pending_udp = crate::tunnel::udp::PendingUdpTunnel::with_early_datagrams(
-                    *header,
-                    early_udp_datagrams.unwrap_or_default(),
-                );
+                let bound_wildcard =
+                    matches!(mode, crate::tunnel::udp_bind::UdpRequestMode::BoundWildcard);
+                let early = early_udp_datagrams.unwrap_or_default();
+                if bound_wildcard && early.len() > 0 {
+                    pending_setups.udp.pop();
+                    client.request_datagrams.remove(&stream_id);
+                    for direction in [quiche::Shutdown::Read, quiche::Shutdown::Write] {
+                        let _ = client.quic.stream_shutdown(
+                            stream_id,
+                            direction,
+                            crate::datagram::H3_DATAGRAM_ERROR,
+                        );
+                    }
+                    return;
+                }
+                let mut pending_udp =
+                    crate::tunnel::udp::PendingUdpTunnel::with_early_datagrams(*header, early);
+                pending_udp.set_bound_wildcard(bound_wildcard);
                 pending_udp.basic_account = account.clone();
                 client.streams.insert(stream_id, pending_udp);
             }
