@@ -512,6 +512,18 @@ pub enum AssignOutcome {
     AbortStream,
 }
 
+impl AssignOutcome {
+    /// Every valid ASSIGN needs an ACK or CLOSE. If it cannot be queued,
+    /// abort this stream instead of waiting for peer flow control (§9).
+    pub fn with_reply_capacity(self, available: usize) -> Self {
+        if available == 0 {
+            Self::AbortStream
+        } else {
+            self
+        }
+    }
+}
+
 /// Result of handling a client `COMPRESSION_ACK` capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AckOutcome {

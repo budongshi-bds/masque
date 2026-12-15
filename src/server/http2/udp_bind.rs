@@ -39,7 +39,9 @@ use crate::wire_udp_bind::{
 };
 
 const MAX_UDP_PAYLOAD: usize = 65_527;
-const MAX_CONTROL_RESPONSES: usize = 64;
+// Accommodate pipelined assignments before the writer gets its first poll.
+// At most one additional reply can be in the flow-controlled writer.
+const MAX_CONTROL_RESPONSES: usize = 128;
 const INGRESS_QUEUE_CAPACITY: usize = 256;
 
 struct AbortOnDrop(Vec<JoinHandle<()>>);
@@ -213,7 +215,6 @@ pub(super) async fn serve(
     let activity = Arc::new(Activity::new());
     let mut decoder = UdpBindCapsules::new(max_payload + MAX_BOUND_UDP_CONTEXT_HEADER_LEN);
     let (control_tx, mut control_rx) = mpsc::channel::<Bytes>(MAX_CONTROL_RESPONSES);
-    let mut control_tx = Some(control_tx);
 
     let client_to_target = {
         let contexts = Arc::clone(&contexts);
@@ -287,11 +288,14 @@ pub(super) async fn serve(
                                 let mut table = contexts.lock().expect("udp bind table poisoned");
                                 match frame {
                                     CapsuleFrame::CompressionAssign(assign) => {
-                                        match table.on_compression_assign(
+                                        let outcome = table.on_compression_assign(
                                             assign_input_from_wire(assign),
                                             |peer| policy.is_allowed_socket(peer),
                                             |is_v4| if is_v4 { has_v4 } else { has_v6 },
-                                        ) {
+                                        );
+                                        // The reader is the only producer. The writer can only
+                                        // increase the available capacity between here and try_send.
+                                        match outcome.with_reply_capacity(control_tx.capacity()) {
                                             AssignOutcome::Ack(id) => {
                                                 let mut out = Vec::with_capacity(12);
                                                 encoder::encode_compression_ack(id, &mut out);
@@ -310,7 +314,7 @@ pub(super) async fn serve(
                                             }
                                             AssignOutcome::AbortStream => {
                                                 return Err(RelayError::Protocol(anyhow::anyhow!(
-                                                    "malformed or duplicate COMPRESSION_ASSIGN"
+                                                    "invalid COMPRESSION_ASSIGN or control reply queue full"
                                                 )));
                                             }
                                         }
@@ -337,18 +341,12 @@ pub(super) async fn serve(
                                 }
                             };
                             activity.touch();
-                            if let Some(reply) = reply
-                                && control_tx
-                                    .as_ref()
-                                    .expect("control_tx open while reading")
-                                    .send(reply)
-                                    .await
-                                    .is_err()
-                            {
-                                return Err(RelayError::Target(std::io::Error::new(
-                                    std::io::ErrorKind::BrokenPipe,
-                                    "CONNECT-UDP Bind response task exited before control reply",
-                                )));
+                            if let Some(reply) = reply {
+                                control_tx.try_send(reply).map_err(|_| {
+                                    RelayError::Protocol(anyhow::anyhow!(
+                                        "failed to queue CONNECT-UDP Bind control reply"
+                                    ))
+                                })?;
                             }
                         }
                     }
@@ -360,7 +358,7 @@ pub(super) async fn serve(
                     "request ended with a truncated capsule"
                 )));
             }
-            control_tx.take();
+            drop(control_tx);
             Ok::<_, RelayError>(())
         }
     };

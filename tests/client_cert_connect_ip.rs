@@ -2273,13 +2273,6 @@ fn http3_udp_capsules_handle_early_fragmented_data_and_small_response_windows() 
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let target_addr = target.local_addr().unwrap();
-    let echo = std::thread::spawn(move || {
-        let mut buf = [0; 8192];
-        for _ in 0..3 {
-            let (len, peer) = target.recv_from(&mut buf).unwrap();
-            target.send_to(&buf[..len], peer).unwrap();
-        }
-    });
     let mut config = ServerConfig::default();
     config.tls.cert_path = cert;
     config.tls.key_path = key_path;
@@ -2316,6 +2309,15 @@ fn http3_udp_capsules_handle_early_fragmented_data_and_small_response_windows() 
         "Basic {}",
         STANDARD.encode(format!("{BASIC_USERNAME}:{BASIC_PASSWORD}"))
     );
+    // Start the target's receive timeout after password hashing, server
+    // startup and the handshake, immediately before the first request.
+    let echo = std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        for _ in 0..3 {
+            let (len, peer) = target.recv_from(&mut buf).unwrap();
+            target.send_to(&buf[..len], peer).unwrap();
+        }
+    });
     for marker in [0xab, 0xef, 0xcd] {
         let headers = [
             quiche::h3::Header::new(b":method", b"CONNECT"),

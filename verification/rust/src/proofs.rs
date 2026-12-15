@@ -2598,6 +2598,24 @@ fn udp_bind_context_table_invariants() {
         );
     }
 
+    // All ASSIGN replies share the same HTTP/2 backpressure rule, even
+    // rejections. Extra capacity must never revive a malformed assignment.
+    use udp_bind_state::AssignOutcome;
+    let reply_id: u64 = kani::any();
+    let available: usize = kani::any();
+    let outcome = match kani::any::<u8>() {
+        0 => AssignOutcome::Ack(reply_id),
+        1 => AssignOutcome::ClosePolicy(reply_id),
+        2 => AssignOutcome::CloseCapacityOrFamily(reply_id),
+        _ => AssignOutcome::AbortStream,
+    };
+    let action = outcome.with_reply_capacity(available);
+    if available == 0 {
+        assert_eq!(action, AssignOutcome::AbortStream);
+    } else {
+        assert_eq!(action, outcome);
+    }
+
     // Phase 3: COMPRESSION_CLOSE queue purging never breaks partial front capsules,
     // control capsules, or sibling contexts/streams, while removing all unstarted closed entries.
     let index: usize = kani::any();

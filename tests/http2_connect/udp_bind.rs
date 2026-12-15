@@ -1098,6 +1098,60 @@ async fn connect_h2_with_stream_window(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_udp_bind_control_overflow_resets_only_the_blocked_stream() {
+    let files = TestFiles::new();
+    let (addr, _, server) = spawn_h2_with_obs(h2_bind_config(&files, true, 256)).await;
+    let (client, driver) = connect_h2_with_stream_window(addr, 0).await;
+    let request = || udp_bind_request("/.well-known/masque/udp/*/*/", &["?1"], &["?1"], None);
+    let (response, mut request_body) = client
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), false)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    // No response DATA can drain. Allow for 128 queued replies and one
+    // already held by the writer. All assignments fit the context table.
+    let mut wire = Vec::new();
+    for i in 1..=130u16 {
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2 * u64::from(i),
+                target: compression_target(SocketAddr::from(([127, 0, 0, 1], 20_000 + i))),
+            }),
+            &mut wire,
+        );
+    }
+    request_body.send_data(Bytes::from(wire), false).unwrap();
+    assert_eq!(
+        wait_for_h2_reset(&mut body).await,
+        h2::Reason::PROTOCOL_ERROR
+    );
+
+    // HEADERS on another stream are independent of the zero DATA window.
+    let (next, _body) = client
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), false)
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(H2_TIMEOUT, next)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    driver.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure() {
     // Exercise both:
     // 1. Exact boundary (2014B = 2 * 3B ACK + 2 * 1004B compressed CID 2 capsule):

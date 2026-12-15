@@ -1110,6 +1110,7 @@
         "http2_udp_bind_wildcard_uncompressed_and_compressed_multiplexing",
         "http2_udp_bind_concrete_target_fallback_and_request_gating",
         "http2_udp_bind_exact_payload_limit_pipelining_policy_and_fin_drain",
+        "http2_udp_bind_control_overflow_resets_only_the_blocked_stream",
         "http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure",
         "http2_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
         "http2_udp_bind_account_narrowing_quota_and_revocation"
@@ -1122,7 +1123,7 @@
         "udp_bind_family_selection_invariants",
         "udp_bind_context_table_invariants"
       ],
-      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
+      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), HTTP/2 ASSIGN disposition at zero and positive control reply capacity, close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, stream-local reset on HTTP/2 control queue overflow with a zero response window, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
     }
   ],
   "concurrency": [
