@@ -67,6 +67,19 @@ was installed globally.
    This is advice, not authorization or a supported remote configuration
    operation; do not change settings during a release rollout.
 
+## Upgrading to 0.2.0
+
+Preserve the original configuration and baseline probe for rollback. Older
+servers reject new settings. Use \`diagnose\` for on-disk hints and report
+changes in default DNS resolution, account revocation or IPv6 MTU separately
+from verified traffic. Check a permitted hostname if the deployment depends
+on split DNS. A password rotation or policy reload can close live tunnels.
+Do not edit remote configuration as part of a rollout.
+
+Use [probe extensions](references/inventory.md#optional-020-probes) only for
+explicitly enabled features. Keep negotiation-only results separate from
+forwarding evidence. Never publish probe endpoints or raw diagnostics.
+
 For releases with BBR2 as the QUIC default, fresh configurations use BBR2.
 Explicit `quic.cc_algorithm` values remain authoritative; configurations that
 omit it adopt the default of the installed version. Before upgrades, explain

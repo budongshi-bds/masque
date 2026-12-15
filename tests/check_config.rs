@@ -1256,3 +1256,59 @@ upstreams = [
     valid_cfg.dns.ca_cert_path = Some(dir.path().join("missing-ca.crt"));
     assert!(masque::server::validate_config(&valid_cfg).is_err());
 }
+
+#[test]
+fn v018_template_passes_upgrade_preflight_without_new_keys() {
+    let dir = TempDir::new();
+    let (cert, key) = write_server_identity(dir.path());
+    let hash = masque::auth::hash_password(b"upgrade-fixture").unwrap();
+    let path = dir.path().join("old.toml");
+    let template = include_str!("fixtures/config-v0.1.8.toml")
+        .replace("TEST_CERT", cert.to_str().unwrap())
+        .replace("TEST_KEY", key.to_str().unwrap())
+        .replace("TEST_HASH", &hash);
+    for (transport, legacy, ceiling) in [
+        ("http3", false, 1350),
+        ("http2", false, 1350),
+        ("http3", true, 1200),
+    ] {
+        let mut text = template
+            .replace(
+                "transport = \"http3\"",
+                &format!("transport = \"{transport}\""),
+            )
+            .replace(
+                "max_datagram_size = 1350",
+                &format!("max_datagram_size = {ceiling}"),
+            );
+        if legacy {
+            text = text.replace("[[listeners.auth.users]]", "");
+        }
+        let cfg = masque::config::parse_toml(&text).unwrap();
+        assert_eq!(cfg.listeners[0].transport.as_str(), transport);
+        assert_eq!(cfg.dns.mode, masque::config::DnsMode::Async);
+        assert!(cfg.listeners[0].auth.effective_basic_user_entries()[0].enabled);
+        assert!(!cfg.udp_proxy.enable_bind);
+        std::fs::write(&path, text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_masque-server"))
+            .arg("--config")
+            .arg(&path)
+            .arg("check-config")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let summary = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("masque_features_v1="))
+            .unwrap();
+        let features: serde_json::Value = serde_json::from_str(summary).unwrap();
+        assert_eq!(features["h3_ipv6_mtu_risk"], ceiling == 1200);
+        assert_eq!(features["dns_mode"], "async");
+        assert!(!summary.contains("fixture") && !summary.contains(&hash));
+    }
+}

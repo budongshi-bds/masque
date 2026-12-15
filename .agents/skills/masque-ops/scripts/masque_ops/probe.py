@@ -104,6 +104,10 @@ class ProbeRunner:
                 command.extend([option, value])
         if not probe.skip_tcp and probe.tcp_mode != "tls":
             command.extend(["--tcp-mode", probe.tcp_mode])
+        if probe.udp_bind:
+            command.append("--udp-bind")
+        if probe.ip_scoped:
+            command.append("--ip-scoped")
         if probe.connect_ip:
             command.append("--connect-ip")
             if probe.ip_target is not None:
@@ -168,22 +172,35 @@ class ProbeRunner:
             for check in checks
             if isinstance(check, dict) and check.get("status") == "fail"
         ]
+        def verified(name: str, code: str, status: str = "pass") -> bool:
+            return any(
+                isinstance(check, dict) and check.get("name") == name
+                and check.get("status") == status and check.get("code") == code
+                for check in checks
+            )
+
+        ip_code = "CONNECT_IP_SCOPED_ROUND_TRIP" if probe.ip_scoped else "CONNECT_IP_ROUND_TRIP"
         summary: dict[str, object] = {
             "status": "passed" if report.get("success") else "failed",
             "transport": report.get("selected_transport"),
             "failed_codes": failed_codes,
-            "connect_ip_forwarding_verified": any(
-                isinstance(check, dict) and check.get("name") == "connect_ip"
-                and check.get("status") == "pass"
-                and check.get("code") == "CONNECT_IP_ROUND_TRIP"
-                for check in checks
-            ) if probe.connect_ip else None,
+            "connect_ip_forwarding_verified": verified("connect_ip", ip_code) if probe.connect_ip else None,
         }
         if completed.returncode != 0 or not report.get("success"):
             codes = ", ".join(str(code) for code in failed_codes) or "UNKNOWN"
             raise OpsError(f"external MASQUE probe failed for {host.name}: {codes}")
         if probe.transport != "auto" and summary["transport"] != probe.transport:
             raise OpsError("external MASQUE probe did not verify the required transport")
+        if probe.udp_bind:
+            if not verified("connect_udp_bind", "ROUND_TRIP_OK"):
+                raise OpsError("CONNECT-UDP Bind negotiation and forwarding were not verified")
+            summary["udp_bind_verified"] = True
+        if probe.ip_scoped:
+            scoped = (verified("connect_ip", "CONNECT_IP_SCOPED_SETUP_ONLY", "warning")
+                      if probe.ip_setup_only else summary["connect_ip_forwarding_verified"])
+            if not scoped:
+                raise OpsError("CONNECT-IP scoped route was not verified")
+            summary["ip_scope_verified"] = True
         if probe.connect_ip and not probe.ip_setup_only and not summary["connect_ip_forwarding_verified"]:
             raise OpsError("CONNECT-IP forwarding was not verified; upgrade masque-probe or explicitly select ip_setup_only")
         return summary

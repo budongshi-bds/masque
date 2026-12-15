@@ -80,12 +80,13 @@ impl Session {
         target: &Authority,
         credentials: &Credentials,
         dns: bool,
+        bind: bool,
     ) -> Result<String, ProbeFailure> {
         let Self {
             runtime,
             connection,
         } = self;
-        runtime.block_on(connection.probe_udp(target, credentials, dns))
+        runtime.block_on(connection.probe_udp(target, credentials, dns, bind))
     }
 
     pub fn probe_connect_ip(
@@ -93,12 +94,13 @@ impl Session {
         credentials: &Credentials,
         target: Option<SocketAddr>,
         dns: bool,
+        scope: Option<std::net::IpAddr>,
     ) -> Result<String, ProbeFailure> {
         let Self {
             runtime,
             connection,
         } = self;
-        runtime.block_on(connection.probe_connect_ip(credentials, target, dns))
+        runtime.block_on(connection.probe_connect_ip(credentials, target, dns, scope))
     }
 }
 
@@ -371,6 +373,7 @@ impl Connection {
         target: &Authority,
         credentials: &Credentials,
         dns: bool,
+        bind: bool,
     ) -> Result<String, ProbeFailure> {
         let path = format!(
             "/.well-known/masque/udp/{}/{}/",
@@ -391,6 +394,11 @@ impl Connection {
         request
             .extensions_mut()
             .insert(h2::ext::Protocol::from_static("connect-udp"));
+        if bind {
+            request
+                .headers_mut()
+                .insert("connect-udp-bind", http::HeaderValue::from_static("?1"));
+        }
         append_auth(&mut request, credentials)?;
         let mut sender = self.ready_sender().await?;
         let (response, mut request_body) =
@@ -405,6 +413,20 @@ impl Connection {
                 "CAPSULE_PROTOCOL_MISSING",
                 "CONNECT-UDP response omitted Capsule-Protocol: ?1",
             ));
+        }
+        if bind {
+            crate::protocol::verify_bind(
+                response
+                    .headers()
+                    .get_all("connect-udp-bind")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+                response
+                    .headers()
+                    .get_all("proxy-public-address")
+                    .iter()
+                    .map(|v| v.as_bytes()),
+            )?;
         }
         let mut response_body = response.into_body();
         let request = udp_probe_payload(dns);
@@ -434,12 +456,17 @@ impl Connection {
         credentials: &Credentials,
         target: Option<SocketAddr>,
         dns: bool,
+        scope: Option<std::net::IpAddr>,
     ) -> Result<String, ProbeFailure> {
-        let uri = format!("https://{}/.well-known/masque/ip/*/*/", self.authority)
-            .parse::<http::Uri>()
-            .map_err(|error| {
-                ProbeFailure::new("INVALID_ENDPOINT", format!("build CONNECT-IP URI: {error}"))
-            })?;
+        let uri = format!(
+            "https://{}{}",
+            self.authority,
+            crate::protocol::ip_path(scope)
+        )
+        .parse::<http::Uri>()
+        .map_err(|error| {
+            ProbeFailure::new("INVALID_ENDPOINT", format!("build CONNECT-IP URI: {error}"))
+        })?;
         let mut request = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
@@ -459,7 +486,8 @@ impl Connection {
         ensure_success_status(response.status().as_u16(), "CONNECT-IP")?;
         let mut body = response.into_body();
         let mut decoder = CapsuleDecoder::new();
-        let addresses = recv_assigned_addresses(&mut body, &mut decoder, self.timeout).await?;
+        let addresses =
+            recv_assigned_addresses(&mut body, &mut decoder, self.timeout, scope).await?;
         let Some(target) = target else {
             request_body.send_reset(h2::Reason::CANCEL);
             return Ok(format!(
@@ -623,15 +651,17 @@ async fn recv_assigned_addresses(
     stream: &mut h2::RecvStream,
     decoder: &mut CapsuleDecoder,
     timeout: Duration,
+    scope: Option<std::net::IpAddr>,
 ) -> Result<Vec<masque_wire::capsule::AssignedAddress>, ProbeFailure> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut setup = crate::protocol::IpSetup::default();
     loop {
         let chunk = tokio::time::timeout_at(deadline, stream.data())
             .await
             .map_err(|_| {
                 ProbeFailure::new(
                     "CAPSULE_TIMEOUT",
-                    "timed out waiting for CONNECT-IP ADDRESS_ASSIGN",
+                    "timed out waiting for CONNECT-IP setup capsules",
                 )
             })?
             .ok_or_else(|| {
@@ -657,12 +687,8 @@ async fn recv_assigned_addresses(
                 ));
             }
         };
-        for frame in frames {
-            if let CapsuleFrame::AddressAssign(addresses) = frame
-                && !addresses.is_empty()
-            {
-                return Ok(addresses);
-            }
+        if let Some(addresses) = setup.accept(frames, scope)? {
+            return Ok(addresses);
         }
     }
 }

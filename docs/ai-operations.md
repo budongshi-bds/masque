@@ -92,3 +92,18 @@ For incident diagnosis, use the
 [evidence workflow](troubleshooting.md#evidence-workflow-for-ai-assisted-diagnosis)
 to select read-only checks, distinguish observation from inference, and report
 unverified paths without exposing raw operational data.
+
+## 0.2.0 upgrade checks
+
+- Run the candidate preflight against the saved file. Keep an independent
+  copy of the 0.1.8 configuration for rollback. Release rollback restores
+  binaries only. Treat \`masque_features_v1\` as on-disk settings.
+- Verify target name resolution after the switch to async DNS. Report
+  split-DNS issues and the system mode option without editing a live host.
+- Review the effect of account changes before a reload. Revoked tunnels
+  close immediately. Check both permitted access and intended denials.
+- Test native IPv6 CONNECT-IP over low-MTU paths. An HTTP status alone
+  cannot establish inner packet delivery or migration behavior.
+- Follow [optional probe checks](operations.md#verify-020-features).
+  Record negotiated scope, Bind and packet forwarding separately. Preserve
+  legacy checks for servers that have not opted in.

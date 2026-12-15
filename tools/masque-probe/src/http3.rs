@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use boring::ssl::{SslContextBuilder, SslMethod};
-use masque_wire::capsule::CapsuleFrame;
+use masque_wire::capsule::AssignedAddress;
 use masque_wire::capsule::decoder::{CapsuleDecoder, DecodeError};
 use quiche::h3::NameValue as _;
 
@@ -157,7 +157,7 @@ impl Session {
         ];
         append_auth(&mut headers, credentials);
         let stream = self.send_request(&headers)?;
-        let status = self.poll_status(stream)?;
+        let status = self.poll_status(stream, false)?;
         ensure_success_status(status, &target.original)?;
         let mut exchange = TcpExchange::new(&target.host, mode)?;
         let deadline = Instant::now() + self.timeout;
@@ -182,7 +182,7 @@ impl Session {
                     "CONNECT opened but TCP payload validation timed out",
                 ));
             }
-            self.poll_events(None)?;
+            self.poll_events(None, false)?;
             let mut buffer = [0; 16 * 1024];
             match self.h3.recv_body(&mut self.quic, stream, &mut buffer) {
                 Ok(0) => {
@@ -208,6 +208,7 @@ impl Session {
         target: &Authority,
         credentials: &Credentials,
         dns: bool,
+        bind: bool,
     ) -> Result<String, ProbeFailure> {
         let path = format!(
             "/.well-known/masque/udp/{}/{}/",
@@ -222,9 +223,12 @@ impl Session {
             quiche::h3::Header::new(b":path", path.as_bytes()),
             quiche::h3::Header::new(b"capsule-protocol", b"?1"),
         ];
+        if bind {
+            headers.push(quiche::h3::Header::new(b"connect-udp-bind", b"?1"));
+        }
         append_auth(&mut headers, credentials);
         let stream = self.send_request(&headers)?;
-        let status = self.poll_status(stream)?;
+        let status = self.poll_status(stream, bind)?;
         ensure_success_status(status, &target.original)?;
 
         let request = udp_probe_payload(dns);
@@ -256,37 +260,29 @@ impl Session {
         credentials: &Credentials,
         target: Option<SocketAddr>,
         dns: bool,
+        scope: Option<std::net::IpAddr>,
     ) -> Result<String, ProbeFailure> {
+        let path = crate::protocol::ip_path(scope);
         let mut headers = vec![
             quiche::h3::Header::new(b":method", b"CONNECT"),
             quiche::h3::Header::new(b":protocol", b"connect-ip"),
             quiche::h3::Header::new(b":scheme", b"https"),
             quiche::h3::Header::new(b":authority", self.authority.as_bytes()),
-            quiche::h3::Header::new(b":path", b"/.well-known/masque/ip/*/*/"),
+            quiche::h3::Header::new(b":path", path.as_bytes()),
             quiche::h3::Header::new(b"capsule-protocol", b"?1"),
         ];
         append_auth(&mut headers, credentials);
         let stream = self.send_request(&headers)?;
-        let status = self.poll_status(stream)?;
+        let status = self.poll_status(stream, false)?;
         ensure_success_status(status, "CONNECT-IP")?;
-        let frames = self.recv_capsules(stream)?;
-        let assigned = frames.iter().find_map(|frame| match frame {
-            CapsuleFrame::AddressAssign(addresses) if !addresses.is_empty() => Some(addresses),
-            _ => None,
-        });
-        let Some(addresses) = assigned else {
-            return Err(ProbeFailure::new(
-                "CONNECT_IP_NO_ADDRESS",
-                "CONNECT-IP returned 200 but no ADDRESS_ASSIGN capsule",
-            ));
-        };
+        let addresses = self.recv_capsules(stream, scope)?;
         let Some(target) = target else {
             return Ok(format!(
                 "CONNECT-IP assigned {} address(es); packet forwarding NOT verified",
                 addresses.len()
             ));
         };
-        let exchange = crate::ip_payload::IpExchange::new(addresses, target, dns)?;
+        let exchange = crate::ip_payload::IpExchange::new(&addresses, target, dns)?;
         let datagram = masque_wire::datagram::encode_payload(stream, &exchange.packet())
             .map_err(|_| ProbeFailure::new("HTTP_DATAGRAM_ERROR", "cannot encode IP packet"))?;
         self.quic
@@ -353,7 +349,7 @@ impl Session {
             {
                 return Ok(());
             }
-            self.poll_events(None)?;
+            self.poll_events(None, false)?;
             if Instant::now() >= deadline {
                 return Err(ProbeFailure::new(
                     "HTTP3_SETTINGS_MISSING",
@@ -375,10 +371,10 @@ impl Session {
         Ok(stream)
     }
 
-    fn poll_status(&mut self, expected_stream: u64) -> Result<u16, ProbeFailure> {
+    fn poll_status(&mut self, expected_stream: u64, bind: bool) -> Result<u16, ProbeFailure> {
         let deadline = Instant::now() + self.timeout;
         loop {
-            if let Some(status) = self.poll_events(Some(expected_stream))? {
+            if let Some(status) = self.poll_events(Some(expected_stream), bind)? {
                 return Ok(status);
             }
             if Instant::now() >= deadline {
@@ -391,7 +387,11 @@ impl Session {
         }
     }
 
-    fn poll_events(&mut self, expected_stream: Option<u64>) -> Result<Option<u16>, ProbeFailure> {
+    fn poll_events(
+        &mut self,
+        expected_stream: Option<u64>,
+        bind: bool,
+    ) -> Result<Option<u16>, ProbeFailure> {
         loop {
             match self.h3.poll(&mut self.quic) {
                 Ok((stream, quiche::h3::Event::Headers { list, .. }))
@@ -415,6 +415,16 @@ impl Session {
                                 "response has an invalid :status header",
                             )
                         })?;
+                    if bind && value == 200 {
+                        crate::protocol::verify_bind(
+                            list.iter()
+                                .filter(|h| h.name() == b"connect-udp-bind")
+                                .map(|h| h.value()),
+                            list.iter()
+                                .filter(|h| h.name() == b"proxy-public-address")
+                                .map(|h| h.value()),
+                        )?;
+                    }
                     return Ok(Some(value));
                 }
                 Ok(_) => continue,
@@ -464,14 +474,18 @@ impl Session {
         }
     }
 
-    fn recv_capsules(&mut self, stream: u64) -> Result<Vec<CapsuleFrame>, ProbeFailure> {
+    fn recv_capsules(
+        &mut self,
+        stream: u64,
+        scope: Option<IpAddr>,
+    ) -> Result<Vec<AssignedAddress>, ProbeFailure> {
         let deadline = Instant::now() + self.timeout;
         let mut decoder = CapsuleDecoder::new();
-        let mut frames = Vec::new();
+        let mut setup = crate::protocol::IpSetup::default();
         let mut buffer = [0_u8; 4096];
         let mut received = 0;
         loop {
-            self.poll_events(None)?;
+            self.poll_events(None, false)?;
             loop {
                 match self.h3.recv_body(&mut self.quic, stream, &mut buffer) {
                     Ok(0) => {
@@ -489,13 +503,9 @@ impl Session {
                             ));
                         }
                         match decoder.decode(&buffer[..length]) {
-                            Ok(mut decoded) => {
-                                frames.append(&mut decoded);
-                                if frames
-                                    .iter()
-                                    .any(|frame| matches!(frame, CapsuleFrame::AddressAssign(_)))
-                                {
-                                    return Ok(frames);
+                            Ok(decoded) => {
+                                if let Some(addresses) = setup.accept(decoded, scope)? {
+                                    return Ok(addresses);
                                 }
                             }
                             Err(DecodeError::Incomplete) => {}
@@ -516,16 +526,10 @@ impl Session {
                     }
                 }
             }
-            if frames
-                .iter()
-                .any(|frame| matches!(frame, CapsuleFrame::AddressAssign(_)))
-            {
-                return Ok(frames);
-            }
             if Instant::now() >= deadline {
                 return Err(ProbeFailure::new(
                     "CAPSULE_TIMEOUT",
-                    "timed out waiting for CONNECT-IP ADDRESS_ASSIGN",
+                    "timed out waiting for CONNECT-IP setup capsules",
                 ));
             }
             self.drive(deadline)?;

@@ -4,6 +4,7 @@ import datetime as dt
 import os
 import posixpath
 import re
+import json
 import shlex
 import shutil
 import stat
@@ -309,6 +310,31 @@ def safe_tail(stdout: str, stderr: str) -> str:
     return " | ".join(lines[-6:]) or "no non-sensitive remote error was returned"
 
 
+def feature_hints(line: str) -> list[str]:
+    """Emit fixed guidance only. Never interpolate untrusted diagnostic values."""
+    try:
+        features = json.loads(line.split("=", 1)[1])
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(features, dict):
+        return []
+    hints = []
+    if features.get("dns_mode") == "async":
+        hints.append("DNS: async resolver configured. Check split DNS and restart after upstream changes.")
+    elif features.get("dns_mode") == "system":
+        hints.append("DNS: system resolver configured. Check OS name services and address ordering.")
+    if features.get("discover_pmtu") is True:
+        hints.append("MTU: path discovery enabled. Check probe limits and revalidation after migration.")
+    if features.get("h3_ipv6_mtu_risk") is True:
+        hints.append("MTU: check IPv6 CONNECT-IP reachability. An HTTP/3 ceiling is below 1350 bytes.")
+    if features.get("udp_bind") is True:
+        hints.append("UDP Bind: enabled in configuration. Verify negotiation with an opt-in udp_bind probe.")
+    if any(type(features.get(key)) is int and features[key] > 0
+           for key in ("quota_entries", "disabled_entries", "restricted_entries")):
+        hints.append("Accounts: check per-account restrictions, revocation and quotas when diagnosing rejections.")
+    return hints
+
+
 def sanitize_diagnostics(output: str) -> str:
     """Remove authentication material from otherwise bounded diagnostics."""
     sensitive = re.compile(
@@ -330,7 +356,9 @@ def sanitize_diagnostics(output: str) -> str:
             if pem_end.search(line):
                 inside_private_key = False
             continue
-        if sensitive.search(line):
+        if line.startswith("masque_features_v1=") and not inside_private_key:
+            redacted.extend(feature_hints(line))
+        elif sensitive.search(line):
             redacted.append("[redacted sensitive diagnostic line]")
         else:
             redacted.append(line)

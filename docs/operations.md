@@ -241,6 +241,40 @@ per profile). `plan` reports `required_probe_count` and validates all referenced
 credentials before mutation. Multi-probe results include an ordered `profiles`
 array of sanitized summaries; existing single-probe output is unchanged.
 
+## Verify 0.2.0 features
+
+Upgrade the probe and operations bundle together. Existing inventories keep
+their previous checks. Add the following options to a probe table only after
+the server supports them. Example addresses stand for controlled targets.
+
+\`\`\`toml
+udp_bind = true
+udp_target = "192.0.2.10:9000"
+udp_mode = "echo"
+connect_ip = true
+ip_scoped = true
+ip_target = "192.0.2.11:9000"
+ip_mode = "echo"
+\`\`\`
+
+\`configure-probe\` and \`masque-probe\` accept \`--udp-bind\` and
+\`--connect-ip --ip-scoped\`. The former requires Bind negotiation, a valid
+public tuple and a context-zero round trip. It does not test unsolicited
+inbound packets or external NAT reachability. The latter requests the exact
+IP target with protocol 17 and checks the advertised host route, assignment
+and IP/UDP exchange. \`--ip-setup-only\` limits this to negotiation.
+Use each transport explicitly to verify both. A plain fallback or an old
+probe report cannot satisfy an enabled extension check.
+
+Use \`diagnose\` for hints from the on-disk configuration. For DNS failures,
+compare a permitted hostname with a literal target and inspect resolver mode.
+A UDP DNS payload alone does not exercise server hostname resolution.
+For rejected accounts, review disabled entries, narrowed targets and shared
+limits locally. For MTU warnings, verify an IPv6 path with real traffic.
+Keep a probe compatible with the rollback version available before changing
+mandatory canary checks. Restore the original configuration before downgrading
+if new settings were added.
+
 ## Deploy and roll back
 
 Mutations require an exact version and the explicit `--apply` gate:

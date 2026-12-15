@@ -131,3 +131,16 @@ inner IP/UDP round trip; `ip_target` and `ip_mode = "dns" | "echo"` select the
 destination and payload. `ip_setup_only = true` explicitly requests negotiation
 only and cannot establish forwarding. Upgrade the probe binary with the
 operations bundle; old `CONNECT_IP_READY` reports are not forwarding evidence.
+
+## Optional 0.2.0 probes
+
+Use matching operations and probe binaries. Both flags default to false.
+\`configure-probe --udp-bind\` stores \`udp_bind = true\`. It conflicts with
+\`skip_udp\` and requires negotiated Bind plus a context-zero UDP round trip.
+The check does not prove unsolicited ingress or an external NAT mapping.
+
+\`configure-probe --connect-ip --ip-scoped\` stores \`connect_ip = true\` and
+\`ip_scoped = true\`. Supply a permitted \`ip_target\`. The probe requires a
+route for that one IP with UDP protocol 17. A setup-only result does not
+verify forwarding. A legacy success code cannot satisfy either new check.
+Prefer existing baseline checks during a mixed-version upgrade and rollback.

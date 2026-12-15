@@ -155,6 +155,8 @@ def build_parser() -> argparse.ArgumentParser:
     configure.add_argument("--tcp-mode", choices=("tls", "echo"), default="tls")
     configure.add_argument("--ip-target", help="inner IP:port target for CONNECT-IP")
     configure.add_argument("--ip-mode", choices=("dns", "echo"), default="dns")
+    configure.add_argument("--udp-bind", action="store_true", help="require negotiated UDP Bind and a UDP round trip")
+    configure.add_argument("--ip-scoped", action="store_true", help="require a host-specific UDP route with --connect-ip")
     configure.add_argument("--ip-setup-only", action="store_true", help="explicitly skip CONNECT-IP forwarding verification")
     configure.add_argument("--udp-target", help="UDP target allowed by server policy")
     configure.add_argument("--udp-mode", choices=("dns", "echo"), default="dns")
@@ -437,6 +439,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             values["tcp_mode"] = arguments.tcp_mode
         if arguments.ip_mode != "dns":
             values["ip_mode"] = arguments.ip_mode
+        if arguments.udp_bind:
+            values["udp_bind"] = True
+        if arguments.ip_scoped:
+            values["ip_scoped"] = True
         if arguments.ip_setup_only:
             values["ip_setup_only"] = True
         if arguments.timeout_secs != 8:

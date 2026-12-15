@@ -355,6 +355,10 @@ fn main() -> anyhow::Result<()> {
             env!("CARGO_PKG_VERSION"),
             cli.config.display()
         );
+        println!(
+            "masque_features_v1={}",
+            serde_json::to_string(&support::features(&cfg))?
+        );
         for listener in listeners {
             if listener.transport == masque::config::ListenerTransport::Http3 {
                 println!(

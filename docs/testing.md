@@ -93,6 +93,14 @@ For a stable tag such as `v0.14.0`, promote those same artifacts only after
 verification with `gh release edit v0.14.0 --prerelease=false --latest`.
 SemVer prerelease tags must retain their prerelease status.
 
+## Upgrade regression checks
+
+The regular workspace job includes the frozen 0.1.8 configuration fixture
+with generated TLS and Basic credentials. It runs HTTP/2, HTTP/3 and legacy
+Basic preflights. The probe suite tests both transports with Bind enabled
+and disabled, and validates the scoped route without requiring TUN access.
+Use the privileged forwarding suite to verify real IP delivery.
+
 ## Local tests
 
 The HTTP/3 protocol tests include early fragmented UDP capsules through Basic

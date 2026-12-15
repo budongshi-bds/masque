@@ -699,6 +699,36 @@ class InventoryTests(unittest.TestCase):
             ops.configure_probe(inventory, inventory.hosts[0], {}, None, runner)
         runner.run.assert_not_called()
 
+    def test_optional_bind_and_scope_require_distinct_probe_evidence(self) -> None:
+        path = self.write_inventory('[hosts.probe]\nendpoint = "proxy.example:443"\nconnect_ip = true\nip_scoped = true\nudp_bind = true')
+        host = ops.load_inventory(path).hosts[0]
+        runner = ops.ProbeRunner("masque-probe", self.root)
+        udp = {"name": "connect_udp", "status": "pass", "code": "ROUND_TRIP_OK"}
+        ip = {"name": "connect_ip", "status": "pass", "code": "CONNECT_IP_ROUND_TRIP"}
+        report = {"success": True, "selected_transport": "http3", "checks": [udp, ip]}
+        with mock.patch.object(runner, "preflight"), mock.patch.object(runner, "resolve_binary", return_value="masque-probe"), mock.patch.object(ops.subprocess, "run") as run:
+            run.side_effect = lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps(report).encode(), b"")
+            with self.assertRaisesRegex(ops.OpsError, "Bind"):
+                runner.run(host)
+            udp["name"] = "connect_udp_bind"
+            with self.assertRaisesRegex(ops.OpsError, "scoped route"):
+                runner.run(host)
+            ip["code"] = "CONNECT_IP_SCOPED_ROUND_TRIP"
+            summary = runner.run(host)
+            self.assertTrue(summary["udp_bind_verified"] and summary["ip_scope_verified"])
+            self.assertTrue(summary["connect_ip_forwarding_verified"])
+            self.assertIn("--udp-bind", run.call_args.args[0])
+            self.assertIn("--ip-scoped", run.call_args.args[0])
+            ip.update(status="warning", code="CONNECT_IP_SCOPED_SETUP_ONLY")
+            setup = ops.dataclasses.replace(host, probe=ops.dataclasses.replace(host.probe, ip_setup_only=True))
+            self.assertFalse(runner.run(setup)["connect_ip_forwarding_verified"])
+
+    def test_probe_extension_settings_require_protocol(self) -> None:
+        for extra in ("ip_scoped = true", "udp_bind = true\nskip_udp = true"):
+            path = self.write_inventory('[hosts.probe]\nendpoint = "proxy.example:443"\n' + extra)
+            with self.assertRaises(ops.OpsError):
+                ops.load_inventory(path)
+
     def test_ip_probe_requires_packet_evidence_and_forwards_payload_options(self) -> None:
         path = self.write_inventory('[hosts.probe]\nendpoint = "proxy.example:443"\nconnect_ip = true\ntcp_mode = "echo"\nip_target = "198.51.100.1:9999"\nip_mode = "echo"')
         host = ops.load_inventory(path).hosts[0]
@@ -1509,6 +1539,16 @@ class SecurityTests(unittest.TestCase):
             "private_key = hidden\nservice failed",
         )
         self.assertEqual(output, "normal failure | service failed")
+
+    def test_feature_hints_are_optional_and_never_echo_remote_data(self) -> None:
+        features = dict(dns_mode="async", h3_ipv6_mtu_risk=True, udp_bind=True,
+                        restricted_entries=1, extra="PRIVATE_VALUE")
+        hints = ops.sanitize_diagnostics("masque_features_v1=" + json.dumps(features))
+        for label in ("DNS:", "MTU:", "Accounts:", "UDP Bind:"):
+            self.assertIn(label, hints)
+        self.assertNotIn("PRIVATE_VALUE", hints)
+        self.assertEqual(ops.sanitize_diagnostics("legacy output"), "legacy output")
+        self.assertEqual(ops.sanitize_diagnostics("masque_features_v1=broken"), "")
 
     def test_diagnostic_output_redacts_authentication_material(self) -> None:
         output = ops.sanitize_diagnostics(
