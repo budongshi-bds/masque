@@ -1,12 +1,13 @@
 //! `CONNECT-UDP Bind` (`draft-ietf-masque-connect-udp-listen`) relay over one HTTP/2 stream.
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use h2::Reason;
+use bytes::{Buf as _, Bytes, BytesMut};
 use h2::server::SendResponse;
+use h2::{Reason, SendStream};
 use http::{Response, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
@@ -88,6 +89,7 @@ pub(super) async fn serve(
     let bind_config = BoundUdpConfig {
         listener_ip: context.listen_addr.ip(),
         public_addresses: context.config.udp_proxy.bind_public_addresses.clone(),
+        local_addresses: context.config.udp_proxy.bind_local_addresses.clone(),
         max_contexts: context.config.udp_proxy.bind_max_contexts,
     };
     let setup = setup_bound_udp_target(
@@ -430,7 +432,8 @@ pub(super) async fn serve(
                 continue;
             }
             activity.touch();
-            send_data(&mut send, buf.split().freeze(), false).await?;
+            send_bound_datagram_data(&mut send, buf.split().freeze(), context_id, &contexts)
+                .await?;
         }
     };
 
@@ -466,4 +469,44 @@ pub(super) async fn serve(
         }
         Completion::Finished(Err(RelayError::Stream(err))) => Err(err.into()),
     }
+}
+
+/// Send one bound DATAGRAM capsule over HTTP/2 flow control, re-checking whether
+/// `context_id` was closed while waiting for initial stream capacity before
+/// writing byte 0 (`draft-ietf-masque-connect-udp-listen` §3.3).
+async fn send_bound_datagram_data(
+    send: &mut SendStream<Bytes>,
+    mut data: Bytes,
+    context_id: u64,
+    contexts: &Mutex<UdpBindContextTable>,
+) -> Result<(), h2::Error> {
+    let mut started = false;
+    while data.has_remaining() {
+        send.reserve_capacity(data.remaining());
+        let capacity = poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .ok_or_else(|| h2::Error::from(Reason::STREAM_CLOSED))??;
+        if !started {
+            let active = contexts
+                .lock()
+                .expect("udp bind table poisoned")
+                .is_context_active(context_id);
+            if !active {
+                // Reclaim the unbuffered capacity reservation before returning,
+                // otherwise a subsequent smaller send hits Ordering::Less in h2
+                // without clearing send_capacity_inc and can stall poll_capacity.
+                send.reserve_capacity(0);
+                return Ok(());
+            }
+            started = true;
+        }
+        let take = capacity.min(data.remaining());
+        let chunk = if take == data.len() {
+            std::mem::take(&mut data)
+        } else {
+            data.split_to(take)
+        };
+        send.send_data(chunk, false)?;
+    }
+    Ok(())
 }

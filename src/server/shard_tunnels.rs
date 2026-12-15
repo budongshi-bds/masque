@@ -349,6 +349,7 @@ impl Shard {
         let bound_config = BoundUdpConfig {
             listener_ip: self.listen_addr.ip(),
             public_addresses: self.config.udp_proxy.bind_public_addresses.clone(),
+            local_addresses: self.config.udp_proxy.bind_local_addresses.clone(),
             max_contexts: self.config.udp_proxy.bind_max_contexts,
         };
         for (stream_id, mode, _header, basic_account) in pending_udp_setups {

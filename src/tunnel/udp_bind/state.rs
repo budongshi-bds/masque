@@ -75,8 +75,9 @@ pub fn classify_udp_request<T>(
     if require_capsule_protocol && capsule_protocol != HeaderBoolState::True {
         return Err(400);
     }
-    if capsule_protocol == HeaderBoolState::Invalid || connect_udp_bind == HeaderBoolState::Invalid
-    {
+    // `draft-ietf-masque-connect-udp-listen` §6: non-boolean or duplicate
+    // `Connect-UDP-Bind` headers MUST be treated as if the field were omitted.
+    if capsule_protocol == HeaderBoolState::Invalid {
         return Err(400);
     }
     match target {
@@ -116,18 +117,49 @@ pub enum BindFamilyError {
     NoAdvertisedAddress,
 }
 
-/// Public IP addresses selected for a bound UDP tunnel (paired with bound ports).
+/// Local socket bind + `Proxy-Public-Address` plan for one IP address family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelectedBindFamilies {
-    pub ipv4: Option<Ipv4Addr>,
-    pub ipv6: Option<Ipv6Addr>,
+pub enum BindSocketPlan<A> {
+    /// Auto-selected listener IP: bind strictly to this local IP and advertise it.
+    StrictLocal(A),
+    /// Configured NAT mapping: bind strictly to `local` and advertise `advertised`.
+    ExplicitNat { local: A, advertised: A },
+    /// Explicitly configured public IP without an explicit local override:
+    /// try binding `advertised`; if the host rejects `AddrNotAvailable` (e.g., NAT),
+    /// fall back to binding `nat_fallback` (or unspecified if none) while still
+    /// advertising `advertised`.
+    PublicWithNatFallback {
+        advertised: A,
+        nat_fallback: Option<A>,
+    },
 }
 
-/// Determine which IP address family socket(s) and `Proxy-Public-Address`
-/// entries a bound UDP tunnel may open and advertise.
+impl<A: Copy> BindSocketPlan<A> {
+    /// Address advertised in `Proxy-Public-Address`.
+    #[inline]
+    pub const fn advertised(self) -> A {
+        match self {
+            Self::StrictLocal(ip)
+            | Self::ExplicitNat { advertised: ip, .. }
+            | Self::PublicWithNatFallback { advertised: ip, .. } => ip,
+        }
+    }
+}
+
+/// Public IP addresses and local socket bind plans selected for a bound UDP tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedBindFamilies {
+    pub ipv4: Option<BindSocketPlan<Ipv4Addr>>,
+    pub ipv6: Option<BindSocketPlan<Ipv6Addr>>,
+}
+
+/// Determine which IP address family socket(s), local bind addresses, and
+/// `Proxy-Public-Address` entries a bound UDP tunnel may open and advertise.
 pub fn select_bind_families(
-    configured_v4: Option<Ipv4Addr>,
-    configured_v6: Option<Ipv6Addr>,
+    configured_public_v4: Option<Ipv4Addr>,
+    configured_public_v6: Option<Ipv6Addr>,
+    configured_local_v4: Option<Ipv4Addr>,
+    configured_local_v6: Option<Ipv6Addr>,
     listener_ip: IpAddr,
     policy_allows_v4: bool,
     policy_allows_v6: bool,
@@ -140,25 +172,52 @@ pub fn select_bind_families(
     let valid_v6 =
         |ip: Ipv6Addr| !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none();
 
-    let adv_v4 = if configured_v4.is_none() && configured_v6.is_none() {
-        match listener_ip.to_canonical() {
-            IpAddr::V4(v4) if valid_v4(v4) => Some(v4),
-            _ => None,
-        }
-    } else {
-        configured_v4.filter(|ip| valid_v4(*ip))
+    let canonical_listener = listener_ip.to_canonical();
+    let listener_v4 = match canonical_listener {
+        IpAddr::V4(v4) if valid_v4(v4) => Some(v4),
+        _ => None,
     };
-    let adv_v6 = if configured_v4.is_none() && configured_v6.is_none() {
-        match listener_ip.to_canonical() {
-            IpAddr::V6(v6) if valid_v6(v6) => Some(v6),
-            _ => None,
-        }
-    } else {
-        configured_v6.filter(|ip| valid_v6(*ip))
+    let listener_v6 = match canonical_listener {
+        IpAddr::V6(v6) if valid_v6(v6) => Some(v6),
+        _ => None,
     };
 
-    let ipv4 = adv_v4.filter(|_| policy_allows_v4);
-    let ipv6 = adv_v6.filter(|_| policy_allows_v6);
+    let auto_from_listener = configured_public_v4.is_none() && configured_public_v6.is_none();
+    let plan_v4 = if auto_from_listener {
+        listener_v4.map(BindSocketPlan::StrictLocal)
+    } else {
+        configured_public_v4
+            .filter(|ip| valid_v4(*ip))
+            .map(|advertised| {
+                if let Some(local) = configured_local_v4.filter(|ip| valid_v4(*ip)) {
+                    BindSocketPlan::ExplicitNat { local, advertised }
+                } else {
+                    BindSocketPlan::PublicWithNatFallback {
+                        advertised,
+                        nat_fallback: listener_v4,
+                    }
+                }
+            })
+    };
+    let plan_v6 = if auto_from_listener {
+        listener_v6.map(BindSocketPlan::StrictLocal)
+    } else {
+        configured_public_v6
+            .filter(|ip| valid_v6(*ip))
+            .map(|advertised| {
+                if let Some(local) = configured_local_v6.filter(|ip| valid_v6(*ip)) {
+                    BindSocketPlan::ExplicitNat { local, advertised }
+                } else {
+                    BindSocketPlan::PublicWithNatFallback {
+                        advertised,
+                        nat_fallback: listener_v6,
+                    }
+                }
+            })
+    };
+
+    let ipv4 = plan_v4.filter(|_| policy_allows_v4);
+    let ipv6 = plan_v6.filter(|_| policy_allows_v6);
     if ipv4.is_none() && ipv6.is_none() {
         return Err(BindFamilyError::NoAdvertisedAddress);
     }
@@ -416,6 +475,34 @@ pub fn resolve_ingress_in(
     IngressDecision::DropNoContext
 }
 
+/// Whether an unstarted queued capsule output entry belongs to `closed_context_id`
+/// and must be removed on `COMPRESSION_CLOSE` (`draft-ietf-masque-connect-udp-listen` §3.3).
+///
+/// An entry at `index == 0` with `front_offset > 0` has already written a prefix to
+/// the HTTP/3 stream and MUST NOT be removed mid-capsule.
+#[inline]
+pub const fn should_purge_queued_capsule(
+    index: usize,
+    front_offset: usize,
+    entry_context_id: Option<u64>,
+    closed_context_id: u64,
+) -> bool {
+    !(index == 0 && front_offset > 0)
+        && matches!(entry_context_id, Some(id) if id == closed_context_id)
+}
+
+/// Whether a queued native QUIC DATAGRAM belongs to `(closed_stream_id, closed_context_id)`
+/// and must be purged on `COMPRESSION_CLOSE`.
+#[inline]
+pub const fn should_purge_native_datagram(
+    dgram_stream_id: u64,
+    dgram_context_id: u64,
+    closed_stream_id: u64,
+    closed_context_id: u64,
+) -> bool {
+    dgram_stream_id == closed_stream_id && dgram_context_id == closed_context_id
+}
+
 /// Result of handling a client `COMPRESSION_ASSIGN` capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignOutcome {
@@ -500,6 +587,14 @@ impl UdpBindContextTable {
 
     pub fn has_context(&self, id: u64) -> bool {
         self.active.iter().any(|entry| entry.id == id)
+    }
+
+    pub fn is_context_active(&self, context_id: u64) -> bool {
+        if context_id == 0 {
+            self.initial_context_zero.is_some()
+        } else {
+            self.has_context(context_id)
+        }
     }
 
     fn insert_seen(&mut self, id: u64, state: ClientIdState) {
@@ -655,7 +750,7 @@ mod tests {
         );
         assert_eq!(
             classify_udp_request(
-                wildcard,
+                wildcard.clone(),
                 HeaderBoolState::True,
                 HeaderBoolState::True,
                 false,
@@ -672,6 +767,26 @@ mod tests {
                 false,
             ),
             Ok(UdpRequestMode::Connected(("192.0.2.1", 443)))
+        );
+        assert_eq!(
+            classify_udp_request(
+                target.clone(),
+                HeaderBoolState::Invalid,
+                HeaderBoolState::True,
+                true,
+                true,
+            ),
+            Ok(UdpRequestMode::Connected(("192.0.2.1", 443)))
+        );
+        assert_eq!(
+            classify_udp_request(
+                wildcard.clone(),
+                HeaderBoolState::Invalid,
+                HeaderBoolState::True,
+                true,
+                true,
+            ),
+            Err(400)
         );
         assert_eq!(
             classify_udp_request(
@@ -945,27 +1060,81 @@ mod tests {
         let cfg_v4 = Some(Ipv4Addr::new(198, 51, 100, 1));
         let listener_v6 = IpAddr::V6("2001:db8::99".parse().unwrap());
         assert_eq!(
-            select_bind_families(cfg_v4, None, listener_v6, true, true),
+            select_bind_families(cfg_v4, None, None, None, listener_v6, true, true),
             Ok(SelectedBindFamilies {
-                ipv4: cfg_v4,
+                ipv4: Some(BindSocketPlan::PublicWithNatFallback {
+                    advertised: Ipv4Addr::new(198, 51, 100, 1),
+                    nat_fallback: None,
+                }),
                 ipv6: None,
             })
         );
         let listener_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
         let cfg_v6 = Some("2001:db8::1".parse().unwrap());
         assert_eq!(
-            select_bind_families(None, cfg_v6, listener_v4, true, true),
+            select_bind_families(None, cfg_v6, None, None, listener_v4, true, true),
             Ok(SelectedBindFamilies {
                 ipv4: None,
-                ipv6: cfg_v6,
+                ipv6: Some(BindSocketPlan::PublicWithNatFallback {
+                    advertised: "2001:db8::1".parse().unwrap(),
+                    nat_fallback: None,
+                }),
             })
         );
         assert_eq!(
-            select_bind_families(None, None, listener_v4, true, true),
+            select_bind_families(None, None, None, None, listener_v4, true, true),
             Ok(SelectedBindFamilies {
-                ipv4: Some(Ipv4Addr::new(10, 0, 0, 5)),
+                ipv4: Some(BindSocketPlan::StrictLocal(Ipv4Addr::new(10, 0, 0, 5))),
                 ipv6: None,
             })
         );
+        assert_eq!(
+            select_bind_families(
+                Some(Ipv4Addr::new(203, 0, 113, 10)),
+                None,
+                Some(Ipv4Addr::new(10, 0, 0, 9)),
+                None,
+                listener_v4,
+                true,
+                true,
+            ),
+            Ok(SelectedBindFamilies {
+                ipv4: Some(BindSocketPlan::ExplicitNat {
+                    local: Ipv4Addr::new(10, 0, 0, 9),
+                    advertised: Ipv4Addr::new(203, 0, 113, 10),
+                }),
+                ipv6: None,
+            })
+        );
+    }
+
+    #[test]
+    fn close_purge_predicates_protect_partial_front_and_unrelated_entries() {
+        assert!(!should_purge_queued_capsule(0, 1, Some(2), 2));
+        assert!(should_purge_queued_capsule(0, 0, Some(2), 2));
+        assert!(should_purge_queued_capsule(1, 5, Some(2), 2));
+        assert!(!should_purge_queued_capsule(1, 0, None, 2));
+        assert!(!should_purge_queued_capsule(1, 0, Some(4), 2));
+        assert!(should_purge_native_datagram(8, 2, 8, 2));
+        assert!(!should_purge_native_datagram(8, 4, 8, 2));
+        assert!(!should_purge_native_datagram(12, 2, 8, 2));
+
+        let mut table = UdpBindContextTable::new(Some(v4_peer(1, 443)), 4, 16);
+        assert!(table.is_context_active(0));
+        assert!(!table.is_context_active(2));
+        assert_eq!(
+            table.on_compression_assign(
+                AssignInput {
+                    context_id: 2,
+                    target: AssignTarget::Uncompressed,
+                },
+                |_| true,
+                |_| true,
+            ),
+            AssignOutcome::Ack(2)
+        );
+        assert!(table.is_context_active(2));
+        assert_eq!(table.on_compression_close(2), CloseOutcome::Closed);
+        assert!(!table.is_context_active(2));
     }
 }

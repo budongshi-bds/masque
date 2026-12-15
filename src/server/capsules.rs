@@ -15,7 +15,9 @@ use crate::capsule::{self, CapsuleFrame};
 use crate::connection::{AwaitingAuth, ClientConnection};
 use crate::tunnel::udp::EarlyUdpDatagrams;
 use crate::tunnel::udp_bind::assign_input_from_wire;
-use crate::tunnel::udp_bind::state::{AssignOutcome, CloseOutcome};
+use crate::tunnel::udp_bind::state::{
+    AssignOutcome, CloseOutcome, should_purge_native_datagram, should_purge_queued_capsule,
+};
 use crate::{varint, wire_udp_bind};
 
 const MAX_STREAM_SEND_BYTES: usize = 256 * 1024;
@@ -58,10 +60,15 @@ impl StreamDecoder {
     }
 }
 
+struct QueuedCapsule {
+    bytes: Vec<u8>,
+    bound_context_id: Option<u64>,
+}
+
 pub(crate) struct CapsuleStream {
     decoder: StreamDecoder,
     address_requests: Option<AddressRequests>,
-    send: VecDeque<Vec<u8>>,
+    send: VecDeque<QueuedCapsule>,
     offset: usize,
     bytes: usize,
     pub(super) max_payload: usize,
@@ -132,6 +139,15 @@ impl ClientConnection {
     }
 
     pub(super) fn queue_capsule_bytes(&mut self, stream_id: u64, data: Vec<u8>) -> bool {
+        self.queue_capsule_entry(stream_id, data, None)
+    }
+
+    fn queue_capsule_entry(
+        &mut self,
+        stream_id: u64,
+        data: Vec<u8>,
+        bound_context_id: Option<u64>,
+    ) -> bool {
         let Some(stream) = self.capsule_streams.get_mut(&stream_id) else {
             return false;
         };
@@ -148,7 +164,10 @@ impl ClientConnection {
         stream.bytes += data.len();
         self.capsule_send_bytes += data.len();
         self.capsule_send_packets += 1;
-        stream.send.push_back(data);
+        stream.send.push_back(QueuedCapsule {
+            bytes: data,
+            bound_context_id,
+        });
         self.capsule_writable.insert(stream_id);
         true
     }
@@ -218,7 +237,48 @@ impl ClientConnection {
         {
             return false;
         }
-        self.queue_capsule_bytes(stream_id, capsule)
+        self.queue_capsule_entry(stream_id, capsule, Some(context_id))
+    }
+
+    pub(super) fn purge_bound_udp_context_output(&mut self, stream_id: u64, context_id: u64) {
+        self.quic.dgram_purge_outgoing(|wire| {
+            crate::datagram::decode_ref(wire).is_ok_and(|dgram| {
+                should_purge_native_datagram(
+                    dgram.stream_id,
+                    dgram.context_id,
+                    stream_id,
+                    context_id,
+                )
+            })
+        });
+        let Some(stream) = self.capsule_streams.get_mut(&stream_id) else {
+            return;
+        };
+        let front_offset = stream.offset;
+        let mut removed_bytes = 0usize;
+        let mut removed_packets = 0usize;
+        let mut index = 0usize;
+        stream.send.retain(|entry| {
+            let purge = should_purge_queued_capsule(
+                index,
+                front_offset,
+                entry.bound_context_id,
+                context_id,
+            );
+            index += 1;
+            if purge {
+                removed_bytes += entry.bytes.len();
+                removed_packets += 1;
+            }
+            !purge
+        });
+        stream.bytes -= removed_bytes;
+        self.capsule_send_bytes -= removed_bytes;
+        self.capsule_send_packets -= removed_packets;
+        if stream.send.is_empty() {
+            stream.offset = 0;
+            self.capsule_writable.remove(&stream_id);
+        }
     }
 
     pub(super) fn mark_capsule_finished(&mut self, stream_id: u64) {
@@ -268,18 +328,24 @@ impl ClientConnection {
             let Some(stream) = self.capsule_streams.get_mut(stream_id) else {
                 return false;
             };
-            while let Some(data) = stream.send.front() {
-                match h3.send_body(&mut self.quic, *stream_id, &data[stream.offset..], false) {
+            while let Some(entry) = stream.send.front() {
+                match h3.send_body(
+                    &mut self.quic,
+                    *stream_id,
+                    &entry.bytes[stream.offset..],
+                    false,
+                ) {
                     Ok(0) | Err(quiche::h3::Error::Done | quiche::h3::Error::StreamBlocked) => {
                         return true;
                     }
                     Ok(written) => {
+                        let data_len = entry.bytes.len();
                         stream.offset += written;
-                        if stream.offset == data.len() {
+                        if stream.offset == data_len {
                             // Charge the complete allocation until it is
                             // released, including a partially sent prefix.
-                            stream.bytes -= data.len();
-                            self.capsule_send_bytes -= data.len();
+                            stream.bytes -= data_len;
+                            self.capsule_send_bytes -= data_len;
                             self.capsule_send_packets -= 1;
                             stream.send.pop_front();
                             stream.offset = 0;
@@ -545,6 +611,8 @@ impl Shard {
                                             }
                                             CloseOutcome::Closed | CloseOutcome::AlreadyClosed => {
                                                 tunnel.last_activity = now;
+                                                client
+                                                    .purge_bound_udp_context_output(stream_id, id);
                                             }
                                         }
                                     }
@@ -935,6 +1003,124 @@ mod tests {
                 .decode_with(&too_large, |_| Ok(()), |_| Ok(())),
             Err(DecodeError::TooLarge { .. })
         ));
+    }
+
+    fn established_dgram_client() -> (
+        quiche::test_utils::Pipe<crate::connection::ServerBufFactory>,
+        ClientConnection,
+    ) {
+        let dir = crate::test_support::TempDir::new("capsules-dgram-purge");
+        let (cert, key, _) =
+            crate::test_support::write_ec_identity(dir.path(), "server", Some("localhost"), true);
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config
+            .load_cert_chain_from_pem_file(cert.to_str().unwrap())
+            .unwrap();
+        config
+            .load_priv_key_from_pem_file(key.to_str().unwrap())
+            .unwrap();
+        config.set_application_protos(&[b"h3"]).unwrap();
+        config.set_max_idle_timeout(30_000);
+        config.verify_peer(false);
+        config.enable_dgram(true, 16, 16);
+
+        let mut pipe =
+            quiche::test_utils::Pipe::<crate::connection::ServerBufFactory>::with_config_and_buf(
+                &mut config,
+            )
+            .unwrap();
+        pipe.handshake().unwrap();
+
+        let local: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let peer: std::net::SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let mut dummy_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        let dummy_id = [0xbb; CONN_ID_LEN];
+        let dummy_quic = quiche::connect_with_buffer_factory(
+            Some("localhost"),
+            &quiche::ConnectionId::from_ref(&dummy_id),
+            local,
+            peer,
+            &mut dummy_cfg,
+        )
+        .unwrap();
+        let quic = std::mem::replace(&mut pipe.server, dummy_quic);
+        let metrics = Metrics::new(false)
+            .register_listener(local, "http3", "none", 1, false, false)
+            .remove(0);
+        let client = ClientConnection::new(
+            quic,
+            0,
+            metrics,
+            SourceAdmissionLimiter::new(1)
+                .try_acquire(peer.ip())
+                .unwrap(),
+            [0xaa; CONN_ID_LEN],
+            ResolverBudget::default().connection(),
+        );
+        (pipe, client)
+    }
+
+    #[test]
+    fn purge_bound_udp_context_output_drops_closed_native_and_unstarted_capsules_only() {
+        let (_pipe, mut client) = established_dgram_client();
+        client.capsule_streams.insert(
+            0,
+            CapsuleStream::new_udp_bind(MAX_UDP_PAYLOAD, Default::default()),
+        );
+        client.capsule_streams.insert(
+            4,
+            CapsuleStream::new_udp_bind(MAX_UDP_PAYLOAD, Default::default()),
+        );
+
+        // Queue native QUIC datagrams for (stream 0, CID 2), (stream 0, CID 4), and (stream 4, CID 2).
+        for (sid, cid) in [(0u64, 2u64), (0, 4), (4, 2)] {
+            let mut raw = [0u8; 32];
+            let qlen = varint::encode(sid / 4, &mut raw).unwrap();
+            let mut cursor = &mut raw[qlen..];
+            wire_udp_bind::encode_bound_datagram_payload(cid, None, b"nat", &mut cursor).unwrap();
+            let n = 32 - cursor.len();
+            client.quic.dgram_send(&raw[..n]).unwrap();
+        }
+        assert_eq!(client.quic.dgram_send_queue_len(), 3);
+
+        // Front entry for CID 2 has offset > 0 (partially written), followed by a control capsule,
+        // another unstarted CID 2 datagram, and an unstarted sibling CID 4 datagram.
+        assert!(client.queue_bound_datagram_capsule(0, 2, None, b"partial-front"));
+        client.capsule_streams.get_mut(&0).unwrap().offset = 3;
+        assert!(client.queue_capsule_bytes(0, vec![0x12, 0x01, 0x02]));
+        assert!(client.queue_bound_datagram_capsule(0, 2, None, b"queued-drop"));
+        assert!(client.queue_bound_datagram_capsule(0, 4, None, b"sibling-keep"));
+
+        let dropped_len = client.capsule_streams[&0].send[2].bytes.len();
+        let total_before = client.capsule_send_bytes;
+        let packets_before = client.capsule_send_packets;
+
+        client.purge_bound_udp_context_output(0, 2);
+
+        // Partial front (index 0), control capsule, and sibling CID 4 remain; unstarted CID 2 dropped.
+        assert_eq!(client.capsule_streams[&0].send.len(), 3);
+        assert_eq!(client.capsule_streams[&0].offset, 3);
+        assert_eq!(client.capsule_send_bytes, total_before - dropped_len);
+        assert_eq!(client.capsule_send_packets, packets_before - 1);
+
+        // Native datagrams purged only for (stream 0, CID 2); sibling CID 4 and stream 4 CID 2 remain.
+        assert_eq!(client.quic.dgram_send_queue_len(), 2);
+
+        // Once front has offset == 0, purging removes even index 0 entries for closed CID 2.
+        client.capsule_streams.get_mut(&0).unwrap().offset = 0;
+        let front_len = client.capsule_streams[&0].send[0].bytes.len();
+        client.purge_bound_udp_context_output(0, 2);
+        assert_eq!(client.capsule_streams[&0].send.len(), 2);
+        assert_eq!(
+            client.capsule_send_bytes,
+            total_before - dropped_len - front_len
+        );
+        assert_eq!(client.capsule_send_packets, packets_before - 2);
+
+        client.purge_bound_udp_context_output(0, 4);
+        assert_eq!(client.quic.dgram_send_queue_len(), 1);
+        client.purge_bound_udp_context_output(4, 2);
+        assert_eq!(client.quic.dgram_send_queue_len(), 0);
     }
 }
 

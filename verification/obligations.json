@@ -1076,7 +1076,7 @@
     },
     {
       "id": "udp.bind.protocol",
-      "source": "draft-ietf-masque-connect-udp-listen §3 / §4",
+      "source": "draft-ietf-masque-connect-udp-listen §3 / §4 / §6 / §7",
       "strength": "MUST",
       "role": "UDP proxy",
       "transport": [
@@ -1084,7 +1084,7 @@
         "HTTP/3"
       ],
       "precondition": "A client sends Extended CONNECT (:protocol = connect-udp) to */* or a concrete host/port with optional Connect-UDP-Bind and Capsule-Protocol Structured Field headers.",
-      "outcome": "Authenticate before feature gating or URI parsing (returning empty 404 under stealth Basic auth); gate */* with 501 when udp_proxy.enable_bind is false while falling back concrete requests to plain RFC 9298; advertise Proxy-Public-Address without leaking unconfigured listener IPs; enforce even client Context ID parity, no reuse of closed Context IDs, no active-target duplicates, no Context ID 0 egress/ASSIGN in wildcard mode, uncompressed fallback vs compressed ingress precedence, exact max UDP payload enforcement, unicast and IPv4-mapped IPv6 policy checks, and bounded per-tunnel compression context tables across both HTTP/2 and HTTP/3 (Tokio and Linux io_uring).",
+      "outcome": "Authenticate before feature gating or URI parsing (returning empty 404 under stealth Basic auth); treat non-boolean or duplicate Connect-UDP-Bind fields as absent per §6; gate */* with 501 when udp_proxy.enable_bind is false while falling back concrete requests to plain RFC 9298; bind local sockets to the selected non-wildcard IP (or configured bind_local_addresses) while advertising Proxy-Public-Address without leaking unconfigured listener IPs per §7; enforce even client Context ID parity, no reuse of closed Context IDs, no active-target duplicates, no Context ID 0 egress/ASSIGN in wildcard mode, uncompressed fallback vs compressed ingress precedence, close-time purging of queued unsent native datagrams and unstarted capsules per §3.3, exact max UDP payload enforcement, unicast and IPv4-mapped IPv6 policy checks, and bounded per-tunnel compression context tables across both HTTP/2 and HTTP/3 (Tokio and Linux io_uring).",
       "owner": "UDP proxy",
       "implementation": "src/tunnel/udp_bind/state.rs",
       "tests": [
@@ -1097,15 +1097,21 @@
         "context_table_enforces_parity_duplicates_capacity_close_and_precedence",
         "resolve_egress_enforces_exact_udp_payload_limit_and_rejects_mapped_v6",
         "select_bind_families_never_leaks_listener_ip_when_public_addresses_configured",
+        "close_purge_predicates_protect_partial_front_and_unrelated_entries",
+        "purge_bound_udp_context_output_drops_closed_native_and_unstarted_capsules_only",
         "http3_udp_bind_wildcard_uncompressed_and_compressed_multiplexing",
         "http3_udp_bind_concrete_target_fallback_and_request_gating",
         "http3_udp_bind_policy_capacity_pipelining_and_protocol_aborts",
         "http3_udp_bind_capsule_fallback_wire_order_and_fin_drain",
+        "http3_udp_bind_close_purges_queued_datagrams_under_backpressure",
+        "http3_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
         "http3_udp_bind_account_narrowing_quota_and_revocation",
         "http3_udp_bind_io_uring_roundtrip_and_policy_drop",
         "http2_udp_bind_wildcard_uncompressed_and_compressed_multiplexing",
         "http2_udp_bind_concrete_target_fallback_and_request_gating",
         "http2_udp_bind_exact_payload_limit_pipelining_policy_and_fin_drain",
+        "http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure",
+        "http2_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding",
         "http2_udp_bind_account_narrowing_quota_and_revocation"
       ],
       "evidence": [
@@ -1116,7 +1122,7 @@
         "udp_bind_family_selection_invariants",
         "udp_bind_context_table_invariants"
       ],
-      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification, bind-family selection without listener-IP leakage, and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, >64 pipelined assigns, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
+      "scope": "Kani exhausts zero-heap wire codecs (COMPRESSION_ASSIGN/ACK/CLOSE roundtrip and invalid rejection, uncompressed HTTP Datagram header roundtrip and length bounds, SF boolean prefix/merge and UDP URI segment classification/port validation), plus production udp_bind/state request classification (including §6 invalid/duplicate Connect-UDP-Bind equivalence to Absent), bind-socket planning (StrictLocal/ExplicitNat/PublicWithNatFallback without listener-IP leakage), close-purge safety predicates (should_purge_queued_capsule / should_purge_native_datagram), and bounded UdpBindContextTable assign/close/egress/ingress transitions (parity, monotonic IDs, duplicate targets, policy drops, capacity cap, mapped-IPv6 canonicalization, exact payload limits, and compressed-before-uncompressed ingress precedence); unit and live HTTP/3 (native QUIC DATAGRAM, capsule fallback, Tokio, Linux io_uring) and HTTP/2 integration tests verify full multiplexing, policy/no-context drops & metrics, source-IP equality with Proxy-Public-Address and explicit NAT local binding on Linux, close-time queue purging under H2/H3 flow-control backpressure, >64 pipelined assigns, protocol aborts, FIN ACK draining, account narrowing/quota, and SIGHUP revocation."
     }
   ],
   "concurrency": [

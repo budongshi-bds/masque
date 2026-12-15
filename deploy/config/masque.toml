@@ -237,10 +237,14 @@ deny_targets = [
 enabled = true
 # Opt-in support for CONNECT-UDP Bind (draft-ietf-masque-connect-udp-listen).
 enable_bind = false
+# Maximum simultaneously active compression contexts per bound UDP tunnel (1..=256).
 bind_max_contexts = 64
 # Advertised external IPv4/IPv6 addresses for Proxy-Public-Address when a
-# listener binds a wildcard address (at most one per address family).
+# listener binds a wildcard address or sits behind NAT (at most one per family).
 # bind_public_addresses = ["203.0.113.10", "2001:db8::10"]
+# Optional local interface IPv4/IPv6 bind addresses paired with bind_public_addresses
+# when outgoing bound sockets must bind an internal NIC address behind NAT.
+# bind_local_addresses = ["10.0.0.5"]
 connect_timeout_secs = 10
 # Emit a standard error category on authenticated target setup failures.
 include_proxy_status = false

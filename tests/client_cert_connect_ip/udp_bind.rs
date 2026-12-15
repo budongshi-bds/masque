@@ -307,7 +307,7 @@ fn http3_udp_bind_wildcard_uncompressed_and_compressed_multiplexing() {
     let (len_b, from_b) = peer_b.recv_from(&mut rbuf).unwrap();
     assert_eq!(&rbuf[..len_b], b"hello-b");
     assert_eq!(from_a, from_b);
-    assert_eq!(from_a.port(), proxy_addr.port());
+    assert_eq!(from_a, proxy_addr);
 
     // Replies from peer_a, peer_b, and unsolicited peer_c all arrive uncompressed on Context ID 2.
     peer_a.send_to(b"reply-a", from_a).unwrap();
@@ -466,13 +466,14 @@ fn http3_udp_bind_concrete_target_fallback_and_request_gating() {
             assert_eq!(client.response_status(s, REDIRECT_TIMEOUT).unwrap(), 400);
         }
 
-        // Duplicate or invalid Connect-UDP-Bind header -> 400.
+        // Duplicate or invalid Connect-UDP-Bind headers on a concrete target are treated
+        // as omitted per draft-ietf-masque-connect-udp-listen §6 (200 plain RFC 9298).
         let bad_val =
             send_udp_request(&mut client, &concrete_path, Some(b"yes"), Some(b"?1"), None).unwrap();
-        assert_eq!(
-            client.response_status(bad_val, REDIRECT_TIMEOUT).unwrap(),
-            400
-        );
+        let bad_headers = client.response_headers(bad_val, REDIRECT_TIMEOUT).unwrap();
+        assert_eq!(header_values(&bad_headers, b":status"), [b"200"]);
+        assert!(header_values(&bad_headers, b"connect-udp-bind").is_empty());
+        assert!(header_values(&bad_headers, b"proxy-public-address").is_empty());
 
         let dup_headers = [
             quiche::h3::Header::new(b":method", b"CONNECT"),
@@ -490,15 +491,44 @@ fn http3_udp_bind_concrete_target_fallback_and_request_gating() {
             .send_request(&mut client.quic, &dup_headers, false)
             .unwrap();
         client.flush().unwrap();
+        let dup_resp = client
+            .response_headers(dup_stream, REDIRECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(header_values(&dup_resp, b":status"), [b"200"]);
+        assert!(header_values(&dup_resp, b"connect-udp-bind").is_empty());
+        assert!(header_values(&dup_resp, b"proxy-public-address").is_empty());
+        let dup_c0 = DatagramHeader::new(dup_stream)
+            .unwrap()
+            .encode(b"dup-plain");
+        client.quic.dgram_send(&dup_c0).unwrap();
+        client.flush().unwrap();
+        let mut dup_buf = [0u8; 64];
+        let (dn, dfrom) = target_a.recv_from(&mut dup_buf).unwrap();
+        assert_eq!(&dup_buf[..dn], b"dup-plain");
+        target_a.send_to(b"dup-pong", dfrom).unwrap();
+        let dup_pong = recv_native_bound_dgram(&mut client, &[], REDIRECT_TIMEOUT).unwrap();
+        assert_eq!(dup_pong.stream_id, dup_stream);
+        assert_eq!(dup_pong.payload, b"dup-pong");
+
+        // Duplicate or invalid Connect-UDP-Bind on wildcard */* still fails with 400.
+        let wildcard_invalid = send_udp_request(
+            &mut client,
+            "/.well-known/masque/udp/*/*/",
+            Some(b"yes"),
+            Some(b"?1"),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             client
-                .response_status(dup_stream, REDIRECT_TIMEOUT)
+                .response_status(wildcard_invalid, REDIRECT_TIMEOUT)
                 .unwrap(),
             400
         );
     }
 
-    // 2. enable_bind = false: concrete falls back cleanly to plain RFC 9298; */* returns 501.
+    // 2. enable_bind = false: concrete (including valid/duplicate/non-boolean header)
+    // falls back cleanly to plain RFC 9298; */* returns 501.
     {
         let (_dir, _cert, _key, config) = bound_server_config(false, 8);
         let server = spawn_server_with_observability(config);
@@ -506,22 +536,45 @@ fn http3_udp_bind_concrete_target_fallback_and_request_gating() {
         client.handshake(REDIRECT_TIMEOUT).unwrap();
         client.init_h3().unwrap();
 
-        let stream =
-            send_udp_request(&mut client, &concrete_path, Some(b"?1"), Some(b"?1"), None).unwrap();
-        let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
-        assert_eq!(header_values(&headers, b":status"), [b"200"]);
-        assert!(header_values(&headers, b"connect-udp-bind").is_empty());
-        assert!(header_values(&headers, b"proxy-public-address").is_empty());
+        for bind_values in [
+            vec![b"?1".as_slice()],
+            vec![b"yes".as_slice()],
+            vec![b"?1".as_slice(), b"?1".as_slice()],
+        ] {
+            let mut req_headers = vec![
+                quiche::h3::Header::new(b":method", b"CONNECT"),
+                quiche::h3::Header::new(b":protocol", b"connect-udp"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"localhost"),
+                quiche::h3::Header::new(b":path", concrete_path.as_bytes()),
+                quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+            ];
+            for val in bind_values {
+                req_headers.push(quiche::h3::Header::new(b"connect-udp-bind", val));
+            }
+            let stream = client
+                .h3
+                .as_mut()
+                .unwrap()
+                .send_request(&mut client.quic, &req_headers, false)
+                .unwrap();
+            client.flush().unwrap();
+            let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+            assert_eq!(header_values(&headers, b":status"), [b"200"]);
+            assert!(header_values(&headers, b"connect-udp-bind").is_empty());
+            assert!(header_values(&headers, b"proxy-public-address").is_empty());
 
-        let framed = DatagramHeader::new(stream).unwrap().encode(b"plain-9298");
-        client.quic.dgram_send(&framed).unwrap();
-        client.flush().unwrap();
-        let mut rbuf = [0u8; 64];
-        let (len, from) = target_a.recv_from(&mut rbuf).unwrap();
-        assert_eq!(&rbuf[..len], b"plain-9298");
-        target_a.send_to(b"plain-ok", from).unwrap();
-        let pkt = recv_native_bound_dgram(&mut client, &[], REDIRECT_TIMEOUT).unwrap();
-        assert_eq!(pkt.payload, b"plain-ok");
+            let framed = DatagramHeader::new(stream).unwrap().encode(b"plain-9298");
+            client.quic.dgram_send(&framed).unwrap();
+            client.flush().unwrap();
+            let mut rbuf = [0u8; 64];
+            let (len, from) = target_a.recv_from(&mut rbuf).unwrap();
+            assert_eq!(&rbuf[..len], b"plain-9298");
+            target_a.send_to(b"plain-ok", from).unwrap();
+            let pkt = recv_native_bound_dgram(&mut client, &[], REDIRECT_TIMEOUT).unwrap();
+            assert_eq!(pkt.stream_id, stream);
+            assert_eq!(pkt.payload, b"plain-ok");
+        }
 
         let unimpl = send_udp_request(
             &mut client,
@@ -1173,4 +1226,294 @@ fn http3_udp_bind_io_uring_roundtrip_and_policy_drop() {
     send_native_bound_dgram(&mut client, stream, 4, None, b"uring-comp-out");
     let (n2, _) = peer_a.recv_from(&mut rbuf).unwrap();
     assert_eq!(&rbuf[..n2], b"uring-comp-out");
+}
+
+#[test]
+fn http3_udp_bind_close_purges_queued_datagrams_under_backpressure() {
+    let (_dir, _cert, _key, config) = bound_server_config(true, 8);
+    let server = spawn_server_with_observability(config);
+    let peer_a = UdpSocket::bind(ephemeral_addr()).unwrap();
+    let peer_b = UdpSocket::bind(ephemeral_addr()).unwrap();
+    let peer_c = UdpSocket::bind(ephemeral_addr()).unwrap();
+    for sock in [&peer_a, &peer_b, &peer_c] {
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    }
+    let addr_a = peer_a.local_addr().unwrap();
+    let addr_b = peer_b.local_addr().unwrap();
+    let addr_c = peer_c.local_addr().unwrap();
+
+    // Use capsule fallback and a 4096-byte response stream flow-control window.
+    let mut client = Client::connect_with_windows(
+        server.addr(),
+        None,
+        None,
+        false,
+        "127.0.0.1".parse().unwrap(),
+        false,
+        4096,
+        1_048_576,
+    )
+    .unwrap();
+    client.handshake(REDIRECT_TIMEOUT).unwrap();
+    client.init_h3().unwrap();
+
+    let stream = send_udp_request(
+        &mut client,
+        "/.well-known/masque/udp/*/*/",
+        Some(b"?1"),
+        Some(b"?1"),
+        None,
+    )
+    .unwrap();
+    let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+    assert_eq!(header_values(&headers, b":status"), [b"200"]);
+    let proxy_addr = parse_proxy_public_address(
+        std::str::from_utf8(header_values(&headers, b"proxy-public-address")[0]).unwrap(),
+    )
+    .unwrap()[0];
+
+    let mut wire = Vec::new();
+    for (cid, addr) in [(2u64, addr_a), (4u64, addr_b)] {
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: cid,
+                target: compression_target(addr),
+            }),
+            &mut wire,
+        );
+    }
+    send_body_all(&mut client, stream, &wire, false);
+    assert_eq!(
+        client.capsules(stream, 2, REDIRECT_TIMEOUT),
+        [
+            CapsuleFrame::CompressionAck(2),
+            CapsuleFrame::CompressionAck(4)
+        ]
+    );
+
+    // Burst 24 x 1000B packets from peer_a while NOT polling h3.recv_body() so the
+    // 4096-byte response window backpressures queued CID 2 capsules on the server.
+    let big_payload = vec![0x2au8; 1000];
+    for _ in 0..24 {
+        peer_a.send_to(&big_payload, proxy_addr).unwrap();
+    }
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(10));
+        client.drive().unwrap();
+    }
+
+    // Close CID 2 and immediately assign CID 6 -> peer_c as an ordered causal barrier.
+    wire.clear();
+    encoder::encode(&CapsuleFrame::CompressionClose(2), &mut wire);
+    encoder::encode(
+        &CapsuleFrame::CompressionAssign(CompressionAssign {
+            context_id: 6,
+            target: compression_target(addr_c),
+        }),
+        &mut wire,
+    );
+    send_body_all(&mut client, stream, &wire, false);
+
+    // Now drain H3 response body until COMPRESSION_ACK(6) arrives; check count & framing.
+    let mut decoder = CapsuleDecoder::new();
+    let mut buf = [0u8; 4096];
+    let mut cid2_before_ack = 0usize;
+    let mut saw_ack6 = false;
+    let deadline = Instant::now() + REDIRECT_TIMEOUT;
+    while Instant::now() < deadline && !saw_ack6 {
+        loop {
+            match client.h3.as_mut().unwrap().poll(&mut client.quic) {
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(err) => panic!("H3 poll failed: {err}"),
+            }
+        }
+        loop {
+            match client
+                .h3
+                .as_mut()
+                .unwrap()
+                .recv_body(&mut client.quic, stream, &mut buf)
+            {
+                Ok(len) => {
+                    for frame in decoder.decode(&buf[..len]).unwrap() {
+                        match frame {
+                            CapsuleFrame::CompressionAck(6) => saw_ack6 = true,
+                            CapsuleFrame::Datagram(raw) => {
+                                let (cid, _) = masque::varint::decode(&raw).unwrap();
+                                assert_eq!(cid, 2);
+                                cid2_before_ack += 1;
+                            }
+                            other => panic!("unexpected frame: {other:?}"),
+                        }
+                    }
+                }
+                Err(quiche::h3::Error::Done) => break,
+                Err(err) => panic!("recv_body failed: {err}"),
+            }
+        }
+        if !saw_ack6 {
+            client.drive().unwrap();
+        }
+    }
+    assert!(saw_ack6, "did not observe COMPRESSION_ACK(6) barrier");
+    assert!(
+        cid2_before_ack < 12,
+        "expected queued CID 2 capsules purged under backpressure, still got {cid2_before_ack}/24"
+    );
+    assert_eq!(decoder.buffered(), 0);
+
+    // Verify no stale CID 2 datagrams remain and sibling CID 4 still works.
+    peer_b.send_to(b"cid4-alive", proxy_addr).unwrap();
+    let frames = client.capsules(stream, 1, REDIRECT_TIMEOUT);
+    let CapsuleFrame::Datagram(raw) = &frames[0] else {
+        panic!("expected Datagram capsule, got {frames:?}");
+    };
+    let (cid, clen) = masque::varint::decode(raw).unwrap();
+    assert_eq!(cid, 4);
+    assert_eq!(&raw[clen..], b"cid4-alive");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn http3_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding() {
+    use std::net::IpAddr;
+    let peer = UdpSocket::bind(ephemeral_addr()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    // 1. Auto-selected listener 127.0.0.2 -> binds 127.0.0.2 and sends from 127.0.0.2.
+    {
+        let (_dir, _cert, _key, mut config) = bound_server_config(true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 2], 0));
+        let server = spawn_server_with_observability(config);
+        let mut client = Client::connect_anonymous(server.addr()).unwrap();
+        client.handshake(REDIRECT_TIMEOUT).unwrap();
+        client.init_h3().unwrap();
+
+        let stream = send_udp_request(
+            &mut client,
+            "/.well-known/masque/udp/*/*/",
+            Some(b"?1"),
+            Some(b"?1"),
+            None,
+        )
+        .unwrap();
+        let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            std::str::from_utf8(header_values(&headers, b"proxy-public-address")[0]).unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        send_body_all(&mut client, stream, &wire, false);
+        assert_eq!(
+            client.capsules(stream, 1, REDIRECT_TIMEOUT),
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        send_native_bound_dgram(&mut client, stream, 2, None, b"auto-src");
+        let mut rbuf = [0u8; 64];
+        let (n, from) = peer.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"auto-src");
+        assert_eq!(from, proxy_addr);
+    }
+
+    // 2. Public override 127.0.0.2 on listener 127.0.0.1 -> binds 127.0.0.2 and sends from 127.0.0.2.
+    {
+        let (_dir, _cert, _key, mut config) = bound_server_config(true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.udp_proxy.bind_public_addresses = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+        let server = spawn_server_with_observability(config);
+        let mut client = Client::connect_anonymous(server.addr()).unwrap();
+        client.handshake(REDIRECT_TIMEOUT).unwrap();
+        client.init_h3().unwrap();
+
+        let stream = send_udp_request(
+            &mut client,
+            "/.well-known/masque/udp/*/*/",
+            Some(b"?1"),
+            Some(b"?1"),
+            None,
+        )
+        .unwrap();
+        let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            std::str::from_utf8(header_values(&headers, b"proxy-public-address")[0]).unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        send_body_all(&mut client, stream, &wire, false);
+        assert_eq!(
+            client.capsules(stream, 1, REDIRECT_TIMEOUT),
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        send_native_bound_dgram(&mut client, stream, 2, None, b"pub-src");
+        let mut rbuf = [0u8; 64];
+        let (n, from) = peer.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"pub-src");
+        assert_eq!(from, proxy_addr);
+    }
+
+    // 3. Explicit NAT: bind_public_addresses = [203.0.113.10], bind_local_addresses = [127.0.0.2].
+    {
+        let (_dir, _cert, _key, mut config) = bound_server_config(true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.udp_proxy.bind_public_addresses = vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))];
+        config.udp_proxy.bind_local_addresses = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+        let server = spawn_server_with_observability(config);
+        let mut client = Client::connect_anonymous(server.addr()).unwrap();
+        client.handshake(REDIRECT_TIMEOUT).unwrap();
+        client.init_h3().unwrap();
+
+        let stream = send_udp_request(
+            &mut client,
+            "/.well-known/masque/udp/*/*/",
+            Some(b"?1"),
+            Some(b"?1"),
+            None,
+        )
+        .unwrap();
+        let headers = client.response_headers(stream, REDIRECT_TIMEOUT).unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            std::str::from_utf8(header_values(&headers, b"proxy-public-address")[0]).unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        send_body_all(&mut client, stream, &wire, false);
+        assert_eq!(
+            client.capsules(stream, 1, REDIRECT_TIMEOUT),
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        send_native_bound_dgram(&mut client, stream, 2, None, b"nat-src");
+        let mut rbuf = [0u8; 64];
+        let (n, from) = peer.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"nat-src");
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 2], proxy_addr.port())));
+    }
 }

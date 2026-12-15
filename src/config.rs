@@ -548,6 +548,9 @@ pub struct UdpProxySection {
     /// Public IPv4/IPv6 addresses advertised in `Proxy-Public-Address`.
     /// When omitted, non-unspecified listener addresses are used per family.
     pub bind_public_addresses: Vec<std::net::IpAddr>,
+    /// Local host interface IPv4/IPv6 addresses used to bind outgoing sockets
+    /// when `bind_public_addresses` advertises NAT-translated external addresses.
+    pub bind_local_addresses: Vec<std::net::IpAddr>,
     /// Total deadline for DNS resolution and target socket setup.
     pub connect_timeout_secs: u64,
     /// Include RFC 9209 error categories on authenticated setup failures.
@@ -1046,6 +1049,7 @@ impl Default for UdpProxySection {
             enable_bind: false,
             bind_max_contexts: crate::tunnel::udp_bind::state::DEFAULT_BIND_MAX_CONTEXTS,
             bind_public_addresses: Vec::new(),
+            bind_local_addresses: Vec::new(),
             connect_timeout_secs: 10,
             include_proxy_status: false,
             uri_template: "/.well-known/masque/udp/{target_host}/{target_port}/".into(),
@@ -1174,6 +1178,7 @@ enabled = false
         assert!(!cfg.udp_proxy.enable_bind);
         assert_eq!(cfg.udp_proxy.bind_max_contexts, 64);
         assert!(cfg.udp_proxy.bind_public_addresses.is_empty());
+        assert!(cfg.udp_proxy.bind_local_addresses.is_empty());
         assert_eq!(cfg.udp_proxy.connect_timeout_secs, 10);
         assert!(cfg.ip_proxy.enabled);
         assert!(!cfg.ip_proxy.require_tun);

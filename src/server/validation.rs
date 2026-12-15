@@ -672,43 +672,50 @@ pub(super) fn validate_server_config(
     })
 }
 
-fn validate_udp_bind_config(
-    udp: &crate::config::UdpProxySection,
-    listeners: &[ListenerPlan],
-) -> anyhow::Result<()> {
+fn validate_bind_address_list(field: &str, addrs: &[IpAddr]) -> anyhow::Result<(bool, bool)> {
     let mut seen_v4 = false;
     let mut seen_v6 = false;
-    for (index, &ip) in udp.bind_public_addresses.iter().enumerate() {
+    for (index, &ip) in addrs.iter().enumerate() {
         if let IpAddr::V6(v6) = ip
             && v6.to_ipv4_mapped().is_some()
         {
-            anyhow::bail!(
-                "udp_proxy.bind_public_addresses[{index}] ({ip}) must use native IPv4 or IPv6 syntax"
-            );
+            anyhow::bail!("{field}[{index}] ({ip}) must use native IPv4 or IPv6 syntax");
         }
         if ip.is_unspecified() || ip.is_multicast() {
-            anyhow::bail!(
-                "udp_proxy.bind_public_addresses[{index}] ({ip}) must not be unspecified or multicast"
-            );
+            anyhow::bail!("{field}[{index}] ({ip}) must not be unspecified or multicast");
         }
         match ip {
             IpAddr::V4(_) => {
                 if seen_v4 {
-                    anyhow::bail!(
-                        "udp_proxy.bind_public_addresses may specify at most one IPv4 address"
-                    );
+                    anyhow::bail!("{field} may specify at most one IPv4 address");
                 }
                 seen_v4 = true;
             }
             IpAddr::V6(_) => {
                 if seen_v6 {
-                    anyhow::bail!(
-                        "udp_proxy.bind_public_addresses may specify at most one IPv6 address"
-                    );
+                    anyhow::bail!("{field} may specify at most one IPv6 address");
                 }
                 seen_v6 = true;
             }
         }
+    }
+    Ok((seen_v4, seen_v6))
+}
+
+fn validate_udp_bind_config(
+    udp: &crate::config::UdpProxySection,
+    listeners: &[ListenerPlan],
+) -> anyhow::Result<()> {
+    let (pub_v4, pub_v6) = validate_bind_address_list(
+        "udp_proxy.bind_public_addresses",
+        &udp.bind_public_addresses,
+    )?;
+    let (local_v4, local_v6) =
+        validate_bind_address_list("udp_proxy.bind_local_addresses", &udp.bind_local_addresses)?;
+    if (local_v4 && !pub_v4) || (local_v6 && !pub_v6) {
+        anyhow::bail!(
+            "udp_proxy.bind_local_addresses requires a matching address family in udp_proxy.bind_public_addresses"
+        );
     }
 
     if udp.enabled
@@ -959,6 +966,15 @@ mod tests {
             let mut cfg = base();
             cfg.udp_proxy.bind_public_addresses = vec![bad_ip.parse().unwrap()];
             assert!(super::validate_server_config(&cfg).is_err(), "{bad_ip}");
+
+            let mut local_cfg = base();
+            local_cfg.udp_proxy.bind_public_addresses =
+                vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+            local_cfg.udp_proxy.bind_local_addresses = vec![bad_ip.parse().unwrap()];
+            assert!(
+                super::validate_server_config(&local_cfg).is_err(),
+                "{bad_ip}"
+            );
         }
         {
             let mut cfg = base();
@@ -967,6 +983,23 @@ mod tests {
                 "198.51.100.1".parse().unwrap(),
             ];
             assert!(super::validate_server_config(&cfg).is_err());
+        }
+        {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_public_addresses =
+                vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+            cfg.udp_proxy.bind_local_addresses =
+                vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+        }
+        {
+            let mut cfg = base();
+            cfg.udp_proxy.bind_local_addresses = vec!["10.0.0.5".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+            cfg.udp_proxy.bind_public_addresses = vec!["2001:db8::1".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_err());
+            cfg.udp_proxy.bind_public_addresses = vec!["203.0.113.10".parse().unwrap()];
+            assert!(super::validate_server_config(&cfg).is_ok());
         }
         {
             let mut cfg = base();

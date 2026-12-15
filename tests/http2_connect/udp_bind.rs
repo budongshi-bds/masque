@@ -248,6 +248,7 @@ async fn http2_udp_bind_wildcard_uncompressed_and_compressed_multiplexing() {
         .unwrap();
     assert_eq!(&rbuf[..len_b], b"h2-hello-b");
     assert_eq!(from_a, from_b);
+    assert_eq!(from_a, proxy_addr);
 
     peer_a.send_to(b"h2-in-a", from_a).await.unwrap();
     peer_b.send_to(b"h2-in-b", from_a).await.unwrap();
@@ -424,8 +425,48 @@ async fn http2_udp_bind_concrete_target_fallback_and_request_gating() {
             (concrete_path.as_str(), &["bogus"][..], &["?1"][..]),
         ] {
             let mut ready = client.clone().ready().await.unwrap();
+            let (fut, mut req_body) = ready
+                .send_request(udp_bind_request(path, bind, cap, None), false)
+                .unwrap();
+            let resp = fut.await.unwrap();
+            // draft-ietf-masque-connect-udp-listen §6: invalid/duplicate Connect-UDP-Bind
+            // on a concrete target is treated as omitted -> 200 plain RFC 9298.
+            if path == concrete_path {
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert!(resp.headers().get("connect-udp-bind").is_none());
+                assert!(resp.headers().get("proxy-public-address").is_none());
+                let mut resp_body = resp.into_body();
+                let mut dec = CapsuleDecoder::new();
+                req_body
+                    .send_data(
+                        Bytes::from(bound_datagram_capsule(0, None, b"dup-ok")),
+                        false,
+                    )
+                    .unwrap();
+                let mut rbuf = [0u8; 64];
+                let (n, from) = tokio::time::timeout(H2_TIMEOUT, target_a.recv_from(&mut rbuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&rbuf[..n], b"dup-ok");
+                target_a.send_to(b"dup-pong", from).await.unwrap();
+                assert_eq!(
+                    recv_h2_bound_datagram(&mut resp_body, &mut dec, &[]).await,
+                    (0, None, b"dup-pong".to_vec())
+                );
+            } else {
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // Duplicate or invalid Connect-UDP-Bind on wildcard */* still fails with 400.
+        for bad_bind in [&["?1", "?1"][..], &["bogus"][..]] {
+            let mut ready = client.clone().ready().await.unwrap();
             let (fut, _) = ready
-                .send_request(udp_bind_request(path, bind, cap, None), true)
+                .send_request(
+                    udp_bind_request("/.well-known/masque/udp/*/*/", bad_bind, &["?1"], None),
+                    true,
+                )
                 .unwrap();
             assert_eq!(fut.await.unwrap().status(), StatusCode::BAD_REQUEST);
         }
@@ -434,42 +475,44 @@ async fn http2_udp_bind_concrete_target_fallback_and_request_gating() {
         driver.abort();
     }
 
-    // 2. enable_bind = false: concrete falls back cleanly; */* returns 501.
+    // 2. enable_bind = false: concrete (valid/invalid/duplicate header) falls back cleanly; */* returns 501.
     {
         let (server_addr, _, server_task) =
             spawn_h2_with_obs(h2_bind_config(&files, false, 8)).await;
         let (client, driver) = connect_h2(server_addr).await;
 
-        let mut ready = client.clone().ready().await.unwrap();
-        let (resp_fut, mut req_body) = ready
-            .send_request(
-                udp_bind_request(&concrete_path, &["?1"], &["?1"], None),
-                false,
-            )
-            .unwrap();
-        let resp = resp_fut.await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get("connect-udp-bind").is_none());
-        assert!(resp.headers().get("proxy-public-address").is_none());
-        let mut resp_body = resp.into_body();
-        let mut decoder = CapsuleDecoder::new();
-        req_body
-            .send_data(
-                Bytes::from(bound_datagram_capsule(0, None, b"h2-fallback")),
-                false,
-            )
-            .unwrap();
-        let mut rbuf = [0u8; 64];
-        let (n, from) = tokio::time::timeout(H2_TIMEOUT, target_a.recv_from(&mut rbuf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&rbuf[..n], b"h2-fallback");
-        target_a.send_to(b"h2-fallback-ok", from).await.unwrap();
-        assert_eq!(
-            recv_h2_bound_datagram(&mut resp_body, &mut decoder, &[]).await,
-            (0, None, b"h2-fallback-ok".to_vec())
-        );
+        for bind_hdrs in [&["?1"][..], &["bogus"][..], &["?1", "?1"][..]] {
+            let mut ready = client.clone().ready().await.unwrap();
+            let (resp_fut, mut req_body) = ready
+                .send_request(
+                    udp_bind_request(&concrete_path, bind_hdrs, &["?1"], None),
+                    false,
+                )
+                .unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get("connect-udp-bind").is_none());
+            assert!(resp.headers().get("proxy-public-address").is_none());
+            let mut resp_body = resp.into_body();
+            let mut decoder = CapsuleDecoder::new();
+            req_body
+                .send_data(
+                    Bytes::from(bound_datagram_capsule(0, None, b"h2-fallback")),
+                    false,
+                )
+                .unwrap();
+            let mut rbuf = [0u8; 64];
+            let (n, from) = tokio::time::timeout(H2_TIMEOUT, target_a.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[..n], b"h2-fallback");
+            target_a.send_to(b"h2-fallback-ok", from).await.unwrap();
+            assert_eq!(
+                recv_h2_bound_datagram(&mut resp_body, &mut decoder, &[]).await,
+                (0, None, b"h2-fallback-ok".to_vec())
+            );
+        }
 
         let mut ready = client.clone().ready().await.unwrap();
         let (unimpl, _) = ready
@@ -1028,4 +1071,328 @@ async fn http2_udp_bind_account_narrowing_quota_and_revocation() {
 
     server_task.abort();
     driver.abort();
+}
+
+async fn connect_h2_with_stream_window(
+    addr: SocketAddr,
+    initial_window_size: u32,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    tokio::task::JoinHandle<Result<(), h2::Error>>,
+) {
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    connector.set_alpn_protos(b"\x02h2").unwrap();
+    let tls = tokio_boring::connect(
+        connector.build().configure().unwrap(),
+        "localhost",
+        TcpStream::connect(addr).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut builder = h2::client::Builder::new();
+    builder.initial_window_size(initial_window_size);
+    let (client, connection) = builder.handshake(tls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    (client.ready().await.unwrap(), driver)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_udp_bind_close_purges_unsent_datagram_under_flow_control_backpressure() {
+    // Exercise both:
+    // 1. Exact boundary (2014B = 2 * 3B ACK + 2 * 1004B compressed CID 2 capsule):
+    //    packet #3 blocks before byte 0 (`started == false`), is dropped on CLOSE,
+    //    and `send.reserve_capacity(0)` allows subsequent `COMPRESSION_ACK(6)` to send.
+    // 2. Partial mid-capsule window (2114B): packet #3 writes 100B (`started == true`),
+    //    completes its remaining bytes cleanly after CLOSE without breaking framing, and
+    //    packets #4..#24 are dropped before `COMPRESSION_ACK(6)`.
+    for (initial_window_size, expected_cid2_count) in [(2014u32, 2usize), (2114u32, 3usize)] {
+        let files = TestFiles::new();
+        let (server_addr, _, server_task) =
+            spawn_h2_with_obs(h2_bind_config(&files, true, 8)).await;
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = peer_a.local_addr().unwrap();
+        let addr_b = peer_b.local_addr().unwrap();
+        let addr_c = peer_c.local_addr().unwrap();
+
+        let (client, driver) =
+            connect_h2_with_stream_window(server_addr, initial_window_size).await;
+        let mut ready = client.clone().ready().await.unwrap();
+        let (resp_fut, mut req_body) = ready
+            .send_request(
+                udp_bind_request("/.well-known/masque/udp/*/*/", &["?1"], &["?1"], None),
+                false,
+            )
+            .unwrap();
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let proxy_addr = parse_proxy_public_address(
+            resp.headers()
+                .get("proxy-public-address")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()[0];
+        let mut resp_body = resp.into_body();
+        let mut decoder = CapsuleDecoder::new();
+
+        let mut wire = Vec::new();
+        for (cid, addr) in [(2u64, addr_a), (4u64, addr_b)] {
+            encoder::encode(
+                &CapsuleFrame::CompressionAssign(CompressionAssign {
+                    context_id: cid,
+                    target: compression_target(addr),
+                }),
+                &mut wire,
+            );
+        }
+        req_body.send_data(Bytes::from(wire), false).unwrap();
+        assert_eq!(
+            recv_h2_capsules(&mut resp_body, &mut decoder, 2).await,
+            [
+                CapsuleFrame::CompressionAck(2),
+                CapsuleFrame::CompressionAck(4)
+            ]
+        );
+
+        // Fill the stream flow-control window without releasing capacity so
+        // `send_bound_datagram_data` blocks in `poll_capacity`.
+        let big_payload = vec![0x2bu8; 1000];
+        for _ in 0..24 {
+            peer_a.send_to(&big_payload, proxy_addr).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Close CID 2 and queue ASSIGN(6, peer_c) before releasing any capacity.
+        let mut wire = Vec::new();
+        encoder::encode(&CapsuleFrame::CompressionClose(2), &mut wire);
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 6,
+                target: compression_target(addr_c),
+            }),
+            &mut wire,
+        );
+        req_body.send_data(Bytes::from(wire), false).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Release capacity and collect frames up through COMPRESSION_ACK(6).
+        let mut cid2_count = 0usize;
+        let mut saw_ack6 = false;
+        tokio::time::timeout(H2_TIMEOUT, async {
+            while !saw_ack6 {
+                let chunk = resp_body.data().await.unwrap().unwrap();
+                resp_body
+                    .flow_control()
+                    .release_capacity(chunk.len())
+                    .unwrap();
+                for frame in decoder.decode(&chunk).unwrap() {
+                    match frame {
+                        CapsuleFrame::CompressionAck(6) => saw_ack6 = true,
+                        CapsuleFrame::Datagram(raw) => {
+                            let (cid, _) = varint::decode(&raw).unwrap();
+                            assert_eq!(cid, 2);
+                            cid2_count += 1;
+                        }
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            cid2_count, expected_cid2_count,
+            "unexpected CID 2 count for initial_window_size={initial_window_size}"
+        );
+        assert_eq!(decoder.buffered(), 0);
+
+        // Sibling CID 4 keeps echoing normally.
+        peer_b.send_to(b"h2-cid4-alive", proxy_addr).await.unwrap();
+        assert_eq!(
+            recv_h2_bound_datagram(&mut resp_body, &mut decoder, &[]).await,
+            (4, None, b"h2-cid4-alive".to_vec())
+        );
+
+        server_task.abort();
+        driver.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_udp_bind_source_ip_matches_advertised_and_explicit_nat_binding() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let files = TestFiles::new();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    // 1. Auto-selected listener 127.0.0.2 -> binds 127.0.0.2 and sends from 127.0.0.2.
+    {
+        let mut config = h2_bind_config(&files, true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 2], 0));
+        let (server_addr, _, server_task) = spawn_h2_with_obs(config).await;
+        let (client, driver) = connect_h2(server_addr).await;
+        let mut ready = client.clone().ready().await.unwrap();
+        let (fut, mut req) = ready
+            .send_request(
+                udp_bind_request("/.well-known/masque/udp/*/*/", &["?1"], &["?1"], None),
+                false,
+            )
+            .unwrap();
+        let resp = fut.await.unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            resp.headers()
+                .get("proxy-public-address")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        let mut resp_body = resp.into_body();
+        let mut dec = CapsuleDecoder::new();
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        req.send_data(Bytes::from(wire), false).unwrap();
+        assert_eq!(
+            recv_h2_capsules(&mut resp_body, &mut dec, 1).await,
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        req.send_data(
+            Bytes::from(bound_datagram_capsule(2, None, b"h2-auto-src")),
+            false,
+        )
+        .unwrap();
+        let mut rbuf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(H2_TIMEOUT, peer.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"h2-auto-src");
+        assert_eq!(from, proxy_addr);
+        server_task.abort();
+        driver.abort();
+    }
+
+    // 2. Explicit public override 127.0.0.2 on listener 127.0.0.1.
+    {
+        let mut config = h2_bind_config(&files, true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.udp_proxy.bind_public_addresses = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+        let (server_addr, _, server_task) = spawn_h2_with_obs(config).await;
+        let (client, driver) = connect_h2(server_addr).await;
+        let mut ready = client.clone().ready().await.unwrap();
+        let (fut, mut req) = ready
+            .send_request(
+                udp_bind_request("/.well-known/masque/udp/*/*/", &["?1"], &["?1"], None),
+                false,
+            )
+            .unwrap();
+        let resp = fut.await.unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            resp.headers()
+                .get("proxy-public-address")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        let mut resp_body = resp.into_body();
+        let mut dec = CapsuleDecoder::new();
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        req.send_data(Bytes::from(wire), false).unwrap();
+        assert_eq!(
+            recv_h2_capsules(&mut resp_body, &mut dec, 1).await,
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        req.send_data(
+            Bytes::from(bound_datagram_capsule(2, None, b"h2-pub-src")),
+            false,
+        )
+        .unwrap();
+        let mut rbuf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(H2_TIMEOUT, peer.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"h2-pub-src");
+        assert_eq!(from, proxy_addr);
+        server_task.abort();
+        driver.abort();
+    }
+
+    // 3. Explicit NAT: bind_public_addresses = [203.0.113.10], bind_local_addresses = [127.0.0.2].
+    {
+        let mut config = h2_bind_config(&files, true, 4);
+        config.listeners[0].listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.udp_proxy.bind_public_addresses = vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))];
+        config.udp_proxy.bind_local_addresses = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+        let (server_addr, _, server_task) = spawn_h2_with_obs(config).await;
+        let (client, driver) = connect_h2(server_addr).await;
+        let mut ready = client.clone().ready().await.unwrap();
+        let (fut, mut req) = ready
+            .send_request(
+                udp_bind_request("/.well-known/masque/udp/*/*/", &["?1"], &["?1"], None),
+                false,
+            )
+            .unwrap();
+        let resp = fut.await.unwrap();
+        let proxy_addr = parse_proxy_public_address(
+            resp.headers()
+                .get("proxy-public-address")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()[0];
+        assert_eq!(proxy_addr.ip(), IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+        let mut resp_body = resp.into_body();
+        let mut dec = CapsuleDecoder::new();
+        let mut wire = Vec::new();
+        encoder::encode(
+            &CapsuleFrame::CompressionAssign(CompressionAssign {
+                context_id: 2,
+                target: compression_target(peer_addr),
+            }),
+            &mut wire,
+        );
+        req.send_data(Bytes::from(wire), false).unwrap();
+        assert_eq!(
+            recv_h2_capsules(&mut resp_body, &mut dec, 1).await,
+            [CapsuleFrame::CompressionAck(2)]
+        );
+        req.send_data(
+            Bytes::from(bound_datagram_capsule(2, None, b"h2-nat-src")),
+            false,
+        )
+        .unwrap();
+        let mut rbuf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(H2_TIMEOUT, peer.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"h2-nat-src");
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 2], proxy_addr.port())));
+        server_task.abort();
+        driver.abort();
+    }
 }

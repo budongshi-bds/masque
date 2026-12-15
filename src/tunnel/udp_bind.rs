@@ -22,10 +22,11 @@ use crate::wire_udp_bind::SfBooleanHeader;
 use super::resolver::TargetResolver;
 use super::target::{TargetSetupFailure, resolve_allowed};
 use state::{
-    AssignInput, AssignTarget, BindFamilyError, DEFAULT_BIND_MAX_CONTEXTS, HeaderBoolState,
-    MAX_SEEN_CLIENT_CONTEXT_IDS, UdpBindContextTable, UdpRequestMode as GenericUdpRequestMode,
-    UriTargetKind, canonical_socket_addr, classify_udp_request as classify_state_request,
-    is_valid_unicast_udp_peer, select_bind_families,
+    AssignInput, AssignTarget, BindFamilyError, BindSocketPlan, DEFAULT_BIND_MAX_CONTEXTS,
+    HeaderBoolState, MAX_SEEN_CLIENT_CONTEXT_IDS, UdpBindContextTable,
+    UdpRequestMode as GenericUdpRequestMode, UriTargetKind, canonical_socket_addr,
+    classify_udp_request as classify_state_request, is_valid_unicast_udp_peer,
+    select_bind_families,
 };
 
 pub(crate) type UdpRequestMode = GenericUdpRequestMode<UdpTarget>;
@@ -76,6 +77,7 @@ pub(crate) fn classify_wire_udp_request(
 pub(crate) struct BoundUdpConfig {
     pub(crate) listener_ip: IpAddr,
     pub(crate) public_addresses: Vec<IpAddr>,
+    pub(crate) local_addresses: Vec<IpAddr>,
     pub(crate) max_contexts: usize,
 }
 
@@ -84,6 +86,7 @@ impl Default for BoundUdpConfig {
         Self {
             listener_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             public_addresses: Vec::new(),
+            local_addresses: Vec::new(),
             max_contexts: DEFAULT_BIND_MAX_CONTEXTS,
         }
     }
@@ -247,25 +250,49 @@ impl Drop for BoundUdpTunnelState {
     }
 }
 
-/// Bind an unconnected UDP socket (`0.0.0.0:0` or `[::]:0` with `IPV6_V6ONLY`),
-/// disabling IP fragmentation per RFC 9298 / `connect-udp-listen`.
-pub(crate) fn open_bound_udp_socket(ipv4: bool) -> io::Result<std::net::UdpSocket> {
-    let socket = if ipv4 {
-        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into())?;
-        std::net::UdpSocket::from(sock)
-    } else {
-        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        sock.set_only_v6(true)?;
-        sock.bind(&SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).into())?;
-        std::net::UdpSocket::from(sock)
+fn bind_nonblocking_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let socket = match addr {
+        SocketAddr::V4(v4) => {
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            sock.bind(&SocketAddr::V4(v4).into())?;
+            std::net::UdpSocket::from(sock)
+        }
+        SocketAddr::V6(v6) => {
+            let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            sock.set_only_v6(true)?;
+            sock.bind(&SocketAddr::V6(v6).into())?;
+            std::net::UdpSocket::from(sock)
+        }
     };
-    target_udp::prevent_fragmentation(&socket, ipv4)?;
+    target_udp::prevent_fragmentation(&socket, addr.is_ipv4())?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
-fn split_configured_public_addresses(addrs: &[IpAddr]) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+/// Bind an unconnected UDP socket for a selected address-family plan (`draft-ietf-masque-connect-udp-listen` §7),
+/// disabling IP fragmentation per RFC 9298.
+pub(crate) fn open_bound_udp_socket(
+    plan: BindSocketPlan<IpAddr>,
+    unspecified: IpAddr,
+) -> io::Result<std::net::UdpSocket> {
+    match plan {
+        BindSocketPlan::StrictLocal(ip) | BindSocketPlan::ExplicitNat { local: ip, .. } => {
+            bind_nonblocking_udp(SocketAddr::new(ip, 0))
+        }
+        BindSocketPlan::PublicWithNatFallback {
+            advertised,
+            nat_fallback,
+        } => match bind_nonblocking_udp(SocketAddr::new(advertised, 0)) {
+            Ok(sock) => Ok(sock),
+            Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => {
+                bind_nonblocking_udp(SocketAddr::new(nat_fallback.unwrap_or(unspecified), 0))
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+fn split_configured_addresses(addrs: &[IpAddr]) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
     let mut v4 = None;
     let mut v6 = None;
     for ip in addrs {
@@ -286,11 +313,13 @@ pub(crate) async fn setup_bound_udp_target(
     timeout: Duration,
     resolver: &TargetResolver,
 ) -> Result<BoundUdpTarget, TargetSetupFailure> {
-    let (configured_v4, configured_v6) =
-        split_configured_public_addresses(&bind_config.public_addresses);
+    let (configured_v4, configured_v6) = split_configured_addresses(&bind_config.public_addresses);
+    let (local_v4, local_v6) = split_configured_addresses(&bind_config.local_addresses);
     let families = select_bind_families(
         configured_v4,
         configured_v6,
+        local_v4,
+        local_v6,
         bind_config.listener_ip,
         policy.allows_any_v4(),
         policy.allows_any_native_v6(),
@@ -344,14 +373,31 @@ pub(crate) async fn setup_bound_udp_target(
     let mut public_addresses = Vec::with_capacity(2);
     let mut last_error = None;
 
-    if let Some(adv_v4) = families.ipv4 {
-        match open_bound_udp_socket(true) {
+    if let Some(plan_v4) = families.ipv4 {
+        let ip_plan = match plan_v4 {
+            BindSocketPlan::StrictLocal(ip) => BindSocketPlan::StrictLocal(IpAddr::V4(ip)),
+            BindSocketPlan::ExplicitNat { local, advertised } => BindSocketPlan::ExplicitNat {
+                local: IpAddr::V4(local),
+                advertised: IpAddr::V4(advertised),
+            },
+            BindSocketPlan::PublicWithNatFallback {
+                advertised,
+                nat_fallback,
+            } => BindSocketPlan::PublicWithNatFallback {
+                advertised: IpAddr::V4(advertised),
+                nat_fallback: nat_fallback.map(IpAddr::V4),
+            },
+        };
+        match open_bound_udp_socket(ip_plan, IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
             Ok(sock) => {
                 let port = sock
                     .local_addr()
                     .map_err(|err| TargetSetupFailure::connect("UDP bind", err))?
                     .port();
-                public_addresses.push(SocketAddr::V4(SocketAddrV4::new(adv_v4, port)));
+                public_addresses.push(SocketAddr::V4(SocketAddrV4::new(
+                    plan_v4.advertised(),
+                    port,
+                )));
                 v4_sock = Some(sock);
             }
             Err(err) => {
@@ -364,14 +410,33 @@ pub(crate) async fn setup_bound_udp_target(
         }
     }
 
-    if let Some(adv_v6) = families.ipv6 {
-        match open_bound_udp_socket(false) {
+    if let Some(plan_v6) = families.ipv6 {
+        let ip_plan = match plan_v6 {
+            BindSocketPlan::StrictLocal(ip) => BindSocketPlan::StrictLocal(IpAddr::V6(ip)),
+            BindSocketPlan::ExplicitNat { local, advertised } => BindSocketPlan::ExplicitNat {
+                local: IpAddr::V6(local),
+                advertised: IpAddr::V6(advertised),
+            },
+            BindSocketPlan::PublicWithNatFallback {
+                advertised,
+                nat_fallback,
+            } => BindSocketPlan::PublicWithNatFallback {
+                advertised: IpAddr::V6(advertised),
+                nat_fallback: nat_fallback.map(IpAddr::V6),
+            },
+        };
+        match open_bound_udp_socket(ip_plan, IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
             Ok(sock) => {
                 let port = sock
                     .local_addr()
                     .map_err(|err| TargetSetupFailure::connect("UDP bind", err))?
                     .port();
-                public_addresses.push(SocketAddr::V6(SocketAddrV6::new(adv_v6, port, 0, 0)));
+                public_addresses.push(SocketAddr::V6(SocketAddrV6::new(
+                    plan_v6.advertised(),
+                    port,
+                    0,
+                    0,
+                )));
                 v6_sock = Some(sock);
             }
             Err(err) => {

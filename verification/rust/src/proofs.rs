@@ -2229,10 +2229,23 @@ fn udp_bind_request_classification() {
 
     if (require_capsule_protocol && capsule_protocol != HeaderBoolState::True)
         || capsule_protocol == HeaderBoolState::Invalid
-        || connect_udp_bind == HeaderBoolState::Invalid
     {
         assert_eq!(result, Err(400));
         return;
+    }
+    if connect_udp_bind == HeaderBoolState::Invalid {
+        let equivalent = classify_udp_request(
+            match target_kind {
+                0 => UriTargetKind::Invalid,
+                1 => UriTargetKind::Wildcard,
+                _ => UriTargetKind::Concrete(42u16),
+            },
+            HeaderBoolState::Absent,
+            capsule_protocol,
+            require_capsule_protocol,
+            enable_bind,
+        );
+        assert_eq!(result, equivalent);
     }
 
     match target_kind {
@@ -2274,7 +2287,7 @@ fn udp_bind_request_classification() {
 #[kani::proof]
 fn udp_bind_family_selection_invariants() {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use udp_bind_state::{BindFamilyError, select_bind_families};
+    use udp_bind_state::{BindFamilyError, BindSocketPlan, select_bind_families};
 
     let has_cfg_v4: bool = kani::any();
     let v4_octets: [u8; 4] = kani::any();
@@ -2283,6 +2296,14 @@ fn udp_bind_family_selection_invariants() {
     let has_cfg_v6: bool = kani::any();
     let v6_segments: [u16; 8] = kani::any();
     let cfg_v6 = has_cfg_v6.then(|| Ipv6Addr::from(v6_segments));
+
+    let has_local_v4: bool = kani::any();
+    let local_v4_octets: [u8; 4] = kani::any();
+    let local_v4 = has_local_v4.then(|| Ipv4Addr::from(local_v4_octets));
+
+    let has_local_v6: bool = kani::any();
+    let local_v6_segments: [u16; 8] = kani::any();
+    let local_v6 = has_local_v6.then(|| Ipv6Addr::from(local_v6_segments));
 
     let listener_is_v4: bool = kani::any();
     let listener_v4: [u8; 4] = kani::any();
@@ -2296,7 +2317,15 @@ fn udp_bind_family_selection_invariants() {
     let allow_v4: bool = kani::any();
     let allow_v6: bool = kani::any();
 
-    let result = select_bind_families(cfg_v4, cfg_v6, listener_ip, allow_v4, allow_v6);
+    let result = select_bind_families(
+        cfg_v4,
+        cfg_v6,
+        local_v4,
+        local_v6,
+        listener_ip,
+        allow_v4,
+        allow_v6,
+    );
     if !allow_v4 && !allow_v6 {
         assert_eq!(result, Err(BindFamilyError::PolicyDenied));
         return;
@@ -2304,22 +2333,74 @@ fn udp_bind_family_selection_invariants() {
 
     if let Ok(selected) = result {
         assert!(selected.ipv4.is_some() || selected.ipv6.is_some());
-        if let Some(ip) = selected.ipv4 {
+        if let Some(plan_v4) = selected.ipv4 {
             assert!(allow_v4);
-            assert!(!ip.is_unspecified() && !ip.is_multicast());
+            let adv = plan_v4.advertised();
+            assert!(!adv.is_unspecified() && !adv.is_multicast());
             if has_cfg_v4 || has_cfg_v6 {
-                assert_eq!(Some(ip), cfg_v4);
+                assert_eq!(Some(adv), cfg_v4);
+                match plan_v4 {
+                    BindSocketPlan::StrictLocal(_) => {
+                        panic!("unexpected StrictLocal with public override")
+                    }
+                    BindSocketPlan::ExplicitNat { local, advertised } => {
+                        assert_eq!(Some(local), local_v4);
+                        assert_eq!(advertised, adv);
+                        assert!(!local.is_unspecified() && !local.is_multicast());
+                    }
+                    BindSocketPlan::PublicWithNatFallback {
+                        advertised,
+                        nat_fallback,
+                    } => {
+                        assert_eq!(advertised, adv);
+                        if let Some(fb) = nat_fallback {
+                            assert_eq!(IpAddr::V4(fb), listener_ip.to_canonical());
+                            assert!(!fb.is_unspecified() && !fb.is_multicast());
+                        }
+                    }
+                }
             } else {
-                assert_eq!(IpAddr::V4(ip), listener_ip.to_canonical());
+                assert_eq!(plan_v4, BindSocketPlan::StrictLocal(adv));
+                assert_eq!(IpAddr::V4(adv), listener_ip.to_canonical());
             }
         }
-        if let Some(ip) = selected.ipv6 {
+        if let Some(plan_v6) = selected.ipv6 {
             assert!(allow_v6);
-            assert!(!ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none());
+            let adv = plan_v6.advertised();
+            assert!(!adv.is_unspecified() && !adv.is_multicast() && adv.to_ipv4_mapped().is_none());
             if has_cfg_v4 || has_cfg_v6 {
-                assert_eq!(Some(ip), cfg_v6);
+                assert_eq!(Some(adv), cfg_v6);
+                match plan_v6 {
+                    BindSocketPlan::StrictLocal(_) => {
+                        panic!("unexpected StrictLocal with public override")
+                    }
+                    BindSocketPlan::ExplicitNat { local, advertised } => {
+                        assert_eq!(Some(local), local_v6);
+                        assert_eq!(advertised, adv);
+                        assert!(
+                            !local.is_unspecified()
+                                && !local.is_multicast()
+                                && local.to_ipv4_mapped().is_none()
+                        );
+                    }
+                    BindSocketPlan::PublicWithNatFallback {
+                        advertised,
+                        nat_fallback,
+                    } => {
+                        assert_eq!(advertised, adv);
+                        if let Some(fb) = nat_fallback {
+                            assert_eq!(IpAddr::V6(fb), listener_ip.to_canonical());
+                            assert!(
+                                !fb.is_unspecified()
+                                    && !fb.is_multicast()
+                                    && fb.to_ipv4_mapped().is_none()
+                            );
+                        }
+                    }
+                }
             } else {
-                assert_eq!(IpAddr::V6(ip), listener_ip.to_canonical());
+                assert_eq!(plan_v6, BindSocketPlan::StrictLocal(adv));
+                assert_eq!(IpAddr::V6(adv), listener_ip.to_canonical());
             }
         }
     }
@@ -2333,6 +2414,7 @@ fn udp_bind_context_table_invariants() {
         ActiveContext, AssignInput, AssignStep, AssignTarget, ClientIdState, CloseOutcome,
         ContextEntry, EgressDecision, IngressDecision, evaluate_assign, evaluate_close,
         is_valid_unicast_udp_peer, resolve_egress_in, resolve_ingress_in,
+        should_purge_native_datagram, should_purge_queued_capsule,
     };
 
     let peer_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 5000));
@@ -2515,4 +2597,31 @@ fn udp_bind_context_table_invariants() {
             }
         );
     }
+
+    // Phase 3: COMPRESSION_CLOSE queue purging never breaks partial front capsules,
+    // control capsules, or sibling contexts/streams, while removing all unstarted closed entries.
+    let index: usize = kani::any();
+    let front_offset: usize = kani::any();
+    let has_entry_cid: bool = kani::any();
+    let entry_cid_val: u64 = kani::any();
+    let closed_cid: u64 = kani::any();
+    let entry_cid = has_entry_cid.then_some(entry_cid_val);
+    let purge_cap = should_purge_queued_capsule(index, front_offset, entry_cid, closed_cid);
+    if index == 0 && front_offset > 0 {
+        assert!(!purge_cap);
+    }
+    if entry_cid != Some(closed_cid) {
+        assert!(!purge_cap);
+    }
+    if !(index == 0 && front_offset > 0) && entry_cid == Some(closed_cid) {
+        assert!(purge_cap);
+    }
+
+    let dgram_sid: u64 = kani::any();
+    let dgram_cid: u64 = kani::any();
+    let closed_sid: u64 = kani::any();
+    assert_eq!(
+        should_purge_native_datagram(dgram_sid, dgram_cid, closed_sid, closed_cid),
+        dgram_sid == closed_sid && dgram_cid == closed_cid
+    );
 }
