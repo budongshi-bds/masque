@@ -1239,5 +1239,29 @@ relationships, and platform requirements at startup. Treat a startup error as
 a configuration defect rather than weakening validation.
 
 The installer does not overwrite an existing configuration. Compare it with
-the example shipped in every new release and add new fields deliberately; all
-fields currently have backward-compatible defaults.
+the example shipped in every new release and add new fields deliberately.
+
+### Upgrading from 0.1.8
+
+Run the candidate binary with \`--config <PATH> check-config\` before restarting.
+Existing listener arrays, Basic user tables and legacy scalar credentials work
+without new fields. Save the original file alongside your rollback plan.
+An older binary rejects new keys, even an explicit \`[dns]\` section.
+
+- Omitted DNS settings select asynchronous resolution, IPv6 first. Test a
+  hostname through the tunnel. For OS-specific name services or split DNS,
+  set \`mode = "system"\` under \`[dns]\`, omit custom upstreams and CA settings,
+  and restart. Address ordering still follows \`ip_strategy\`. Restart after
+  changing system resolver files used by the async engine.
+- CONNECT-UDP Bind remains disabled. For NAT, verify that the advertised
+  address and dynamically allocated port can actually receive return traffic.
+- On SIGHUP, removing a Basic account, replacing its password hash or changing
+  its policy terminates affected active tunnels. Plan rotations accordingly.
+- CONNECT-IP checks return traffic against the effective address policy.
+  Test both directions. Review 1200-byte HTTP/3 listeners carrying IPv6 and
+  see the [MTU guidance](#quic-and-udp) before relying on native DATAGRAMs.
+
+The \`masque_features_v1=\` line in check-config and the support bundle feature
+summary describe the file on disk. Counts refer to configured entries, so a
+shared quota can appear on several listeners. A low-ceiling warning is a
+configuration hint. Actual path MTU and peer limits require a live test.

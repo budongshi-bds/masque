@@ -9,11 +9,20 @@ The project is pre-1.0. Protocol behavior, configuration compatibility, and
 release packaging are tested, but operators should still validate upgrades in
 a staging environment.
 
+**Upgrading from 0.1.8** — Keep your working configuration and check the
+[upgrade notes](docs/configuration.md#validation-and-upgrades) before restarting.
+DNS defaults to asynchronous resolution. CONNECT-UDP Bind stays off until enabled.
+The [operations guide](docs/operations.md#verify-020-features) explains the
+optional checks for new features.
+
 ## Features
 
 - Standard CONNECT for TCP streams
 - CONNECT-UDP ([RFC 9298]) and opt-in CONNECT-UDP Bind (`draft-ietf-masque-connect-udp-listen`) using HTTP Datagrams
-- CONNECT-IP ([RFC 9484]) with Linux TUN integration
+- CONNECT-IP ([RFC 9484]) with Linux TUN integration, target and protocol
+  scopes, path MTU revalidation and ICMP feedback
+- [Async target DNS](docs/configuration.md#dns) with encrypted upstream options
+  and a system resolver fallback mode
 - HTTP/3 over UDP for performance, plus HTTP/2 Extended CONNECT and the
   `cf-connect-ip` CONNECT-IP dialect over TCP/TLS as compatibility fallbacks
 - Multiple HTTP Basic accounts per listener with Argon2id password
@@ -22,7 +31,7 @@ a staging environment.
 - Multiple listeners in one process, each with its own Basic or client-certificate
   authentication mode while sharing proxy policies, client roster, and TUN state
 - Global CIDR allow and deny policies for TCP and UDP targets, with optional
-  per-listener CIDR and port restrictions
+  per-listener and per-account restrictions, quotas and live revocation
 - Adaptive QUIC Retry plus process-wide per-source connection and Basic-auth
   admission limits
 - QUIC NAT rebinding and validated client-address migration without dropping

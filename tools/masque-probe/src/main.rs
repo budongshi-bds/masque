@@ -77,6 +77,10 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = UdpMode::Dns)]
     udp_mode: UdpMode,
 
+    /// Require CONNECT-UDP Bind negotiation and a context-zero round trip.
+    #[arg(long, conflicts_with = "skip_udp")]
+    udp_bind: bool,
+
     /// Skip the CONNECT-UDP target check.
     #[arg(long)]
     skip_udp: bool,
@@ -96,6 +100,10 @@ struct Cli {
     /// Check only CONNECT-IP setup; explicitly does not verify packet forwarding.
     #[arg(long, requires = "connect_ip")]
     ip_setup_only: bool,
+
+    /// Require a CONNECT-IP route restricted to the IP target and UDP.
+    #[arg(long, requires = "connect_ip")]
+    ip_scoped: bool,
 
     /// Per-stage timeout in seconds.
     #[arg(
@@ -170,13 +178,14 @@ impl ActiveSession {
         target: &Authority,
         credentials: &Credentials,
         udp_mode: UdpMode,
+        bind: bool,
     ) -> Result<String, ProbeFailure> {
         match self {
             Self::Http3(session) => {
-                session.probe_udp(target, credentials, udp_mode == UdpMode::Dns)
+                session.probe_udp(target, credentials, udp_mode == UdpMode::Dns, bind)
             }
             Self::Http2(session) => {
-                session.probe_udp(target, credentials, udp_mode == UdpMode::Dns)
+                session.probe_udp(target, credentials, udp_mode == UdpMode::Dns, bind)
             }
         }
     }
@@ -186,13 +195,14 @@ impl ActiveSession {
         credentials: &Credentials,
         target: Option<std::net::SocketAddr>,
         mode: UdpMode,
+        scope: Option<std::net::IpAddr>,
     ) -> Result<String, ProbeFailure> {
         match self {
             Self::Http3(session) => {
-                session.probe_connect_ip(credentials, target, mode == UdpMode::Dns)
+                session.probe_connect_ip(credentials, target, mode == UdpMode::Dns, scope)
             }
             Self::Http2(session) => {
-                session.probe_connect_ip(credentials, target, mode == UdpMode::Dns)
+                session.probe_connect_ip(credentials, target, mode == UdpMode::Dns, scope)
             }
         }
     }
@@ -364,11 +374,17 @@ fn run_probe(cli: &Cli) -> ProbeReport {
         ));
     } else {
         run_target_check(
-            "connect_udp",
+            if cli.udp_bind {
+                "connect_udp_bind"
+            } else {
+                "connect_udp"
+            },
             &cli.udp_target,
             &credentials,
             &mut report,
-            |target, credentials| session.probe_udp(target, credentials, cli.udp_mode),
+            |target, credentials| {
+                session.probe_udp(target, credentials, cli.udp_mode, cli.udp_bind)
+            },
         );
     }
 
@@ -378,16 +394,25 @@ fn run_probe(cli: &Cli) -> ProbeReport {
             &credentials,
             (!cli.ip_setup_only).then_some(cli.ip_target),
             cli.ip_mode,
+            cli.ip_scoped.then_some(cli.ip_target.ip()),
         ) {
             Ok(detail) if cli.ip_setup_only => report.checks.push(CheckResult::warning(
                 "connect_ip",
-                "CONNECT_IP_SETUP_ONLY",
+                if cli.ip_scoped {
+                    "CONNECT_IP_SCOPED_SETUP_ONLY"
+                } else {
+                    "CONNECT_IP_SETUP_ONLY"
+                },
                 detail,
                 started,
             )),
             Ok(detail) => report.checks.push(CheckResult::pass(
                 "connect_ip",
-                "CONNECT_IP_ROUND_TRIP",
+                if cli.ip_scoped {
+                    "CONNECT_IP_SCOPED_ROUND_TRIP"
+                } else {
+                    "CONNECT_IP_ROUND_TRIP"
+                },
                 detail,
                 started,
             )),

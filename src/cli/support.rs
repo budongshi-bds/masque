@@ -46,12 +46,91 @@ struct HostSummary {
     logical_cpus: Option<usize>,
 }
 
+/// Only aggregate values from the on-disk configuration. No identities,
+/// address literals, credentials or upstream URLs enter this record.
+#[derive(Debug, Serialize)]
+pub(crate) struct FeatureSummary {
+    dns_mode: &'static str,
+    ip_strategy: &'static str,
+    custom_upstreams: usize,
+    disabled_entries: usize,
+    quota_entries: usize,
+    restricted_entries: usize,
+    udp_bind: bool,
+    bind_max_contexts: usize,
+    discover_pmtu: bool,
+    pmtud_max_probes: u8,
+    tun_mtu: usize,
+    h3_ipv6_mtu_risk: bool,
+}
+
+pub(crate) fn features(config: &masque::config::ServerConfig) -> FeatureSummary {
+    let basic = config
+        .listeners
+        .iter()
+        .filter(|l| l.auth.basic_enabled())
+        .flat_map(|l| &l.auth.users);
+    let mut counts = [0usize; 3];
+    for (disabled, quota, restricted) in basic
+        .map(|u| {
+            (
+                !u.enabled,
+                u.max_tunnels.is_some(),
+                u.allow_tcp == Some(false)
+                    || u.allow_udp == Some(false)
+                    || u.allow_ip == Some(false)
+                    || u.tcp_targets.is_some()
+                    || u.udp_targets.is_some()
+                    || u.ip_targets.is_some(),
+            )
+        })
+        .chain(config.clients.iter().map(|c| {
+            (
+                !c.enabled,
+                c.max_tunnels.is_some(),
+                c.allow_tcp == Some(false)
+                    || c.allow_udp == Some(false)
+                    || c.allow_ip == Some(false)
+                    || c.tcp_targets.is_some()
+                    || c.udp_targets.is_some()
+                    || c.ip_targets.is_some(),
+            )
+        }))
+    {
+        counts[0] += usize::from(disabled);
+        counts[1] += usize::from(quota);
+        counts[2] += usize::from(restricted);
+    }
+    FeatureSummary {
+        dns_mode: config.dns.mode.label(),
+        ip_strategy: config.dns.ip_strategy.label(),
+        custom_upstreams: config.dns.upstreams.len(),
+        disabled_entries: counts[0],
+        quota_entries: counts[1],
+        restricted_entries: counts[2],
+        udp_bind: config.udp_proxy.enabled && config.udp_proxy.enable_bind,
+        bind_max_contexts: config.udp_proxy.bind_max_contexts,
+        discover_pmtu: config.quic.discover_pmtu,
+        pmtud_max_probes: config.quic.pmtud_max_probes,
+        tun_mtu: config.ip_proxy.tun_mtu,
+        // 1350 is the recommended outer ceiling, not a measured path MTU.
+        h3_ipv6_mtu_risk: config.ip_proxy.enabled
+            && !config.ip_proxy.ipv6_pool.is_empty()
+            && config.quic.enable_dgram
+            && config.listeners.iter().any(|l| {
+                l.transport == masque::config::ListenerTransport::Http3
+                    && l.max_datagram_size.unwrap_or(config.quic.max_datagram_size) < 1350
+            }),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ConfigurationSummary {
     valid: bool,
     config_file: FileSummary,
     listeners: Vec<ListenerSummary>,
     registered_client_count: usize,
+    features: FeatureSummary,
     server: ServerLimitsSummary,
     protocols: ProtocolSummary,
     quic: QuicSummary,
@@ -229,6 +308,7 @@ pub fn collect(
                 })
                 .collect(),
             registered_client_count: config.clients.len(),
+            features: features(config),
             server: ServerLimitsSummary {
                 idle_timeout_secs: config.server.idle_timeout_secs,
                 quic_idle_timeout_secs: config.server.quic_idle_timeout_secs,

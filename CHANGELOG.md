@@ -7,6 +7,33 @@ pre-1.0.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-15
+
+### Added
+
+- Support host and CIDR scopes with an optional IP protocol for CONNECT-IP.
+  Apply the effective policy in both directions and advertise matching routes.
+- Add opt-in CONNECT-UDP Bind for HTTP/2 and HTTP/3, with bounded compression
+  contexts, explicit NAT mappings and stream-local overload handling.
+- Allow per-account protocol and destination restrictions, tunnel limits,
+  shared Basic quotas and selective revocation on SIGHUP.
+- Add configurable QUIC MTU probes, migration revalidation and rate-limited
+  ICMP feedback for oversized CONNECT-IP packets.
+- Add optional Bind and scoped route checks to the probe and operations
+  bundle. Report aggregate on-disk feature settings in diagnostic output.
+
+### Changed
+
+- Resolve target names asynchronously by default with IPv6 first, including
+  when upgrading without a DNS section. UDP, TCP, DoT, DoH and DoQ upstreams
+  are supported. Select system mode for OS resolver integrations.
+- Revoke affected live Basic tunnels when credentials or policies change.
+  Native HTTP/3 DATAGRAM tunnels carrying IPv6 require a verified inner MTU
+  of at least 1280 bytes. Review low-MTU listeners before upgrading.
+- Keep the original configuration for rollback. Version 0.1.8 rejects new
+  keys. Rust consumers should review new configuration fields and exhaustive
+  matches on CapsuleFrame.
+
 ## 0.1.8 - 2026-12-12
 
 ### Fixed
@@ -1024,7 +1051,7 @@ pre-1.0.
   override has been removed. The installer deliberately does not migrate 0.2
   files; convert and validate them explicitly before upgrading.
 
-## 0.2.0 - 2026-08-18
+## Historical 0.2.0 - 2026-08-18
 
 ### Added
 

@@ -137,6 +137,6 @@ masque-e2e	development	tools/masque-e2e/src/echo.rs	294:22	linux_echo::wait_poll
 masque-e2e	development	tools/masque-e2e/src/quic_client.rs	41:22	tune_udp_socket_buffers	any (target_os = "linux" , target_os = "macos")	block	39
 masque-e2e	development	tools/masque-e2e/src/quic_client.rs	72:27	bind_udp_socket_to_requested_interface	target_os = "macos"	block	71
 masque-e2e	development	tools/masque-e2e/src/quic_client.rs	82:18	bind_udp_socket_to_requested_interface	target_os = "macos"	block	80
-masque-probe	masque-probe	tools/masque-probe/src/http3.rs	631:17	bind_socket_to_interface	target_os = "macos"	block	630
-masque-probe	masque-probe	tools/masque-probe/src/http3.rs	644:18	bind_socket_to_interface	target_os = "macos"	block	643
-masque-probe	masque-probe	tools/masque-probe/src/http3.rs	683:18	bind_socket_to_interface	target_os = "linux"	block	682
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	635:17	bind_socket_to_interface	target_os = "macos"	block	634
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	648:18	bind_socket_to_interface	target_os = "macos"	block	647
+masque-probe	masque-probe	tools/masque-probe/src/http3.rs	687:18	bind_socket_to_interface	target_os = "linux"	block	686

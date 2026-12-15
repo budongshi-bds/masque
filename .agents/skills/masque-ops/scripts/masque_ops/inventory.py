@@ -65,6 +65,8 @@ class ProbeConfig:
     ip_target: str | None = None
     ip_mode: str = "dns"
     ip_setup_only: bool = False
+    ip_scoped: bool = False
+    udp_bind: bool = False
     timeout_secs: int = 8
     ca_cert: Path | None = None
 
@@ -469,6 +471,8 @@ PROBE_KEYS = {
     "ip_target",
     "ip_mode",
     "ip_setup_only",
+    "ip_scoped",
+    "udp_bind",
     "timeout_secs",
     "ca_cert",
 }
@@ -537,7 +541,11 @@ def parse_probe(raw: object, inventory_dir: Path, host_name: str) -> ProbeConfig
     if ip_mode not in {"dns", "echo"}:
         raise OpsError("probe.ip_mode must be dns or echo")
     ip_setup_only = require_bool(table.get("ip_setup_only", False), "probe.ip_setup_only")
-    if (ip_setup_only or "ip_target" in table or "ip_mode" in table) and not table.get("connect_ip", False):
+    udp_bind = require_bool(table.get("udp_bind", False), "probe.udp_bind")
+    ip_scoped = require_bool(table.get("ip_scoped", False), "probe.ip_scoped")
+    if udp_bind and table.get("skip_udp", False):
+        raise OpsError("probe.udp_bind conflicts with probe.skip_udp")
+    if (ip_scoped or ip_setup_only or "ip_target" in table or "ip_mode" in table) and not table.get("connect_ip", False):
         raise OpsError("IP probe options require probe.connect_ip = true")
 
     username_raw = table.get("username")
@@ -582,6 +590,8 @@ def parse_probe(raw: object, inventory_dir: Path, host_name: str) -> ProbeConfig
         ip_target=optional_text("ip_target"),
         ip_mode=ip_mode,
         ip_setup_only=ip_setup_only,
+        ip_scoped=ip_scoped,
+        udp_bind=udp_bind,
         timeout_secs=require_int(
             table.get("timeout_secs", 8), "probe.timeout_secs", 1, 60
         ),

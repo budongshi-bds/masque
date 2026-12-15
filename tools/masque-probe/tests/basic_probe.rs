@@ -145,6 +145,7 @@ async fn spawn_server_with_udp_policy(
         tls,
         transport,
         allow_loopback_udp,
+        false,
         "127.0.0.1:0".parse().unwrap(),
     )
     .await
@@ -154,6 +155,7 @@ async fn spawn_server_at(
     tls: &TempTls,
     transport: ListenerTransport,
     allow_loopback_udp: bool,
+    enable_bind: bool,
     listen_addr: SocketAddr,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let mut config = ServerConfig::default();
@@ -172,6 +174,7 @@ async fn spawn_server_at(
     config.tcp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
     config.tcp_proxy.deny_targets.clear();
     config.udp_proxy.enabled = true;
+    config.udp_proxy.enable_bind = enable_bind;
     if allow_loopback_udp {
         config.udp_proxy.allow_targets = vec!["127.0.0.0/8".into()];
         config.udp_proxy.deny_targets.clear();
@@ -233,7 +236,7 @@ async fn spawn_certificate_server(
 }
 
 fn run_probe(endpoint: SocketAddr, target: SocketAddr, transport: &str) -> std::process::Output {
-    run_probe_with_ca(endpoint, target, transport, None)
+    run_probe_with_ca(endpoint, target, transport, None, false)
 }
 
 fn run_probe_with_ca(
@@ -241,8 +244,12 @@ fn run_probe_with_ca(
     target: SocketAddr,
     transport: &str,
     ca: Option<&Path>,
+    extensions: bool,
 ) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_masque-probe"));
+    if extensions {
+        command.args(["--udp-bind", "--ip-scoped", "--ip-target", "192.0.2.1:53"]);
+    }
     if let Some(ca) = ca {
         command.arg("--ca-cert").arg(ca);
     } else {
@@ -344,6 +351,52 @@ fn run_certificate_probe(
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opt_in_extensions_require_bind_and_a_scoped_route_on_both_transports() {
+    let tls = TempTls::new();
+    let (target, tcp, udp) = spawn_echo().await;
+    for (transport, configured) in [
+        ("http2", ListenerTransport::Http2),
+        ("http3", ListenerTransport::Http3),
+    ] {
+        for enabled in [true, false] {
+            let (endpoint, server) = spawn_server_at(
+                &tls,
+                configured,
+                true,
+                enabled,
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await;
+            let result = tokio::task::block_in_place(|| {
+                run_probe_with_ca(endpoint, target, transport, None, true)
+            });
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let checks = report["checks"].as_array().unwrap();
+            assert_eq!(result.status.success(), enabled, "{report}");
+            assert!(
+                checks.iter().any(|c| c["name"] == "connect_udp_bind"
+                    && c["code"]
+                        == if enabled {
+                            "ROUND_TRIP_OK"
+                        } else {
+                            "UDP_BIND_NOT_NEGOTIATED"
+                        }),
+                "{report}"
+            );
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c["code"] == "CONNECT_IP_SCOPED_SETUP_ONLY"),
+                "{report}"
+            );
+            server.abort();
+        }
+    }
+    tcp.abort();
+    udp.abort();
+}
+
 async fn check_basic_probe(transport: &str, configured: ListenerTransport) {
     let tls = TempTls::new();
     let (target, tcp_echo, udp_echo) = spawn_echo().await;
@@ -376,9 +429,9 @@ async fn ipv6_literals_verify_ip_sans_on_both_transports() {
         for (certificate_ip, expected) in [("::1", true), ("::2", false)] {
             let tls = TempTls::with_ip_san(Some(certificate_ip));
             let (endpoint, server) =
-                spawn_server_at(&tls, configured, true, "[::1]:0".parse().unwrap()).await;
+                spawn_server_at(&tls, configured, true, false, "[::1]:0".parse().unwrap()).await;
             let output = tokio::task::block_in_place(|| {
-                run_probe_with_ca(endpoint, target, transport, Some(&tls.cert))
+                run_probe_with_ca(endpoint, target, transport, Some(&tls.cert), false)
             });
             if expected {
                 assert_probe_passed(output, transport);
